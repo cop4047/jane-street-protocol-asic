@@ -23,12 +23,13 @@ CONDS = {
     "btxe": (10, ""), "brxf": (11, ""), "bfs": (12, "f"), "bfc": (13, "f"), "berr": (14, "e"),
 }
 COND_NAME = {code: (name, ops) for name, (code, ops) in CONDS.items()}
-ERRS = {"overrun": 0, "rxovf": 1}
+ERRS = {"overrun": 0, "rxovf": 1, "stuff": 2}
 
 CTL = {"tstart": 1 << 0, "thalf": 1 << 1, "crc0": 1 << 2, "crc1": 1 << 3, "clrerr": 1 << 4, "halt": 1 << 5, "tclr": 1 << 6}
 SETF_SHIFT, CLRF_SHIFT = 8, 12
 
-CFG = {"TXMSB": 1 << 4, "RXMSB": 1 << 5, "CRC_TX": 1 << 6, "CRC_RX": 2 << 6, "TXCRC": 1 << 8, "CRCINV": 1 << 9, "RESYNC": 1 << 10}
+CFG = {"TXMSB": 1 << 4, "RXMSB": 1 << 5, "CRC_TX": 1 << 6, "CRC_RX": 2 << 6, "TXCRC": 1 << 8, "CRCINV": 1 << 9, "RESYNC": 1 << 10,
+       "NRZI": 1 << 11, "MANCH": 2 << 11, "USB": 3 << 11}
 
 
 def _f(value, width, what):
@@ -124,7 +125,7 @@ def _disasm(w):
             args = [in_pin(sel)]
         elif ops == "f" and sel < 4:
             args = [str(sel)]
-        elif ops == "e" and sel < 2:
+        elif ops == "e" and sel < 3:
             args = [[k for k, v in ERRS.items() if v == sel][0]]
         elif ops == "" and sel == 0:
             args = []

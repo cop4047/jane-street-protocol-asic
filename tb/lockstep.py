@@ -10,7 +10,8 @@ from emu_model import Emu, N_THREADS
 CLK_PS = 16666                            # 60 MHz
 # name, width: the order of `dbg` in src/proto_thread.sv, highest bits first
 FIELDS = [("x", 16), ("y", 16), ("z", 16), ("osr", 16), ("isr", 16), ("per", 16), ("frac", 8), ("cfg", 16), ("crc", 32), ("poly", 32),
-          ("pc", 16), ("tcnt", 16), ("tacc", 8), ("tick", 1), ("overrun", 1), ("rxovf", 1), ("illegal", 1), ("halted", 1), ("pad", 7)]
+          ("pc", 16), ("tcnt", 16), ("tacc", 8), ("tick", 1), ("overrun", 1), ("rxovf", 1), ("illegal", 1), ("halted", 1),
+          ("phase", 1), ("ones", 3), ("rx_last", 1), ("stufferr", 1), ("pad", 1)]
 
 
 def pack(th):

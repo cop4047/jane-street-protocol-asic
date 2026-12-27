@@ -9,13 +9,14 @@ from collections import deque
 
 M16 = 0xFFFF
 N_THREADS = 2
-CFG_MASK = 0x07FF              # the other bits are reserved: they read as zero
+CFG_MASK = 0x1FFF              # the other bits are reserved: they read as zero
 
 # register numbers
 X, Y, Z, OSR, ISR, PER, FRAC, CFG, CRCL, CRCH, POLYL, POLYH, PC, PINS, UO, UIO = range(16)
 W_NONE, W_TICK, W_RISE, W_FALL, W_EDGE, W_HIGH, W_LOW, W_EDGE_OR_TICK = range(8)
 A_NOP, A_LO, A_HI, A_TGL, A_OUT, A_OUTOD, A_Z, A_OUTDIFF = range(8)
 B_NOP, B_LO, B_HI, B_Z = range(4)
+LC_NONE, LC_NRZI, LC_MANCH, LC_USB = range(4)          # line codes, cfg bits 12:11
 
 
 def crc_step(crc, poly, bit):
@@ -50,6 +51,10 @@ class Thread:
         self.tick = False                      # an expiry nobody has waited for yet
         self.overrun = self.rxovf = self.illegal = False
         self.halted = False
+        self.phase = False                     # the instruction has done the first of two line symbols; Manchester receiver: window open
+        self.ones = 0                          # USB: ones in a row so far
+        self.rx_last = 0                       # level of the receive pin at the last `in`
+        self.stufferr = False
 
 
 class Emu:
@@ -176,16 +181,22 @@ class Emu:
         def level(pin):
             return self.s2 >> pin & 1
 
+        code = th.cfg >> 11 & 3
+        manch_rx = code == LC_MANCH and bool(th.cfg >> 10 & 1)
+        shut = manch_rx and not th.phase       # edges do not count, and the next expiry only opens the window
+
         def edge(pin):
-            return (self.s2 ^ self.s3) >> pin & 1
+            return 0 if shut else (self.s2 ^ self.s3) >> pin & 1
 
         # the timer as it is during this clock
         per, frac = th.per, th.frac            # a new period counts from the next clock on
         expire = per != 0 and th.tcnt == 0
-        avail = th.tick or expire
+        ticks = expire and not shut
+        avail = th.tick or ticks
         resync = th.cfg >> 10 & 1 and edge(th.cfg & 15)
         consume = restart = half = tclr = clrerr = False
-        overrun = rxovf = False
+        overrun = rxovf = stufferr = False
+        again = False                          # line code: a second pass of the same instruction follows
 
         pins, setf, clrf = [], 0, 0
         pc, nxt, done = th.pc, (th.pc + 1) % self.depth, True
@@ -204,6 +215,36 @@ class Emu:
                 consume = kind in (W_TICK, W_EDGE_OR_TICK)
                 cfg, crc = th.cfg, th.crc
                 txcrc = cfg >> 8 & 1
+                sends = aop in (A_OUT, A_OUTOD, A_OUTDIFF)
+                if sends:
+                    bit = (crc ^ cfg >> 9) & 1 if txcrc else th.osr >> 15 if cfg >> 4 & 1 else th.osr & 1
+                if rx:
+                    lvl = level(cfg & 15)
+                    got = int(lvl == th.rx_last) if code in (LC_NRZI, LC_USB) else lvl
+                    th.rx_last = lvl
+                # which pass is this, and what is on the line in it?
+                second = False
+                if code == LC_MANCH and not manch_rx and sends:
+                    second, again = th.phase, not th.phase
+                    line = bit if second else bit ^ 1
+                elif code == LC_USB and (sends or rx):
+                    b = bit if sends else got
+                    if th.phase:               # the stuffed bit
+                        second, th.ones = True, 0
+                        if not sends:
+                            stufferr, got = got == 1, 1
+                    elif b and th.ones == 5:
+                        again, th.ones = True, 0
+                    else:
+                        th.ones = th.ones + 1 if b else 0
+                    if sends:
+                        line = self.out >> apin & 1 ^ (1 if second else bit ^ 1)
+                elif code == LC_NRZI and sends:
+                    line = self.out >> apin & 1 ^ bit ^ 1
+                elif sends:
+                    line = bit
+                if again or second:
+                    th.phase = again
                 # slot B first: slot A wins on the same pin
                 if bop == B_LO:
                     pins.append((bpin, 0, 1))
@@ -211,21 +252,21 @@ class Emu:
                     pins.append((bpin, 1, 1))
                 elif bop == B_Z:
                     pins.append(self._release(bpin))
-                if aop in (A_OUT, A_OUTOD, A_OUTDIFF):
-                    if txcrc:
-                        bit = (crc ^ cfg >> 9) & 1
+                if sends:
+                    if again:
+                        pass
+                    elif txcrc:
                         th.crc = crc >> 1
                     else:
-                        bit = th.osr >> 15 if cfg >> 4 & 1 else th.osr & 1
                         th.osr = th.osr << 1 & M16 if cfg >> 4 & 1 else th.osr >> 1
                         if cfg >> 6 & 3 == 1:
                             th.crc = crc_step(crc, th.poly, bit)
-                    if aop == A_OUTOD and bit:
+                    if aop == A_OUTOD and line:
                         pins.append(self._release(apin))
                     else:
-                        pins.append((apin, bit, 1))
+                        pins.append((apin, line, 1))
                     if aop == A_OUTDIFF:
-                        pins.append((apin ^ 1, bit ^ 1, 1))
+                        pins.append((apin ^ 1, line ^ 1, 1))
                 elif aop == A_LO:
                     pins.append((apin, 0, 1))
                 elif aop == A_HI:
@@ -234,13 +275,14 @@ class Emu:
                     pins.append((apin, (self.out >> apin & 1) ^ 1, 1))
                 elif aop == A_Z:
                     pins.append(self._release(apin))
-                if rx:
-                    bit = level(cfg & 15)
-                    th.isr = th.isr << 1 & M16 | bit if cfg >> 5 & 1 else th.isr >> 1 | bit << 15
+                if rx and not again:
+                    th.isr = th.isr << 1 & M16 | got if cfg >> 5 & 1 else th.isr >> 1 | got << 15
                     if cfg >> 6 & 3 == 2 and not txcrc:
-                        th.crc = crc_step(crc, th.poly, bit)
+                        th.crc = crc_step(crc, th.poly, got)
                 take = cond == 2 or (cond == 3 and kind == W_EDGE_OR_TICK and not edge(wpin))
-                if cond == 1:
+                if again:
+                    take, nxt = False, pc
+                elif cond == 1:
                     th.x = th.x - 1 & M16
                     take = th.x != 0
                 if take:
@@ -265,7 +307,7 @@ class Emu:
             else:
                 take = (th.crc == 0, r == imm, r != imm, r < imm, r >= imm, r >> (imm & 15) & 1, not r >> (imm & 15) & 1,
                         level(sel), not level(sel), None, self.tx[t].empty, self.rx[t].full, self.flags >> (sel & 3) & 1,
-                        not self.flags >> (sel & 3) & 1, th.rxovf if sel & 1 else th.overrun)[cond]
+                        not self.flags >> (sel & 3) & 1, th.stufferr if sel & 2 else th.rxovf if sel & 1 else th.overrun)[cond]
             if take:
                 nxt = target % self.depth
 
@@ -305,13 +347,16 @@ class Emu:
 
         # ---- timer
         if restart or resync:
-            n = per >> 1 if half or not restart else per
+            n = per >> 1 if half or not (restart or manch_rx) else per
             th.tcnt, th.tacc, th.tick = max(n - 1, 0), 0, False
+            if restart or manch_rx:
+                th.phase = False
         else:
-            pending = th.tick + expire - (consume and avail)
+            pending = th.tick + ticks - (consume and avail)
             overrun = pending == 2 and not tclr
             th.tick = pending > 0 and not tclr
             if expire:
+                th.phase = th.phase or manch_rx
                 acc = th.tacc + frac
                 th.tcnt, th.tacc = per - 1 + (acc >> 8), acc & 0xFF
             elif per:
@@ -319,6 +364,7 @@ class Emu:
 
         th.overrun = th.overrun and not clrerr or overrun
         th.rxovf = th.rxovf and not clrerr or rxovf
+        th.stufferr = th.stufferr and not clrerr or stufferr
 
         if done:
             th.pc = nxt

@@ -10,6 +10,7 @@ levels at the end of it.
 import os
 import random
 import sys
+import zlib
 from collections import deque
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -807,6 +808,385 @@ class I2cTarget(I2cPins):
         assert (self.bus.scl, self.bus.sda, e.uio_oe) == (1, 1, 0)
 
 
+# ================================================================== 10BASE-T Ethernet
+def lsb_first(data):
+    return [b >> i & 1 for b in data for i in range(8)]
+
+
+def fcs(data):
+    return list(zlib.crc32(bytes(data)).to_bytes(4, "little"))
+
+
+def eth_decode(tx):
+    """Bytes behind the SFD if this burst on the transmit pair is a frame with perfect timing at 60 MHz, else None."""
+    bits, i = [], 0
+    while tx[i:i + 6] in ([0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0]):
+        bits.append(tx[i + 3])
+        i += 6
+    if bits[:64] != [1, 0] * 31 + [1, 1] or len(bits) % 8 or not 15 <= len(tx) - i <= 30 or 0 in tx[i:]:       # at least 250 ns high at the end
+        return None
+    return [sum(b << k for k, b in enumerate(bits[j:j + 8])) for j in range(64, len(bits), 8)]
+
+
+class Ethernet(Scenario):
+    """Both directions at the same time.  `sizes`: frames for the chip to send.  `frames`: what arrives, as (kind, bytes before the FCS) with
+    the kinds good, fcs (one bit is wrong), cut (the last bits are missing), pulse (a link pulse) and noise.
+    jitter: ns that every edge is off, in either direction; rest: level of the comparator without a signal; lost: bits missing at the start."""
+    leftover_flags = 7
+    GAP, LINK_NS = 576, 100
+
+    def __init__(self, sizes=(), frames=(), jitter=0.0, ppm=0, rest=0, lost=0, loop=False, stall=None, deaf=None, start=300.0, link=30,
+                 pulses=0, seed=0, **kw):
+        super().__init__([("ethernet.s", {"LINK": link})], seed, **kw)
+        rng = self.rng
+        self.sent = [[rng.getrandbits(8) for _ in range(n)] for n in sizes]
+        for f in self.sent:
+            self.to_chip[0].extend([len(f) & 255, len(f) >> 8] + f)
+        self.stall, self.pause = stall, 0          # (frame, clocks): the host pauses in the middle of this frame
+        self.pause_at = sum(len(f) + 2 for f in self.sent[stall[0] + 1:]) + len(self.sent[stall[0]]) // 2 if stall else -1
+        self.deaf, self.loop, self.link, self.pulses = deaf, loop, link, pulses       # deaf: frame that the host does not fetch
+        self.expected = [(f + fcs(f), True) for f in self.sent] if loop else []
+        ev, t, ns = [], start + rng.random(), CLK / 1e9 / (1 + ppm / 1e6)
+        for kind, n in frames:
+            data = [rng.getrandbits(8) for _ in range(n)]
+            bits = [1, 0] * 31 + [1, 1] + lsb_first(data + fcs(data))
+            if kind == "pulse":
+                ev += [(t, 1), (t + self.LINK_NS * ns, rest)]
+                t += 3000 * ns
+            elif kind == "noise":
+                for _ in range(rng.randrange(1, 9)):
+                    ev += [(t, 1 - rest), (t + rng.uniform(10, 60) * ns, rest)]
+                    t += rng.uniform(80, 900) * ns
+                t += 3000 * ns
+            else:
+                if kind == "fcs":
+                    bits[rng.randrange(64, len(bits))] ^= 1
+                if kind == "cut":
+                    del bits[len(bits) - rng.randrange(1, 8):]
+                got = [sum(b << k for k, b in enumerate(bits[i:i + 8])) for i in range(64, len(bits) - 7, 8)]
+                if t > 0:                          # else it began before the chip was started
+                    self.expected.append((got, kind == "good"))
+                level = rest
+                for i, v in enumerate([v for b in bits[lost:] for v in (1 - b, b)] + [1]):
+                    if v != level:
+                        ev.append((t + (50 * i + rng.uniform(-jitter, jitter)) * ns, v))
+                        level = v
+                t += 100 * len(bits[lost:]) * ns
+                ev.append((t + 300 * ns, rest))
+                t += (9600 + rng.choice((0, 0, rng.uniform(0, 3000)))) * ns
+        self.wave, self.end, self.rx = deque(ev), t if frames else 0, rest
+        self.line, self.busy, self.dv, self.ends, self.late, self.n_bursts = [], 0, 0, [], [], 0
+        self.limit += 60 * sum(sizes) + 2 * int(self.end)
+
+    def wires(self, uo, uio, oe):
+        tx, txn, dv = uo & 1, uo >> 1 & 1, uo >> 2 & 1
+        assert not tx & txn, "both ends of the pair are high"
+        assert not oe
+        self.line.append((tx, txn))
+        if self.busy and not tx | txn:
+            if self.busy > 6:
+                self.late.append(self.flags & 1)
+            self.n_bursts += 1
+        self.busy = self.busy + 1 if tx | txn else 0
+        if dv and not self.dv:
+            assert not self.flags & 6, "GOOD or BAD of the frame before"
+        if self.dv and not dv:                     # what the host has so far, what is in the FIFO, and the two flags
+            self.ends.append((len(self.from_chip[1]) + self.level, self.flags >> 1 & 3))
+        self.dv = dv
+        while self.wave and self.wave[0][0] < self.c + 1:
+            self.rx = self.wave.popleft()[1]
+        return (tx if self.loop else self.rx) | 0xFE, 0xFF
+
+    def clock(self, e):
+        self.level = len(e.rx[1].q)
+        return super().clock(e)
+
+    def host(self, e):
+        if len(self.to_chip[0]) == self.pause_at and self.pause < self.stall[1]:
+            self.pause += 1
+            return {}
+        if self.deaf is None:
+            return super().host(e)
+        rate, self.pop_rate = self.pop_rate, 0.0 if len(self.ends) == self.deaf else self.pop_rate
+        try:
+            return super().host(e)
+        finally:
+            self.pop_rate = rate
+
+    def finished(self):
+        return (self.c > self.end + 100 and len(self.late) == len(self.sent) and len(self.ends) >= len(self.expected)
+                and self.n_bursts >= len(self.sent) + self.pulses and not self.level and not self.busy)
+
+    def check(self, e):
+        bursts, t = [], 0
+        while t < len(self.line):                  # (start, levels of TX)
+            n = next((i for i in range(t, len(self.line)) if self.line[i] == (0, 0)), len(self.line)) - t
+            if n:
+                assert all(a != b for a, b in self.line[t:t + n]), "the pair is not driven to opposite levels"
+                bursts.append((t, [a for a, _ in self.line[t:t + n]]))
+            t += n + 1
+        frames = [(t, tx) for t, tx in bursts if tx != [1] * 6]
+        assert len(frames) == len(self.sent)
+        for i, ((_, tx), want) in enumerate(zip(frames, self.sent)):
+            broken = bool(self.stall) and self.stall[0] == i
+            assert eth_decode(tx) == (None if broken else want + fcs(want)), f"frame {i} on the wire"
+            assert self.late[i] == broken, "flag LATE"
+        for (t0, a), (t1, b) in zip(bursts, bursts[1:]):
+            gap = t1 - t0 - len(a)
+            assert gap >= self.GAP, f"only {gap} clocks between two transmissions"
+            if len(b) > 6 and self.push_rate == 1 and not self.stall:
+                assert gap <= self.GAP + 20, f"{gap} clocks of idle line although a frame is waiting"
+            if len(b) == 6:
+                assert abs(gap - self.link * self.GAP) < 30, f"link pulse after {gap} clocks"
+        assert len(bursts) - len(frames) >= self.pulses
+        got, i = [], 0
+        for total, flags in self.ends:
+            assert flags in (1, 2), "either GOOD or BAD"
+            got.append((self.from_chip[1][i:total], flags == 1))
+            i = total
+        if self.deaf is not None:
+            self.expected[self.deaf] = (self.expected[self.deaf][0][:8], False)
+        assert i == len(self.from_chip[1]) and got == self.expected, (got, self.expected)
+
+
+# ================================================================== USB, low speed
+OUT, IN, SETUP, DATA0, DATA1, ACK, NAK, STALL = 0xE1, 0x69, 0x2D, 0xC3, 0x4B, 0xD2, 0x5A, 0x1E
+
+
+def usb_crc(bits, width, poly):
+    """As in chapter 8 of the USB 2.0 specification: shifts left, starts with ones, sent inverted with the highest bit first."""
+    r, top = (1 << width) - 1, 1 << width - 1
+    for b in bits:
+        r = (r << 1 ^ (poly if bool(r & top) != bool(b) else 0)) & 2 * top - 1
+    return [1 - (r >> i & 1) for i in reversed(range(width))]
+
+
+def usb_bits(pid, payload=()):
+    """The bits of a packet from the PID to the CRC.  payload: bytes, of which a token has two with 11 bits of use."""
+    bits = lsb_first(payload)
+    if pid & 3 == 1:
+        bits = bits[:11] + usb_crc(bits[:11], 5, 0b00101)
+    elif pid & 3 == 3:
+        bits += usb_crc(bits, 16, 0x8005)
+    return lsb_first([pid]) + bits
+
+
+def usb_stuff(bits):
+    out, ones = [], 0
+    for b in bits:
+        out.append(b)
+        ones = ones + 1 if b else 0
+        if ones == 6:
+            out.append(0)
+            ones = 0
+    return out
+
+
+def usb_symbols(bits):
+    """K and J of stuffed bits, after J."""
+    out, s = [], "J"
+    for b in bits:
+        s = s if b else "KJ"[s == "K"]
+        out.append(s)
+    return out
+
+
+SYNC = [0] * 7 + [1]
+LINES = {"J": (0, 1), "K": (1, 0), "0": (0, 0)}    # DP, DM
+
+
+def usb_ends_with_six_ones(rng):
+    """Data whose CRC ends with six ones: a stuffed bit just before the EOP."""
+    while True:
+        d = [rng.getrandbits(8) for _ in range(rng.randrange(1, 9))]
+        if usb_stuff(SYNC + usb_bits(DATA0, d))[-7:] == [1] * 6 + [0]:
+            return d
+
+
+class Usb(Scenario):
+    """One bus, on which the chip and another device send packets in turn.  plan: (who, kind, PID, payload) with who = chip or dev.
+    Kinds of the chip: good, eop (an EOP alone), late (the host pauses in the middle).  Kinds of the device: good, eop, crc (one bit is wrong), long
+    (one byte too many), cut (the last bits are missing), stuff (a 1 instead of a stuffed 0), none (nothing after SYNC), joined (it began
+    before the chip was started).
+    error: how much faster the device is; jitter and skew (DP after DM) in clocks; lost: symbols missing from its SYNC; se0: clocks."""
+    idle = (0xFF, 0xFD)
+    leftover, leftover_flags = 0x03, 1
+    BIT = 40
+
+    def __init__(self, plan, error=0.0, jitter=0.0, skew=0.0, lost=0, se0=80.0, gap=None, deaf=None, seed=0, **kw):
+        super().__init__([("usb_ls.s", {})], seed, **kw)
+        self.plan, self.bit, self.jitter, self.skew = deque(plan), self.BIT / (1 + error), jitter, skew
+        self.lost, self.se0, self.gap, self.deaf = lost, se0, gap, deaf      # deaf: numbers of packets that the host does not fetch
+        self.ev, self.state, self.driving = deque(), [0, 1], False
+        self.quiet, self.chip_left, self.done, self.need = 0, 0, 0, 200
+        self.sent, self.expected, self.line, self.oe, self.late = [], [], [], 0, []
+        self.pause, self.pause_at = 0, -1
+        self.limit = 200_000
+
+    def _device(self, kind, pid, payload):
+        rng, bit = self.rng, self.bit
+        bits = usb_bits(pid, payload) if pid is not None else []
+        if kind == "crc":
+            bits[rng.randrange(8, len(bits))] ^= 1
+        if kind == "long":
+            bits += [rng.getrandbits(1) for _ in range(8)]
+        if kind == "cut":
+            del bits[len(bits) - rng.randrange(1, 8):]
+        n = len(bits)
+        raw = usb_stuff(SYNC + bits)
+        if kind == "stuff":
+            at = next(i for i in range(14, len(raw)) if raw[i - 6:i] == [1] * 6)       # the first stuffed bit: its sixth one is the bit before
+            raw[at], n = 1, at - 1 - 8
+        if kind != "eop":
+            data = [sum(b << k for k, b in enumerate(bits[i:i + 8])) for i in range(0, n - 7, 8)]
+            if kind != "joined":
+                self.expected.append((data, kind == "good"))
+        symbols = usb_symbols(raw)[self.lost:] if kind != "eop" else []
+        start = self.c + rng.random() - (bit * (20 + rng.randrange(len(symbols) - 40)) if kind == "joined" else 0)
+        ev, now, t = [], "J", start
+        for s in symbols + ["0"]:
+            if s != now:
+                late = rng.uniform(-self.jitter, self.jitter)
+                for line, extra in (1, 0), (0, self.skew):
+                    if LINES[s][line] != LINES[now][line]:
+                        ev.append((t + late + extra, line, LINES[s][line]))
+            now, t = s, t + (bit if s != "0" else self.se0)
+        ev += [(t, 1, 1), (t + bit, None, 0)]
+        self.ev, self.driving = deque(sorted(ev, key=lambda x: x[0])), True
+
+    def _next(self):
+        if self.driving or self.oe or self.chip_left or self.quiet < self.need or not self.plan:
+            return
+        if self.plan[0][0] == "dev":
+            _, kind, pid, payload = self.plan.popleft()
+            self._device(kind, pid, payload)
+        while not self.driving and self.plan and self.plan[0][0] == "chip":       # as many as there are, so that they follow each other
+            _, kind, pid, payload = self.plan.popleft()
+            data = [] if kind == "eop" else [pid] + list(payload)
+            self.to_chip[0].extend([len(data)] + data)
+            self.sent.append((kind, pid, payload))
+            self.chip_left += 1
+            if kind != "eop":
+                self.expected.append((None, False) if kind == "late" else
+                                     ([sum(b << k for k, b in enumerate(usb_bits(pid, payload)[i:i + 8]))
+                                       for i in range(0, len(usb_bits(pid, payload)), 8)], True))
+            if kind == "late":
+                self.pause_at = len(payload) // 2
+                break
+        g = self.gap if self.gap is not None else self.rng.choice((2, 2, self.rng.uniform(2, 12)))
+        self.need = self.BIT * (max(g, 12) if kind in ("stuff", "joined", "late") or self.deaf else g) + 1
+
+    def wires(self, uo, uio, oe):
+        self._next()
+        assert oe & 3 in (0, 3), "only one of the lines is driven"
+        if self.oe and not oe & 3:
+            self.chip_left -= 1
+            self.late.append(self.flags & 1)
+        self.oe = oe & 3
+        while self.ev and self.ev[0][0] < self.c + 1:
+            _, line, v = self.ev.popleft()
+            if line is None:
+                self.driving = False
+            else:
+                self.state[line] = v
+        assert self.c < 3 or not (self.oe and self.driving), "chip and device drive the bus at the same time"
+        dp, dm = (uio >> 1 & 1, uio & 1) if self.oe and self.c >= 3 else self.state if self.driving else (0, 1)
+        self.quiet = self.quiet + 1 if (dp, dm) == (0, 1) else 0
+        self.line.append((dp, dm, self.oe))
+        return 0xFF, 0xFC | dp << 1 | dm
+
+    def host(self, e):
+        if len(self.to_chip[0]) == self.pause_at and self.pause < 600:
+            self.pause += 1
+            return {}
+        if self.deaf is None:
+            return super().host(e)
+        rate, self.pop_rate = self.pop_rate, 0.0 if len(self.expected) - 1 in self.deaf else self.pop_rate
+        try:
+            return super().host(e)
+        finally:
+            self.pop_rate = rate
+
+    def finished(self):
+        return not (self.plan or self.driving or self.chip_left or self.to_chip[0]) and self.quiet > 20 * self.BIT
+
+    def reports(self):
+        """[(bytes, intact)] from what thread 1 has told the host."""
+        got, now, q = [], [], deque(self.from_chip[1])
+        while q:
+            tag = q.popleft()
+            assert tag in (1, 2, 3), f"{tag} is not the start of a report"
+            if tag == 1:
+                now.append(q.popleft())
+            else:
+                got.append((now, tag == 2))
+                now = []
+        assert not now, "a packet without an end"
+        return got
+
+    def check(self, e):
+        assert e.rx[1].empty
+        spans, t = [], 3
+        while t < len(self.line):
+            n = next((i for i in range(t, len(self.line)) if not self.line[i][2]), len(self.line)) - t
+            if n:
+                spans.append((t, n))
+            t += n + 1
+        assert len(spans) == len(self.sent) == len(self.late)
+        for (t, n), (kind, pid, payload), late in zip(spans, self.sent, self.late):
+            assert late == (kind == "late"), "flag LATE"
+            if late:
+                continue
+            want = ["J"] + (usb_symbols(usb_stuff(SYNC + usb_bits(pid, payload))) if kind == "good" else []) + ["0", "0", "J"]
+            lead = n - self.BIT * (len(want) - 1)            # the first J is a little shorter or longer than a bit
+            assert 0 < lead - self.BIT + 5 < 10, f"{n} clocks for {len(want)} symbols"
+            for i, s in enumerate(want):
+                a = t + (lead + self.BIT * (i - 1) if i else 0)
+                cell = {x[:2] for x in self.line[a:t + lead + self.BIT * i]}
+                assert cell == {LINES[s]}, f"symbol {i} of {len(want)} is {cell}, not {s}"
+        ends = [i for i in range(1, len(self.line)) if self.line[i - 1][:2] == (0, 0) != self.line[i][:2]]
+        for (t, _), before in ((s, max((i for i in ends if i <= s[0]), default=None)) for s in spans):
+            first = next(i for i in range(t, len(self.line)) if self.line[i][:2] != (0, 1))
+            assert before is None or first - before >= 2 * self.BIT, "less than two bits of J between packets"
+        got = self.reports()
+        if self.deaf is None:
+            assert len(got) == len(self.expected), (got, self.expected)
+            for g, w in zip(got, self.expected):
+                assert g == w or (w[0] is None and not g[1]), (g, w)
+        else:
+            first, last = min(self.deaf), max(self.deaf)
+            tail = self.expected[last + 1:]
+            assert got[:first] == self.expected[:first] and tail and got[-len(tail):] == tail, (got, self.expected)
+            assert any(not ok for _, ok in got) and all(g in self.expected for g in got if g[1]), (got, self.expected)
+
+
+def usb_packets(rng, who, n, longest=8):
+    """Every kind of packet, long rows of ones, and stuffed bits before the EOP."""
+    out = [(rng.choice((OUT, IN, SETUP)), [0xFF, 0x07]), (DATA1, [0xFF] * longest), (DATA0, []), (ACK, []), (DATA0, usb_ends_with_six_ones(rng)),
+           (IN, [rng.getrandbits(8), rng.getrandbits(3)]), (NAK, []), (DATA1, [0x00, 0x7E, 0x3F, 0xFC][:longest])]
+    while len(out) < n:
+        out.append((rng.choice((DATA0, DATA1)), [rng.choice((0xFF, rng.getrandbits(8))) for _ in range(rng.randrange(longest + 1))]))
+    rng.shuffle(out)
+    return [(who, "good", *p) for p in out[:n]]
+
+
+def usb_mix(seed):
+    rng = random.Random(f"mix-{seed}")
+    plan = usb_packets(rng, "chip", 8) + usb_packets(rng, "dev", 8) + [("chip", "eop", None, ()), ("dev", "eop", None, ())]
+    rng.shuffle(plan)
+    return plan
+
+
+def usb_faults(seed):
+    rng = random.Random(f"faults-{seed}")
+    data = [rng.getrandbits(8) for _ in range(4)]
+    bad = [("dev", "crc", DATA0, data), ("dev", "crc", IN, [0x15, 2]), ("dev", "long", ACK, ()), ("dev", "cut", DATA1, data), ("dev", "cut", ACK, ()),
+           ("dev", "stuff", DATA0, [1, 0xFF, 0xFF, 3]), ("dev", "none", None, ()), ("dev", "long", DATA1, data), ("dev", "cut", SETUP, [0x81, 5])]
+    rng.shuffle(bad)
+    good = usb_packets(rng, "dev", len(bad), 4)
+    return [("dev", "joined", DATA0, [0xFF, 0x80, 0x7F, 0xFE, 0, 0, 0, 1])] + [p for pair in zip(bad, good) for p in pair]
+
+
 # ================================================================== what the tests run
 SCENARIOS = {
     "uart": {
@@ -833,6 +1213,27 @@ SCENARIOS = {
         "1 MHz": lambda s: I2cTarget(1_000_000, rise=7, seed=s, n_ops=20),
         "1 MHz, answers on demand": lambda s: I2cTarget(1_000_000, seed=s, n_ops=20, addr=0x21, push_rate=.01, on_demand=True),
         "1 MHz, long transfers, slow host": lambda s: I2cTarget(1_000_000, seed=s, n_ops=8, longest=16, push_rate=.002, pop_rate=.001),
+    },
+    "ethernet": {
+        "both directions, line rests low": lambda s: Ethernet((60, 1, 23), [("good", 60), ("good", 9), ("good", 20)], seed=s),
+        "8 ns of jitter, 100 ppm fast, line rests high": lambda s: Ethernet((), [("good", 60), ("good", 100), ("good", 31)], 8.0, 100, 1, seed=s),
+        "8 ns of jitter, 100 ppm slow, part of the preamble": lambda s: Ethernet((), [("good", 60), ("good", 100), ("good", 31)], 8.0, -100, 0, 41, seed=s),
+        "damaged frames, link pulses, noise": lambda s: Ethernet((), [("fcs", 20), ("good", 14), ("pulse", 0), ("cut", 17), ("good", 15), ("noise", 0),
+                                                                      ("good", 16), ("noise", 0), ("pulse", 0), ("good", 1)], 4.0, 50, s & 1, seed=s),
+        "started during a frame": lambda s: Ethernet((), [("good", 60), ("good", 21), ("good", 22)], 4.0, start=-700 - 97 * s, seed=s),
+        "one frame not fetched": lambda s: Ethernet((), [("good", 20), ("good", 30), ("good", 25)], 2.0, deaf=1, seed=s),
+        "the host is late with one frame": lambda s: Ethernet((20, 40, 30), stall=(1, 300), seed=s),
+        "wired to itself, slow host between the frames": lambda s: Ethernet((60, 2, 45, 46), loop=True, pulses=3, link=5, seed=s),
+        "longest frame, wired to itself": lambda s: Ethernet((1514,), loop=True, seed=s),
+    },
+    "usb_ls": {
+        "both sides in turn": lambda s: Usb(usb_mix(s), seed=s),
+        "device 1.5 % fast, jitter, half a SYNC": lambda s: Usb(usb_packets(random.Random(s), "dev", 9), .015, 3.0, 2.0, 4, seed=s),
+        "device 1.5 % slow, jitter, shortest EOP": lambda s: Usb(usb_packets(random.Random(s), "dev", 9), -.015, 3.0, 0.0, 1, 40.3, 2, seed=s),
+        "damaged packets, started during a packet": lambda s: Usb(usb_faults(s), seed=s),
+        "the host is late with one packet": lambda s: Usb([("chip", "good", ACK, ()), ("chip", "late", DATA0, [5] * 12), ("chip", "good", DATA1, [1, 2]),
+                                                           ("dev", "good", ACK, ())], seed=s),
+        "two packets not fetched": lambda s: Usb(usb_packets(random.Random(s), "dev", 8, 6), deaf=(3, 4), gap=12, seed=s),
     },
 }
 for _m in range(4):

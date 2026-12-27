@@ -154,6 +154,20 @@ def test_legal_instructions_are_not_disassembled_as_data(line):
     (".thread 2", "use: .thread"),
     (".org 5", "unknown directive"),
     ("mov per, period(60000000, 100)", "does not fit"),
+    ("drive uo0, 2", "level 2 is outside"),
+    ("drive uo0", "2 operand"),
+    ("wait level ui0", "2 operand"),
+    ("wait level uo0, 1", "not an input"),
+    ("bpin ui0, 1", "3 operand"),
+    ("bpin ui0, ui1, 0", "level must be a number"),
+    ("drive uo0, 1 | lo uo0", "same pin"),
+    ("mov x, 1 < 2 < 3", "cannot evaluate"),
+    ("mov x, ui0 == ui0", "cannot evaluate"),
+    (".else", "unexpected"),
+    (".endif", "unexpected"),
+    (".if 1\n.else\n.else", "unexpected"),
+    (".if later", "unknown name"),
+    (".if 0\n.endif 1", "unexpected"),
     ("mov per, period(1000, 1010)", "does not fit"),
 ])
 def test_errors_name_the_line(line, message):
@@ -182,6 +196,49 @@ def test_expressions():
     assert [w & 0xFFFF for w in p.words[0]] == [520, 213, 11 | 1 << 5 | 2 << 6, 34 ^ 1, 10]    # 60e6/115200 = 520.8333 = 520 + 213.3/256
 
 
+def test_operations_chosen_by_a_constant():
+    for v, (drive, wait, branch) in enumerate((("lo", "low", "bpl"), ("hi", "high", "bph"))):
+        assert one(f"drive uo3, {v} | in") == one(f"{drive} uo3 | in")
+        assert one(f"tgl uo1 | drive uio3, 1 - {1 - v}") == one(f"tgl uo1 | {drive} uio3")
+        assert one(f"wait level uio2, {v} | out uo1") == one(f"wait {wait} uio2 | out uo1")
+        assert one(f"wait level ui2, {v} | setf 1") == one(f"wait {wait} ui2 | setf 1")
+        assert one(f"bpin ui4, {v}, 9") == one(f"{branch} ui4, 9")
+
+
+def test_conditional_assembly():
+    src = """
+        .equ A 1
+        .equ B A + 1 ; a comment
+        .if A == 1
+          mov x, B
+          .if B > 2
+            frob, this line is never read
+            .if nonsense
+            .else
+            .endif
+          .else
+l:          mov x, 11
+          .endif
+        .else
+l:        mov x, 12
+          .if A
+            mov x, 13
+          .endif
+        .endif
+        jmp l"""
+    values = lambda **d: [w & 0xFFFF for w in assemble(src, defines=d).words[0][:-1]]
+    assert values() == [2, 11]
+    assert values(A=0) == [12]
+    assert values(A="3 - 1") == [12, 13]
+    assert values(B=2) == [2, 11] and values(A="1", B="0") == [0, 11]
+    with pytest.raises(AsmError, match="no .equ for C"):
+        assemble(src, defines={"C": 1})
+    with pytest.raises(AsmError, match="line 2: '.if' without"):
+        assemble("nop\n.if 1\nnop")
+    assert [one(f"mov x, {e}") & 1 for e in ("1 < 2", "2 <= 1", "1 != 2", "2 > 1", "1 >= 2", "3 == 3")] == [1, 0, 1, 1, 0, 1]
+    assert assemble(".equ P uo0\n lo P", defines={"P": "uio3"}).words[0] == [one("lo uio3")]
+
+
 def test_command_line(tmp_path):
     src, out = tmp_path / "p.s", tmp_path / "p.hex"
     src.write_text("lo uo0\n.thread 1\nhalt\n")
@@ -189,6 +246,9 @@ def test_command_line(tmp_path):
     assert run(src, "-o", out).returncode == 0
     assert out.read_text() == "@0\n00200000\n@40\nb0000020\n"
     assert "b0000020  halt" in run(src).stdout
+    src.write_text(".equ N 1\nmov x, N\n")
+    assert "mov x, 1\n" in run(src).stdout and "mov x, 7\n" in run(src, "-D", "N=7").stdout
+    assert run(src, "-D", "N").returncode == 1 and "no .equ for M" in run(src, "-D", "M=1").stderr
     src.write_text("bad\n")
     r = run(src, "-o", tmp_path / "none.hex")
     assert r.returncode == 1 and "line 1: unknown instruction 'bad'" in r.stderr and not (tmp_path / "none.hex").exists()

@@ -1,0 +1,864 @@
+"""What is around the chip when it runs the programs of examples/: a host at the FIFOs and devices on the pins.
+
+A Scenario is a program, a host and some devices.  run_on_model() plays it with model/emu_model.py alone (tests/test_examples.py),
+tb/test_protocols.py with the RTL and the model in lockstep.  The devices are written from the protocols, not from the programs, and they
+check the timing of the bus: a program that is wrong in the same way on the model and on the RTL fails here.
+
+Time is counted in core clocks from the start of the threads.  During clock n the devices see the outputs of clock n; the chip samples their
+levels at the end of it.
+"""
+import os
+import random
+import sys
+from collections import deque
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _d in ("toolchain", "model"):
+    sys.path.insert(0, os.path.join(ROOT, _d))
+
+import asm  # noqa: E402
+from emu_model import N_THREADS, Emu  # noqa: E402
+
+CLK = 60_000_000
+ILLEGAL = 0xFFFFFFFF                       # fills the rest of a bank, so that leaving the program shows up
+
+
+def words_of(name, defines=None):
+    with open(os.path.join(ROOT, "examples", name), encoding="utf-8") as f:
+        return asm.assemble(f.read(), defines=defines).words
+
+
+def advance(e, ui, uio, h):
+    """One clock edge of the model with these pins and host inputs.  The FIFOs decide with their state before the edge."""
+    t = h.get("thr", 0)
+    push = h.get("push") is not None and not e.tx[t].full
+    pop = h.get("pop") and not e.rx[t].empty
+    e.step(ui, uio)
+    if push:
+        e.tx[t].q.append(h["push"])
+    if pop:
+        e.rx[t].q.popleft()
+    if h.get("prog"):
+        e.imem[t][h["prog"][0]] = h["prog"][1]
+    if h.get("run") is not None:
+        for i in range(N_THREADS):
+            if (h["run"] >> i & 1) != e.run[i]:
+                (e.stop if e.run[i] else e.start)(i)
+
+
+class Scenario:
+    limit = 60_000                         # clocks
+    tail = 60                              # clocks to go on for after everything has happened
+    idle = (0xFF, 0xFF)                    # ui and uio before the start
+    leftover = 0                           # uio pins that the program before has left driving low
+    leftover_flags = 0                     # and shared flags that it has left set
+
+    def __init__(self, programs, seed=0, push_rate=1.0, pop_rate=1.0):
+        """programs: [(file, defines)].  The rates are the probability per clock that the host does what it could do."""
+        self.rng = random.Random(f"{type(self).__name__}-{seed}")
+        self.words = [[] for _ in range(N_THREADS)]
+        for name, defines in programs:
+            for t, w in enumerate(words_of(name, defines)):
+                if w:
+                    assert not self.words[t], "two programs for one thread"
+                    self.words[t] = w
+        self.push_rate, self.pop_rate = push_rate, pop_rate
+        self.to_chip = [deque() for _ in range(N_THREADS)]
+        self.from_chip = [[] for _ in range(N_THREADS)]
+        self.c = 0
+
+    run = property(lambda s: sum(bool(w) << t for t, w in enumerate(s.words)))
+
+    def before(self):
+        """A program for thread 0 that runs before the one under test."""
+        return asm.assemble(f"mov uio, {self.leftover << 8}\n .word {0xB0000020 | self.leftover_flags << 8}").words[0]      # halt | setf
+
+    def host(self, e):
+        """At most one byte per clock, like the host link."""
+        can = [(t, True) for t in range(N_THREADS) if self.to_chip[t] and not e.tx[t].full and self.rng.random() < self.push_rate]
+        can += [(t, False) for t in range(N_THREADS) if not e.rx[t].empty and self.rng.random() < self.pop_rate]
+        if not can:
+            return {}
+        t, push = self.rng.choice(can)
+        if push:
+            return {"thr": t, "push": self.to_chip[t].popleft()}
+        self.from_chip[t].append(e.rx[t].q[0])
+        return {"thr": t, "pop": True}
+
+    def clock(self, e):
+        """The inputs of the chip for this clock: ui, uio, host."""
+        self.flags = e.flags
+        ui, uio = self.wires(e.uo_out, e.uio_out, e.uio_oe)
+        h = self.host(e)
+        self.c += 1
+        return ui & 0xFF, uio & 0xFF, h
+
+    def finish(self, e):
+        assert not any(th.halted for th in e.th), [vars(th) for th in e.th]
+        self.check(e)
+
+    # for the subclasses
+    def wires(self, uo, uio, oe):
+        raise NotImplementedError
+
+    def finished(self):
+        raise NotImplementedError
+
+    def check(self, e):
+        raise NotImplementedError
+
+
+def run_on_model(s, words=None):
+    e = Emu()
+    e.load(0, s.before())
+    for h in {"run": 1}, {}, {}, {"run": 0}:
+        advance(e, *s.idle, h)
+    assert (e.uio_oe, e.flags) == (s.leftover, s.leftover_flags)
+    for t, w in enumerate(words or s.words):
+        e.load(t, w + [ILLEGAL] * (e.depth - len(w)))
+    for _ in range(4):
+        advance(e, *s.idle, {})
+    advance(e, *s.idle, {"run": s.run})
+    left = s.tail
+    while left:
+        assert s.c < s.limit, f"not finished after {s.c} clocks: pc {[th.pc for th in e.th]}, host got {s.from_chip}"
+        advance(e, *s.clock(e))
+        left -= s.finished()
+    s.finish(e)
+    return e
+
+
+# ================================================================== UART
+def uart_wave(frames, bit, start):
+    """[(time, level)].  A frame is (byte, stop bit level, idle bits after it), or ('glitch', length in bits, idle bits after it)."""
+    ev, t = [], start
+    for what, arg, gap in frames:
+        if what == "glitch":
+            ev += [(t, 0), (t + arg * bit, 1)]
+            t += arg * bit
+        else:
+            for v in [0] + [what >> i & 1 for i in range(8)] + [arg]:
+                ev.append((t, v))
+                t += bit
+            ev.append((t, 1))
+        t += gap * bit
+    return ev, t
+
+
+def uart_decode(line, bit):
+    """Bytes and start times of a recorded line.  Every edge has to be within one clock of its place, counted from the start bit."""
+    got, starts, t = [], [], 0
+    changes = [i for i in range(1, len(line)) if line[i] != line[i - 1]]
+    while 0 in line[t:]:
+        t = line.index(0, t)
+        if t + 10 * bit > len(line):
+            break
+        for c in changes:
+            if t <= c < t + 9.5 * bit:
+                k = round((c - t) / bit)
+                assert abs(c - t - k * bit) <= 1, f"edge {c - t} clocks after the start bit, bit time {bit}"
+        s = [line[int(t + (i + .5) * bit)] for i in range(10)]
+        assert s[9] == 1, "stop bit"
+        got.append(sum(b << i for i, b in enumerate(s[1:9])))
+        starts.append(t)
+        t = int(t + 9.5 * bit)
+    return got, starts
+
+
+class Uart(Scenario):
+    """Both directions at the same time, with unrelated data.  `error`: how much faster the bits of the other side are."""
+
+    def __init__(self, rate, error=0.0, n=8, seed=0, bad_frames=False, overflow=False, pins=(0, 0), **kw):
+        super().__init__([("uart.s", {"RATE": rate, "TX": f"uo{pins[0]}", "RX": f"ui{pins[1]}"})], seed, **kw)
+        self.pins = pins
+        rng, self.bit = self.rng, CLK / rate
+        self.sent = [0x00, 0xFF, 0x55, 0x80, 0x01][:n] + [rng.getrandbits(8) for _ in range(n - 5)]
+        self.to_chip[0].extend(self.sent)
+        frames, self.expected = [], []
+        for i in range(n):
+            if bad_frames and rng.random() < .5:           # nothing of this may arrive
+                frames.append(rng.choice([("glitch", rng.uniform(.1, .4), 1.5), (rng.getrandbits(8), 0, 1.5)]))
+            b = rng.choice((0x00, 0xFF, rng.getrandbits(8)))
+            frames.append((b, 1, rng.choice((0, 0, rng.random() * 3))))
+            self.expected.append(b)
+        self.overflow = overflow               # the host does not listen before the end
+        self.wave, self.end = uart_wave(frames, self.bit / (1 + error), 3 * self.bit + rng.random())
+        self.wave = deque(self.wave)
+        self.rx, self.line, self.t_low = 1, [], 0
+
+    def wires(self, uo, uio, oe):
+        uo = uo >> self.pins[0] & 1
+        self.line.append(uo)
+        if not uo:
+            self.t_low = self.c
+        while self.wave and self.wave[0][0] < self.c + 1:
+            self.rx = self.wave.popleft()[1]
+        return self.rx << self.pins[1], 0xFF
+
+    def host(self, e):
+        self.pop_rate = 0.0 if self.overflow and self.c < self.end + self.bit else self.pop_rate or 1.0
+        return super().host(e)
+
+    def finished(self):
+        return self.c > max(self.end + self.bit, self.t_low + 12 * self.bit) and not self.to_chip[0]
+
+    def check(self, e):
+        assert self.line.index(1) <= 2, "TX has to go high at once"
+        line = self.line[self.line.index(1):]
+        got, starts = uart_decode(line, self.bit)
+        assert got == self.sent, (got, self.sent)
+        assert starts[0] >= int(self.bit), "a whole bit of idle line before the first start bit"
+        assert all((t - starts[0] + 1) % self.bit <= 2.5 for t in starts), "start bits are a whole number of bits apart"
+        if self.push_rate == 1:
+            for i, t in enumerate(starts):
+                assert abs(t - starts[0] - 10 * i * self.bit) <= 1, "bytes must follow each other without a gap"
+        want = self.expected[:8] if self.overflow else self.expected
+        assert self.from_chip[1] == want, (self.from_chip[1], want)
+        assert e.th[1].rxovf == (len(want) < len(self.expected))
+
+
+# ================================================================== SPI
+class SpiTargetDevice:
+    """A target at the pins of examples/spi_controller.s.  MISO is wrong until `delay` clocks after the edge that changes it."""
+
+    def __init__(self, mode, half, delay, answer):
+        self.cpol, self.cpha, self.half, self.delay = mode >> 1, mode & 1, half, delay
+        self.answer = answer                   # function: next byte to send
+        self.frames, self.bits, self.out = [], [], []
+        self.cs, self.sck, self.mosi = 1, self.cpol, 0
+        self.miso, self.valid_at = 1, 0
+        self.t_edge = self.t_mosi = self.t_sample = self.t_cs = -10 ** 6
+        self.phases = []
+
+    def _next_bit(self, t):
+        if not self.out:
+            b = self.answer()
+            self.out = [b >> i & 1 for i in range(7, -1, -1)]
+        self.miso, self.valid_at = self.out.pop(0), t + self.delay
+
+    def step(self, t, cs, sck, mosi):
+        least = int(self.half)                 # a fractional period makes some half periods one clock longer
+        if cs != self.cs:
+            assert sck == self.sck == self.cpol, "SCK must rest at CPOL when CS changes"
+            assert t - self.t_edge >= least and t - self.t_cs >= least, "CS too close to SCK or to its own last change"
+            if not cs:
+                assert t - self.t_cs >= 2 * least, "CS high time"
+                self.bits, self.out = [], []
+                if not self.cpha:
+                    self._next_bit(t)
+            else:
+                assert len(self.bits) % 8 == 0 and self.bits, f"{len(self.bits)} bits in a frame"
+                self.frames.append([int("".join(map(str, self.bits[i:i + 8])), 2) for i in range(0, len(self.bits), 8)])
+            self.t_cs = t
+        if mosi != self.mosi:
+            assert cs or t - self.t_sample >= least, "MOSI hold time"
+            self.t_mosi = t
+        if sck != self.sck:
+            assert not cs, "SCK moves without CS"
+            assert t - max(self.t_edge, self.t_cs) >= least, f"half period of {t - max(self.t_edge, self.t_cs)} clocks"
+            if self.t_edge > self.t_cs:
+                self.phases.append(t - self.t_edge)
+            leading = sck != self.cpol
+            if leading != bool(self.cpha):     # sampling edge
+                assert t - self.t_mosi >= least, "MOSI setup time"
+                self.bits.append(mosi)
+                self.t_sample = t
+            else:
+                self._next_bit(t)
+            self.t_edge = t
+        self.cs, self.sck, self.mosi = cs, sck, mosi
+        return self.miso if t >= self.valid_at else self.miso ^ 1
+
+
+class SpiController(Scenario):
+    def __init__(self, mode, rate, sizes=(1, 3, 2), delay=None, seed=0, **kw):
+        super().__init__([("spi_controller.s", {"RATE": rate, "CPOL": mode >> 1, "CPHA": mode & 1})], seed, **kw)
+        self.half = CLK / (2 * rate)
+        self.answers = []
+        self.dev = SpiTargetDevice(mode, self.half, int(self.half) - 3 if delay is None else delay, self._answer)
+        self.sent = [[self.rng.getrandbits(8) for _ in range(n)] for n in sizes]
+        for f in self.sent:
+            self.to_chip[0].extend([0] * self.rng.randrange(2) + [len(f)] + f)      # a frame of 0 bytes is no frame
+        self.started = False
+
+    def _answer(self):
+        self.answers.append(self.rng.getrandbits(8))
+        return self.answers[-1]
+
+    def wires(self, uo, uio, oe):
+        self.started |= uo >> 2 & 1            # CS# goes high in the first clock
+        miso = self.dev.step(self.c, uo >> 2 & 1, uo & 1, uo >> 1 & 1) if self.started else 1
+        return miso | 0xFE, 0xFF
+
+    def finished(self):
+        return len(self.dev.frames) == len(self.sent) and len(self.from_chip[0]) == sum(map(len, self.sent))
+
+    def check(self, e):
+        assert self.dev.frames == self.sent
+        want, i = [], 0
+        for f in self.sent:                    # with CPHA = 0 the target also prepares a byte that nobody fetches
+            want += self.answers[i:i + len(f)]
+            i += len(f) + (not self.dev.cpha)
+        assert self.from_chip[0] == want
+        if self.push_rate == self.pop_rate == 1 and self.half >= 5:
+            assert max(self.dev.phases) <= -(-self.half // 1), "a pause between the bytes"
+            assert abs(sum(self.dev.phases) / len(self.dev.phases) - self.half) < .1, "SCK frequency"
+
+
+class SpiTarget(Scenario):
+    """A controller for examples/spi_target.s.  `half`, `lead` (CS# low to the first edge), `gap` (CS# high) in clocks, any fraction.
+    frames: numbers of bits.  answers: bytes that the host has for the target; the rest is answered with 0xFF."""
+    RELEASE = 7                                # clocks from CS# high to MISO released
+    leftover, leftover_flags = 0x10, 1
+
+    def __init__(self, mode, half, frames=(8, 24, 16), answers=None, lead=None, gap=None, start=40.0, skew=0.0, noise=False, overflow=False, in_gap=False, seed=0, **kw):
+        super().__init__([("spi_target.s", {"CPOL": mode >> 1, "CPHA": mode & 1})], seed, **kw)
+        rng, cpol, cpha = self.rng, mode >> 1, mode & 1
+        lead, gap = lead or max(half, 8), gap or max(2 * half, 12)
+        n_bytes = sum((n + 7) // 8 for n in frames)
+        self.overflow = overflow               # the host does not listen before the end
+        self.answers = [rng.getrandbits(8) for _ in range(n_bytes if answers is None else answers)]
+        self.batches = deque()                 # in_gap: the host has the answers for a frame only after the frame before
+        if in_gap:
+            left = list(self.answers)
+            for n in frames:
+                self.batches.append([left.pop(0) for _ in range((n + 7) // 8)])
+        else:
+            self.to_chip[1].extend(self.answers)
+        self.bits = [[rng.getrandbits(1) for _ in range(n)] for n in frames]
+        ev, t = [], start + rng.random()       # (time, signal, level); signal "?" is a sample
+        for bits in self.bits:
+            ev += [(t, "cs", 0)] + ([] if cpha or not bits else [(t, "mosi", bits[0])])
+            t += lead
+            for i, b in enumerate(bits):
+                if cpha:
+                    ev += [(t, "sck", 1 - cpol), (t + rng.random() * skew, "mosi", b), (t + half, "sck", cpol), (t + half, "?", 0)]
+                else:
+                    ev += [(t, "sck", 1 - cpol), (t, "?", 0), (t + half, "sck", cpol)]
+                    ev += [(t + half + rng.random() * skew, "mosi", bits[i + 1] if i + 1 < len(bits) else rng.getrandbits(1))]
+                t += 2 * half
+            ev += [(t, "cs", 1)]
+            if noise:                          # somebody else on the same SCK and MOSI
+                for i in range(rng.randrange(1, 12)):
+                    ev += [(t + (2 * i + 1) * half, "sck", 1 - cpol), (t + (2 * i + 1) * half, "mosi", rng.getrandbits(1)), (t + (2 * i + 2) * half, "sck", cpol)]
+                t += 2 * i * half + 2 * half
+            t += gap
+        self.end = t
+        self.events = deque(sorted(ev, key=lambda x: x[0]))
+        self.pins = {"cs": 1, "sck": cpol, "mosi": 0}
+        self.late = start < 0                  # the thread is started during the first frame, which it has to leave alone
+        while self.events[0][0] < 0:
+            _, what, v = self.events.popleft()
+            self.pins[what] = v
+        self.idle = (self._ui(), 0xFF)
+        self.miso, self.frame, self.t_cs = [], [], -100
+
+    def _ui(self):
+        p = self.pins
+        return 0xF1 | p["sck"] << 1 | p["mosi"] << 2 | p["cs"] << 3
+
+    def wires(self, uo, uio, oe):
+        driven, level = oe >> 4 & 1, uio >> 4 & 1
+        assert oe & 0xEF == 0
+        if self.pins["cs"] and self.c > 1 and not 0 <= self.c - self.t_cs <= self.RELEASE:
+            assert not driven, "MISO driven without CS#"
+        if self.batches and self.pins["cs"] and self.c - self.t_cs >= 20:
+            self.to_chip[1].extend(self.batches.popleft())
+            self.t_cs = self.c + 10 ** 6       # not again in this gap
+        if not self.late and self.c > 6 and 7 <= self.c - self.t_cs:
+            assert self.flags & 1 != self.pins["cs"], "flag SELECTED"
+        while self.events and self.events[0][0] < self.c + 1:
+            _, what, v = self.events.popleft()
+            if what == "?" and self.late:
+                assert not driven, "MISO driven in a frame that began before the thread"
+                continue
+            if what == "?":
+                assert driven, "MISO not driven at a sampling edge"
+                self.frame.append(level)
+                continue
+            self.pins[what] = v
+            if what == "cs":
+                self.t_cs = self.c
+                if v and self.late:
+                    self.late = False
+                    self.bits.pop(0)
+                elif v:
+                    self.miso.append(self.frame)
+                    self.frame = []
+        return self._ui(), 0xFF
+
+    def host(self, e):
+        self.pop_rate = 0.0 if self.overflow and self.c < self.end else self.pop_rate or 1.0
+        return super().host(e)
+
+    def finished(self):
+        return self.c > self.end and not self.events
+
+    def check(self, e):
+        def number(bits):
+            return int("".join(map(str, bits)), 2)
+        want_rx, left = [], list(self.answers)
+        for bits, miso in zip(self.bits, self.miso, strict=True):
+            want_rx += [number(bits[i:i + 8]) for i in range(0, len(bits) - 7, 8)]
+            for i in range(0, len(bits), 8):       # every byte of which a bit was sent takes one from the host
+                b = left.pop(0) if left else 0xFF
+                got = miso[i:i + 8]
+                assert got == [b >> k & 1 for k in range(7, 7 - len(got), -1)], f"answer {got}, expected {b:08b}"
+        kept = want_rx[:8] if self.overflow else want_rx
+        assert self.from_chip[1] == kept, (self.from_chip[1], kept)
+        assert e.th[1].rxovf == (len(kept) < len(want_rx)) and not e.flags & 1
+        assert len(e.tx[1].q) + (e.th[1].osr & 0xFF == 0 and bool(left)) == len(left), "answers left for the next frame"
+
+
+class SpiLoop(Scenario):
+    """Both SPI programs in one chip, wired to each other."""
+
+    def __init__(self, mode, rate, sizes=(2, 3), seed=0, **kw):
+        d = {"CPOL": mode >> 1, "CPHA": mode & 1}
+        super().__init__([("spi_controller.s", {"RATE": rate, **d}), ("spi_target.s", d)], seed, **kw)
+        rng, self.sizes = self.rng, sizes
+        self.a, self.b = [[rng.getrandbits(8) for _ in range(sum(sizes))] for _ in range(2)]
+        i = 0
+        for n in sizes:
+            self.to_chip[0].extend([n] + self.a[i:i + n])
+            i += n
+        self.to_chip[1].extend(self.b)
+
+    def host(self, e):
+        if self.c < 5:                         # the target needs its first answer before the controller starts
+            return {"thr": 1, "push": self.to_chip[1].popleft()}
+        return super().host(e)
+
+    def wires(self, uo, uio, oe):
+        miso = uio >> 4 & 1 if oe >> 4 & 1 else 1
+        return 0xF0 | (uo & 7) << 1 | miso, 0xFF
+
+    def finished(self):
+        return len(self.from_chip[0]) == len(self.from_chip[1]) == sum(self.sizes)
+
+    def check(self, e):
+        assert self.from_chip == [self.b, self.a]
+
+
+# ================================================================== I2C
+# Minimum times in ns, from the I2C-bus specification (UM10204), table of the bus timing: up to 100 kHz, 400 kHz, 1 MHz
+I2C_TIMES = {
+    100_000:   dict(low=4700, high=4000, hd_sta=4000, su_sta=4700, su_dat=250, su_sto=4000, buf=4700),
+    400_000:   dict(low=1300, high=600, hd_sta=600, su_sta=600, su_dat=100, su_sto=600, buf=1300),
+    1_000_000: dict(low=500, high=260, hd_sta=260, su_sta=260, su_dat=50, su_sto=260, buf=500),
+}
+
+
+class I2cBus:
+    """Two wires with pull-ups that need `rise` clocks, and a monitor that decodes them: log = ["S", (byte, ninth bit), ..., "P"]."""
+
+    def __init__(self, rise=0, rate=None):
+        self.rise = rise
+        self.up = {"scl": 10 ** 6, "sda": 10 ** 6}            # clocks since the last device released the wire
+        self.scl = self.sda = None                           # nothing seen yet
+        self.log, self.bits, self.active = [], [], False
+        self.times = {k: v * CLK / 1e9 for k, v in I2C_TIMES[rate].items()} if rate else {}
+        self.t = dict.fromkeys(("rise", "fall", "sda", "start", "stop"), -10 ** 6)
+        self.periods = []
+
+    def least(self, now, since, name):
+        if name in self.times:                               # one clock less: both events are seen with a resolution of a clock
+            assert now - self.t[since] >= self.times[name] - 1, f"{name}: {now - self.t[since]} clocks, at least {self.times[name]:.1f}"
+
+    def step(self, now, pull_scl, pull_sda):
+        for w, pull in (("scl", pull_scl), ("sda", pull_sda)):
+            self.up[w] = 0 if pull else self.up[w] + 1
+        scl, sda = int(self.up["scl"] > self.rise), int(self.up["sda"] > self.rise)
+        t = self.t
+        if self.scl is None:
+            self.scl, self.sda = scl, sda
+        if sda != self.sda:
+            if scl and self.scl:
+                if not sda:
+                    self.least(now, "rise", "su_sta")
+                    self.least(now, "stop", "buf")
+                    self.log.append("S")
+                    self.active, t["start"] = True, now
+                else:
+                    self.least(now, "rise", "su_sto")
+                    self.log.append("P")
+                    self.active, t["stop"] = False, now
+                self.bits = []
+            t["sda"] = now
+        if scl and not self.scl:
+            self.least(now, "fall", "low")
+            if self.active:
+                self.least(now, "sda", "su_dat")
+            self.periods.append(now - t["rise"])
+            t["rise"] = now
+            if self.active:
+                self.bits.append(sda)
+        if self.scl and not scl:
+            assert sda == self.sda or not self.times, "SDA and SCL change together"
+            self.least(now, "rise", "high")
+            self.least(now, "start", "hd_sta")
+            t["fall"] = now
+            if len(self.bits) == 9:
+                self.log.append((int("".join(map(str, self.bits[:8])), 2), self.bits[8]))
+                self.bits = []
+        self.scl, self.sda = scl, sda
+        return scl, sda
+
+
+class I2cTargetDevice:
+    """A target for examples/i2c_controller.s.  Acknowledges its address and `accept` bytes of every write, answers reads from `data`, and
+    holds SCL low for a random time after some of its falling edges."""
+
+    def __init__(self, rng, addr, data=(), accept=99, stretch=0, chance=.3):
+        self.rng, self.addr, self.data, self.accept, self.stretch, self.chance = rng, addr, list(data), accept, stretch, chance
+        self.scl = self.sda = 1
+        self.mode, self.n, self.sh, self.count = "idle", 0, 0, 0
+        self.pull_sda = self.hold = 0
+        self.received = []
+
+    def step(self, scl, sda):
+        if scl and self.scl and sda != self.sda:
+            self.mode, self.n, self.sh, self.count, self.pull_sda = "idle" if sda else "addr", 0, 0, 0, 0
+        elif scl and not self.scl and self.mode != "idle":
+            if self.n < 8:
+                self.sh = (self.sh << 1 | sda) & 0xFF
+            elif self.mode == "send" and sda:
+                self.mode = "idle"
+            self.n += 1
+        elif self.scl and not scl and self.mode != "idle":
+            self._fall()
+            if self.stretch and (self.rng.random() < self.chance or self.n == 0 and self.rng.random() < .5):    # often before a STOP
+                self.hold = self.rng.randrange(1, self.stretch)
+        self.scl, self.sda = scl, sda
+        self.hold -= self.hold > 0
+        return bool(self.hold), self.pull_sda
+
+    def _fall(self):
+        if self.n == 9:
+            self.n = 0
+            self.pull_sda = 0
+            if self.mode == "addr":
+                self.mode = "send" if self.sh & 1 else "recv"
+        if self.mode == "send" and self.n < 8:
+            if self.n == 0:
+                self.byte = self.data.pop(0) if self.data else 0xFF
+            self.pull_sda = 1 - (self.byte >> (7 - self.n) & 1)
+        elif self.n == 8:
+            if self.mode == "send":
+                self.pull_sda = 0
+            elif self.mode == "addr":
+                self.pull_sda = int(self.sh >> 1 == self.addr)
+                if not self.pull_sda:
+                    self.mode = "idle"
+            else:
+                self.received.append(self.sh)
+                self.count += 1
+                self.pull_sda = int(self.count <= self.accept)
+
+
+START, STOP, NACK = 1, 2, 0x80
+
+
+def i2c_write(addr, data, stop=True):
+    """The bytes for examples/i2c_controller.s."""
+    msg = [addr << 1] + list(data)
+    out = []
+    for i, b in enumerate(msg):
+        out += [NACK | (START if i == 0 else 0) | (STOP if stop and i == len(msg) - 1 else 0), b]
+    return out
+
+
+def i2c_read(addr, n, stop=True):
+    out = [NACK | START, addr << 1 | 1]
+    for i in range(n):
+        last = i == n - 1
+        out += [(NACK if last else 0) | (STOP if stop and last else 0), 0xFF]
+    return out
+
+
+class I2cPins(Scenario):
+    """Wires the devices, and the programs at uio0/1 and uio2/3, to one bus."""
+
+    def __init__(self, programs, rise, rate, seed, **kw):
+        super().__init__(programs, seed, **kw)
+        self.limit = 60_000 + 300 * CLK // (rate or 400_000)
+        self.bus, self.devices = I2cBus(rise, rate), []
+        self.pulls = []
+
+    def wires(self, uo, uio, oe):
+        assert not uio & oe, "a pin drives the bus high"
+        chip = oe & ~uio
+        self.watch(chip)
+        if (chip ^ self.chip) & 5:
+            self.t_chip_sda = self.c
+        self.chip = chip
+        scl, sda = self.bus.step(self.c, chip >> 1 & 1 or chip >> 3 & 1 or any(p[0] for p in self.pulls),
+                                 chip & 1 or chip >> 2 & 1 or any(p[1] for p in self.pulls))
+        self.pulls = [d.step(scl, sda) for d in self.devices]
+        return 0xFF, 0xF0 | scl << 3 | sda << 2 | scl << 1 | sda
+
+
+    chip, t_chip_sda = 0, -100                 # pins that the chip pulls down, and when it last changed an SDA
+
+    def watch(self, chip):
+        pass
+
+
+class I2cController(I2cPins):
+    """Writes, a read after a repeated START, an address nobody has, and a target that refuses the third byte.
+    loop: examples/i2c_target.s is on the same bus and gets a write and a read, too."""
+
+    def __init__(self, rate, stretch=0, rise=0, seed=0, loop=False, short=False, ack_last=False, **kw):
+        mode = min(r for r in I2C_TIMES if r >= rate)
+        super().__init__([("i2c_controller.s", {"RATE": rate})] + ([("i2c_target.s", {"ADDR": 0x31})] if loop else []), rise, mode, seed, **kw)
+        rng, self.rate, self.stretch, self.loop = self.rng, rate, stretch, loop
+        self.leftover = 0x0F if loop else 0x03
+        rnd = lambda n: [rng.getrandbits(8) for _ in range(n)]
+        w, r = rnd(4), rnd(3)
+        self.dev = I2cTargetDevice(rng, 0x5A, r, accept=2, stretch=stretch)
+        self.devices.append(self.dev)
+        ops = [i2c_write(0x5A, w[:2], stop=False) + i2c_read(0x5A, 2)]
+        self.want = ["S", (0xB4, 0), (w[0], 0), (w[1], 0), "S", (0xB5, 0), (r[0], 0), (r[1], 1), "P"]
+        self.dev_got = w[:2]
+        if not short:
+            ops += [i2c_write(0x2C, []), i2c_write(0x5A, w[1:]), i2c_read(0x5A, 1)]
+            self.want += ["S", (0x58, 1), "P", "S", (0xB4, 0), (w[1], 0), (w[2], 0), (w[3], 1), "P", "S", (0xB5, 0), (r[2], 1), "P"]
+            self.dev_got = self.dev_got + w[1:]
+            if ack_last:                       # a read whose last byte is acknowledged: SDA is still low when START is due
+                self.dev.data[3:] = [r[0], 0xFF] * 10
+                ops += [i2c_read(0x5A, 1, stop=False)[:2] + [0, 0xFF], i2c_write(0x5A, [])] * 10
+                self.want += ["S", (0xB5, 0), (r[0], 0), "S", (0xB4, 0), "P"] * 10
+        self.loop_got = []
+        if loop:
+            self.loop_got, answer = rnd(2 if short else 11), rnd(1 if short else 10)
+            self.to_chip[1].extend(answer)
+            ops += [i2c_write(0x31, self.loop_got), i2c_read(0x31, len(answer))]
+            self.want += ["S", (0x62, 0), *((b, 0) for b in self.loop_got), "P", "S", (0x63, 0), *((b, 0) for b in answer[:-1]), (answer[-1], 1), "P"]
+        for op in ops:
+            self.to_chip[0].extend(op)
+
+    def watch(self, chip):
+        """0.3 us from SCL low to SDA low, and a quarter of a microsecond from a new SDA to the release of SCL."""
+        if self.c == 3:
+            assert not chip, "the bus is not released"
+        if chip & ~self.chip & 1 and self.bus.scl == 0:
+            assert self.c - self.bus.t["fall"] >= 18, f"SDA low {self.c - self.bus.t['fall']} clocks after SCL"
+        if self.chip & ~chip & 2 and self.c > 3:
+            assert self.c - self.t_chip_sda >= 15, f"SCL released {self.c - self.t_chip_sda} clocks after SDA has changed"
+
+    def finished(self):
+        return self.bus.log.count("P") == self.want.count("P") and len(self.from_chip[0]) == 2 * sum(type(x) is tuple for x in self.want)
+
+    def check(self, e):
+        assert self.bus.log == self.want, (self.bus.log, self.want)
+        assert self.from_chip[0] == [v for x in self.want if type(x) is tuple for v in x]
+        assert self.dev.received == self.dev_got and self.from_chip[1] == self.loop_got
+        assert (self.bus.scl, self.bus.sda) == (1, 1)
+        if not self.stretch and not self.loop and self.push_rate == self.pop_rate == 1:
+            nominal = CLK / self.rate + self.bus.rise
+            assert nominal - 2 <= min(self.bus.periods) <= nominal, (min(self.bus.periods), nominal)
+
+
+class I2cControllerDevice:
+    """A controller for examples/i2c_target.s, as a script that is resumed once per clock.  Times in clocks."""
+
+    def __init__(self, rng, script, low, high, setup):
+        self.rng, self.low, self.high, self.setup = rng, low, high, setup
+        self.pull_scl = self.pull_sda = 0
+        self.scl = self.sda = 1
+        self.done, self.log = False, []
+        self.script = script(self)
+        next(self.script)
+
+    def step(self, scl, sda):
+        self.scl, self.sda = scl, sda
+        if not self.done:
+            try:
+                next(self.script)
+            except StopIteration:
+                self.done = True
+        return self.pull_scl, self.pull_sda
+
+    def wait(self, n):
+        for _ in range(max(int(n), 1)):
+            yield
+
+    def release_scl(self):
+        self.pull_scl = 0
+        yield
+        while not self.scl:
+            yield
+
+    def start(self):
+        """Also repeated, with SCL low."""
+        self.pull_sda = 0
+        yield from self.wait(self.low)
+        yield from self.release_scl()
+        yield from self.wait(self.high)
+        self.pull_sda = 1
+        yield from self.wait(self.high)
+        self.pull_scl = 1
+
+    def stop(self):
+        self.pull_sda = 1
+        yield from self.wait(self.low)
+        yield from self.release_scl()
+        yield from self.wait(self.high)
+        self.pull_sda = 0
+        yield from self.wait(self.low)
+
+    def bit(self, v):
+        """SDA changes at a random point of the low time, often together with SCL, but at least `setup` before SCL rises.  Returns the level
+        on the bus."""
+        early = self.rng.choice((0, self.rng.randrange(1, max(int(self.low - self.setup), 2))))
+        if early:
+            yield from self.wait(early)
+        self.pull_sda = 1 - v
+        yield from self.wait(self.low - early)
+        yield from self.release_scl()
+        yield from self.wait(self.high - 1)
+        self.pull_scl = 1
+        return self.sda
+
+    def byte(self, v, ninth=1):
+        got = 0
+        for i in range(7, -1, -1):
+            got = got << 1 | (yield from self.bit(v >> i & 1))
+        ack = yield from self.bit(ninth)
+        self.log.append((got, ack))
+        return ack
+
+
+class I2cTarget(I2cPins):
+    """Traffic for examples/i2c_target.s: writes, reads, repeated STARTs, other addresses, and transfers that are broken off."""
+    leftover, leftover_flags = 0x0C, 2
+
+    def __init__(self, rate=400_000, rise=0, seed=0, n_ops=8, addr=0x42, longest=4, on_demand=False, **kw):
+        """on_demand: the host has a byte only when the program asks for it."""
+        super().__init__([("i2c_target.s", {"ADDR": addr})], rise, None, seed, **kw)
+        self.addr, self.longest, self.on_demand, self.demanded = addr, longest, on_demand, deque()
+        self.limit = 60_000 + 300 * CLK // rate
+        times = {k: v * CLK / 1e9 for k, v in I2C_TIMES[min(r for r in I2C_TIMES if r >= rate)].items()}
+        self.got, self.reads, self.want_log = [], [], []
+        # the bus rises `rise` clocks after a release, so the controller has to be that much earlier
+        ctl = I2cControllerDevice(self.rng, self.traffic, times["low"], times["high"], times["su_dat"] + rise)
+        self.n_ops = n_ops
+        self.devices.append(ctl)
+        self.ctl = ctl
+
+    def traffic(self, m):
+        yield
+        rng, write, read = self.rng, self.addr << 1, self.addr << 1 | 1
+        yield from m.wait(60)
+        kinds = ["write", "read", "other", "empty", "broken write", "broken address", "restart in a byte"]
+        plan = kinds + [rng.choice(kinds) for _ in range(self.n_ops - len(kinds))]
+        rng.shuffle(plan)
+        for i, kind in enumerate(plan[:self.n_ops]):
+            yield from m.start()
+            if kind == "read":
+                n = rng.randrange(1, self.longest + 1)
+                data = [rng.getrandbits(8) for _ in range(n)]
+                (self.demanded if self.on_demand else self.to_chip[1]).extend(data)
+                assert (yield from m.byte(read)) == 0
+                for k in range(n):
+                    yield from m.byte(0xFF, ninth=int(k == n - 1))
+                self.reads += data
+                self.want_log += [(read, 0)] + [(b, int(k == n - 1)) for k, b in enumerate(data)]
+            elif kind in ("write", "empty", "broken write", "restart in a byte"):
+                data = [rng.getrandbits(8) for _ in range(rng.randrange(1, self.longest + 1) if kind == "write" else kind != "empty")]
+                ack = yield from m.byte(write)
+                assert ack == 0, "address not acknowledged"
+                for b in data:
+                    yield from m.byte(b)
+                self.want_log += [(write, 0)] + [(b, 0) for b in data]
+                self.got += data
+                if kind[0] in "br":
+                    for _ in range(rng.randrange(1, 8)):       # some bits of a byte that never becomes complete
+                        yield from m.bit(rng.getrandbits(1))
+            elif kind == "broken address":
+                for _ in range(rng.randrange(0, 8)):
+                    yield from m.bit(rng.getrandbits(1))
+            else:                                              # somebody else's traffic: the data look like our address
+                a = write ^ rng.choice([2, 0x80, 4, 0x10, 3, 0x81])
+                for b in a, write, read, write:
+                    yield from m.byte(b)
+                    self.want_log.append((b, 1))
+            if kind not in ("restart in a byte",) and rng.random() < .7 or i == self.n_ops - 1:
+                yield from m.stop()
+                yield from m.wait(rng.randrange(1, 100))
+
+    def watch(self, chip):
+        assert self.c != 6 or not self.flags & 2, "flag WANTED"
+        if self.chip & ~chip & 8 and self.c > 3:
+            assert self.c - self.t_chip_sda >= 6, f"SCL released {self.c - self.t_chip_sda} clocks after SDA has changed"
+
+    def host(self, e):
+        if self.demanded and e.flags & 2 and e.tx[1].empty and not self.to_chip[1]:
+            self.to_chip[1].append(self.demanded.popleft())
+        return super().host(e)
+
+    def finished(self):
+        return self.ctl.done and len(self.from_chip[1]) == len(self.got)
+
+    def check(self, e):
+        assert self.ctl.log == self.want_log, (self.ctl.log, self.want_log)
+        assert self.from_chip[1] == self.got
+        assert not self.to_chip[1] and not self.demanded and e.tx[1].empty and not e.flags
+        assert (self.bus.scl, self.bus.sda, e.uio_oe) == (1, 1, 0)
+
+
+# ================================================================== what the tests run
+SCENARIOS = {
+    "uart": {
+        "115200 baud": lambda s: Uart(115_200, seed=s),
+        "3 Mbaud, other side 3 % fast": lambda s: Uart(3_000_000, .03, n=20, seed=s),
+        "5.1 Mbaud, other side 3 % slow": lambda s: Uart(5_100_000, -.03, n=20, seed=s),
+        "921600 baud, glitches and framing errors": lambda s: Uart(921_600, .02, n=12, seed=s, bad_frames=True, pins=(5, 3)),
+        "2 Mbaud, slow host": lambda s: Uart(2_000_000, n=12, seed=s, push_rate=.004, pop_rate=.02),
+        "3 Mbaud, host does not listen": lambda s: Uart(3_000_000, n=12, seed=s, overflow=True),
+    },
+    "i2c_controller": {
+        "100 kHz": lambda s: I2cController(100_000, seed=s, short=True),
+        "100 kHz, slow edges": lambda s: I2cController(100_000, rise=60, seed=s, short=True),
+        "400 kHz": lambda s: I2cController(400_000, seed=s),
+        "400 kHz, stretching, slow edges": lambda s: I2cController(400_000, stretch=700, rise=18, seed=s),
+        "1 MHz, bytes sent late": lambda s: I2cController(1_000_000, rise=3, seed=s, push_rate=.0025, ack_last=True),
+        "1 MHz, answers fetched late": lambda s: I2cController(1_000_000, seed=s, pop_rate=.0015),
+        "1 MHz, stretching, slow edges": lambda s: I2cController(1_000_000, stretch=100, rise=7, seed=s),
+        "1 MHz, both programs on one bus": lambda s: I2cController(1_000_000, stretch=60, rise=3, seed=s, loop=True, pop_rate=.02),
+    },
+    "i2c_target": {
+        "100 kHz": lambda s: I2cTarget(100_000, rise=60, seed=s, n_ops=4),
+        "400 kHz": lambda s: I2cTarget(400_000, rise=18, seed=s, n_ops=10, addr=0x21),
+        "1 MHz": lambda s: I2cTarget(1_000_000, rise=7, seed=s, n_ops=20),
+        "1 MHz, answers on demand": lambda s: I2cTarget(1_000_000, seed=s, n_ops=20, addr=0x21, push_rate=.01, on_demand=True),
+        "1 MHz, long transfers, slow host": lambda s: I2cTarget(1_000_000, seed=s, n_ops=8, longest=16, push_rate=.002, pop_rate=.001),
+    },
+}
+for _m in range(4):
+    SCENARIOS[f"spi_controller mode {_m}"] = {
+        "1.1 MHz": lambda s, m=_m: SpiController(m, 1_100_000, (1, 9, 2), seed=s),
+        "6 MHz": lambda s, m=_m: SpiController(m, 6_000_000, (1, 12, 2, 5), seed=s),
+        "4.5 MHz, bytes sent late": lambda s, m=_m: SpiController(m, 4_500_000, (2, 6, 1), seed=s, push_rate=.01),
+        "4.5 MHz, answers fetched late": lambda s, m=_m: SpiController(m, 4_500_000, (2, 14, 1), seed=s, pop_rate=.003),
+        "10 MHz": lambda s, m=_m: SpiController(m, 10_000_000, (3, 9), seed=s),
+        "3.75 MHz, both programs wired together": lambda s, m=_m: SpiLoop(m, 3_750_000, (1, 9, 2), seed=s),
+    }
+    SCENARIOS[f"spi_target mode {_m}"] = {
+        "1 MHz": lambda s, m=_m: SpiTarget(m, 30, seed=s),
+        "5 MHz, shortest times": lambda s, m=_m: SpiTarget(m, 6, (8, 40, 16, 8, 24), lead=6, gap=8, skew=.5, seed=s),
+        "3.1 MHz, broken off, other traffic": lambda s, m=_m: SpiTarget(m, 9.7, (3, 8, 16, 1, 0, 0, 13, 8, 23, 7, 8, 8), noise=True, skew=1, seed=s),
+        "few answers": lambda s, m=_m: SpiTarget(m, 12.3, (8, 16, 5, 24, 8), answers=4, seed=s),
+        "answers only between the frames": lambda s, m=_m: SpiTarget(m, 8, (16, 0, 8, 32, 0, 5, 8), gap=60, start=60, in_gap=True, seed=s),
+        "host does not listen": lambda s, m=_m: SpiTarget(m, 8, (48, 40), overflow=True, seed=s),
+        "started during a frame": lambda s, m=_m: SpiTarget(m, 12.7, (32, 8, 16), start=-250, answers=3, seed=s),
+    }
+
+
+def test_names():
+    """{name for the make targets: (title, function of the seed)}"""
+    return {f"{g.replace(' ', '_')}_{i}": (f"{g}, {title}", make) for g, sc in SCENARIOS.items() for i, (title, make) in enumerate(sc.items())}
+
+
+if __name__ == "__main__":
+    print(*test_names())

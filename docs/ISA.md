@@ -241,7 +241,10 @@ late:   halt
 * `djnz L` counts `x` in an event instruction; `djnz r, L` is the branch instruction.
 * A subroutine is called with `mov y, back` and `jmp send`, and returns with `mov pc, y`.
 * `.equ NAME expr`, `.thread 0|1`, `.word expr`.
-* Expressions: integers, names, pins, labels, `+ - * // % & | ^ ~ << >>`, and `period(clk, rate)`, `frac(clk, rate)`, `inpin(p)`, `outpin(p)`. `period` and `frac` round to the nearest 1/256
+* `.if expr` … `.else` … `.endif` assembles one part or the other. They can be nested; the condition can use constants, not labels.
+* Three forms take a level from a constant, for programs that serve either polarity: `drive p, v` is `hi p` or `lo p`, `wait level p, v` is `wait high p` or
+  `wait low p`, and `bpin p, v, L` is `bph p, L` or `bpl p, L`.
+* Expressions: integers, names, pins, labels, `+ - * // % & | ^ ~ << >>`, one comparison (1 or 0), and `period(clk, rate)`, `frac(clk, rate)`, `inpin(p)`, `outpin(p)`. `period` and `frac` round to the nearest 1/256
   clock.
 
-`python3 toolchain/asm.py prog.s` prints a listing. With `-o prog.hex` it writes a `$readmemh` image, thread *t* at word *t* × depth.
+`python3 toolchain/asm.py prog.s` prints a listing. `-D NAME=value` replaces the value of an `.equ`, `-D RATE=9600` or `-D TX=uo4` for example. With `-o prog.hex` it writes a `$readmemh` image, thread *t* at word *t* × depth.

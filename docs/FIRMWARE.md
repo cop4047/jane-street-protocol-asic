@@ -1,0 +1,48 @@
+# UART, SPI and I2C programs
+
+Each program is one source file in `examples/`; pins, rates and modes are `.equ` constants at its top, which `asm.py -D NAME=value` replaces. The comment at the top
+of each file says which bytes the host exchanges with it.
+
+| File | Thread | Instructions | Pins | What it does |
+|---|---:|---:|---|---|
+| `uart.s` | 0 and 1 | 11 + 12 | TX `uo0`, RX `ui0` | 8N1 in both directions at once |
+| `spi_controller.s` | 0 | 23 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | modes 0–3, frames of 1–255 bytes |
+| `spi_target.s` | 1 | 25 (CPHA 0), 21 (CPHA 1) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | modes 0–3, MISO released while CS# is high |
+| `i2c_controller.s` | 0 | 33 | SDA `uio0`, SCL `uio1` | START, repeated START, STOP, ACK/NACK; waits for a target that stretches SCL |
+| `i2c_target.s` | 1 | 49 | SDA `uio2`, SCL `uio3` | 7-bit address, reads and writes; stretches SCL while the host is not ready |
+
+A controller and a target of the same bus fit into the chip together, because they are written for different threads and pins.
+
+## Limits
+
+Found by varying one time in steps in simulation with a 60 MHz clock, and stated with some reserve. They contain no pad or board delays.
+
+| Program | Limit | Reason |
+|---|---|---|
+| UART | the other side may be 3 % off in either direction up to 3 Mbaud | At 3 Mbaud a bit has 20 clocks. The receiver is ready for the next start bit 3 clocks after the middle of the stop bit. |
+| SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
+| | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
+| SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |
+| | MISO changes up to 5 clocks after the SCK edge | |
+| I2C controller | 1 MHz; each clock period is longer by the rise time of SCL | The high time starts when SCL is seen high. |
+| I2C target | tested with the shortest times of the 1 MHz mode | |
+
+The I2C controller has no timeout for a target that holds SCL for ever, and does not check for a second controller: it reports the bytes that were on the bus, so the host
+can compare. The host gets a thread out of any wait by stopping and starting it; every program then releases its `uio` pins first.
+
+`overrun` means nothing in these programs, because their timers run on while a thread waits for the host.
+
+## Tests
+
+`tb/board.py` has the devices on the other end of the wires: UART, SPI and I2C controllers and targets with an unrelated bit rate, delays, pauses, glitches, transfers that are broken off,
+traffic for others, slow edges and stretching. They are written from the protocols and check the timing on the wires, I2C against the minimum times of the I2C-bus
+specification for 100 kHz, 400 kHz and 1 MHz.
+
+| Command (in `tb/`) | What runs |
+|---|---|
+| `make protocols` | every scenario on the RTL; all registers, pins and FIFOs are compared with `model/emu_model.py` in every clock |
+| `make top`, `make gates` | each program loaded over SPI, controller wired to target, on the chip's pins or the netlist; pins compared with the model in every clock |
+| `python3 -m pytest ../tests/test_examples.py` | the scenarios on the model alone, with more seeds, and that they fail outside the limits above |
+| `make mutate` | every instruction of every program is changed in several ways on the model; the scenarios have to notice |
+
+The last one leaves the changes that make no difference, such as one clock more of a delay; `tb/mutate_examples.py` lists each of them with its reason.

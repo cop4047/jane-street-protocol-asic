@@ -103,5 +103,7 @@ place and route can say that.
 * `test_core.py`: the core next to `model/emu_model.py`, all registers of both threads, pins, flags and FIFOs compared in every clock. Directed programs, then
   random programs with random pins, host traffic and restarts. Each random run fails if a wait, pin operation, ALU operation, register, branch
   direction, FIFO form or control bit has not occurred at least three times.
-* `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, and a UART whose pins must be those of the model in every clock.
+* `test_protocols.py`: the programs of `examples/` with devices on the pins, compared in the same way (docs/FIRMWARE.md).
+* `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, a UART and the programs of `examples/`, whose pins must be those of
+  the model in every clock.
   `make gates` runs it on the synthesised netlist with IHP's cell models. There the program store is tested in eight parts, because the netlist is slow.

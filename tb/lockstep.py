@@ -4,7 +4,7 @@ import random
 from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
 
-import host  # noqa: F401  (puts toolchain/ and model/ on the path)
+from board import ILLEGAL, advance         # also puts toolchain/ and model/ on the path
 from emu_model import Emu, N_THREADS
 
 CLK_PS = 16666                            # 60 MHz
@@ -64,21 +64,8 @@ class Lockstep:
         d.h_pop.value = h["pop"]
 
     def _model(self):
-        """One clock edge of the model with the inputs that the RTL has seen.  The FIFOs decide with their state before the edge."""
-        e, h, t = self.emu, self.h, self.h["thr"]
-        push = h["push"] is not None and not e.tx[t].full
-        pop = h["pop"] and not e.rx[t].empty
-        e.step(self.ui, self.uio)
-        if push:
-            e.tx[t].q.append(h["push"])
-        if pop:
-            e.rx[t].q.popleft()
-        if h["prog"]:
-            e.imem[t][h["prog"][0]] = h["prog"][1]
-        if h["run"] is not None:
-            for i in range(N_THREADS):
-                if (h["run"] >> i & 1) != e.run[i]:
-                    (e.stop if e.run[i] else e.start)(i)
+        """One clock edge of the model with the inputs that the RTL has seen."""
+        advance(self.emu, self.ui, self.uio, self.h)
 
     def compare(self):
         d, e, t = self.dut, self.emu, self.h["thr"]
@@ -116,7 +103,7 @@ class Lockstep:
     async def load(self, thread, words):
         """The rest of the bank is filled with reserved words, so that leaving the program shows up."""
         for a in range(self.emu.depth):
-            await self.clock(thr=thread, prog=(a, words[a] if a < len(words) else 0xFFFFFFFF))
+            await self.clock(thr=thread, prog=(a, words[a] if a < len(words) else ILLEGAL))
 
 
 # ------------------------------------------------------------------ random programs

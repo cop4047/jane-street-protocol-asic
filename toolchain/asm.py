@@ -3,6 +3,7 @@
 
     python3 toolchain/asm.py prog.s                 listing on stdout
     python3 toolchain/asm.py prog.s -o prog.hex     $readmemh image: thread t starts at word t * depth
+    python3 toolchain/asm.py prog.s -D RATE=9600    replaces the value of an .equ
 """
 import argparse
 import ast
@@ -70,6 +71,7 @@ FUNCS = {
 }
 BINOPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod,
           ast.BitOr: operator.or_, ast.BitAnd: operator.and_, ast.BitXor: operator.xor, ast.LShift: operator.lshift, ast.RShift: operator.rshift}
+COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
 UNOPS = {ast.USub: operator.neg, ast.Invert: operator.invert, ast.UAdd: operator.pos}
 
 
@@ -93,6 +95,10 @@ def evaluate(text, names):
                 if isinstance(n.op, ast.LShift) and b > 32:
                     raise AsmError("shift count too large")
                 return BINOPS[type(n.op)](a, b)
+        if isinstance(n, ast.Compare) and len(n.ops) == 1 and type(n.ops[0]) in COMPARE:
+            a, b = ev(n.left), ev(n.comparators[0])
+            if isinstance(a, int) and isinstance(b, int):
+                return int(COMPARE[type(n.ops[0])](a, b))
         if isinstance(n, ast.UnaryOp) and type(n.op) in UNOPS:
             a = ev(n.operand)
             if isinstance(a, int):
@@ -107,7 +113,7 @@ def evaluate(text, names):
 # ------------------------------------------------------------------ statements
 IDENT = r"[A-Za-z_]\w*"
 KEYWORDS = (set(isa.REGS) | set(isa.ALU) | set(isa.CONDS) | set(isa.CTL) | set(isa.AOPS) | set(isa.EV_BRANCH) | set(FUNCS) | set(isa.CFG)
-            | {"wait", "in", "pull", "push", "setf", "clrf", "nop"})
+            | {"wait", "in", "pull", "push", "setf", "clrf", "nop", "drive", "bpin"})
 
 
 def _args(text, n, mnem):
@@ -168,6 +174,9 @@ def encode(stmt, names, depth):
         hi = r.lower().endswith(".h")
         push = mnem.startswith("push")
         return isa.enc_fifo(push, mnem.endswith(".nb"), hi, _reg(r[:-2] if hi else r, not push))
+    if mnem == "bpin":                 # bph or bpl, chosen by a constant
+        p, level, target = _args(rest, 3, mnem)
+        mnem, rest = "bph" if _int(level, names, 0, 1, "level") else "bpl", f"{p}, {target}"
     if mnem in isa.CONDS and "|" not in rest and not (mnem == "djnz" and "," not in rest):
         code, kinds = isa.CONDS[mnem]
         ops = _args(rest, len(kinds) + 1, mnem)
@@ -211,6 +220,9 @@ def _encode_event(stmt, names, depth):
             once("wait")
             kind, _, p = rest.partition(" ")
             kind = kind.lower()
+            if kind == "level":        # high or low, chosen by a constant
+                p, level = _args(p, 2, "wait level")
+                kind = "high" if _int(level, names, 0, 1, "level") else "low"
             if kind not in isa.WAITS[1:]:
                 raise AsmError(f"unknown wait '{kind}'")
             wait = isa.WAITS.index(kind)
@@ -218,6 +230,9 @@ def _encode_event(stmt, names, depth):
                 wpin = _pin(_args(p, 1, f"wait {kind}")[0], names, "in")
             else:
                 _args(p, 0, f"wait {kind}")
+        elif mnem == "drive":          # hi or lo, chosen by a constant
+            p, level = _args(rest, 2, mnem)
+            pins.append(("hi" if _int(level, names, 0, 1, "level") else "lo", _pin(p, names, "out")))
         elif mnem in isa.AOPS[1:]:
             pins.append((mnem, _pin(_args(rest, 1, mnem)[0], names, "out")))
         elif mnem in ("in", "nop"):
@@ -256,10 +271,13 @@ def _encode_event(stmt, names, depth):
     return isa.enc_event(wait, wpin, isa.AOPS.index(a[0]), a[1], isa.BOPS.index(b[0]), b[1], int(rx), cond, target)
 
 
-def assemble(source, depth=DEFAULT_DEPTH):
+def assemble(source, depth=DEFAULT_DEPTH, defines=None):
+    """`defines` replaces the values of .equ constants: {name: number or expression}."""
     if not 1 <= depth <= MAX_DEPTH:
         raise AsmError(f"depth must be 1..{MAX_DEPTH}")
     prog, consts, todo, thread = Program(), dict(isa.CFG), [], 0
+    defines, used = {k: str(v) for k, v in (defines or {}).items()}, set()
+    blocks = []                                   # open .if: [line number, this part is assembled, .else seen, enclosing part is]
 
     def define(table, name, value):
         if name.lower() in KEYWORDS or name in KEYWORDS or keyword.iskeyword(name) or re.fullmatch(r"(ui|uo|uio)[0-7]", name):
@@ -271,6 +289,22 @@ def assemble(source, depth=DEFAULT_DEPTH):
     for no, raw in enumerate(source.splitlines(), 1):
         try:
             line = raw.split(";")[0].strip()          # '//' is a division, so only ';' starts a comment
+            word, _, rest = line.partition(" ")
+            on = not blocks or blocks[-1][1]
+            if word == ".if":
+                blocks.append([no, on and _int(rest, consts, -1 << 63, 1 << 63, "condition") != 0, False, on])
+                continue
+            if word in (".else", ".endif"):
+                if rest.strip() or not blocks or (word == ".else" and blocks[-1][2]):
+                    raise AsmError(f"unexpected '{line}'")
+                if word == ".endif":
+                    blocks.pop()
+                else:
+                    _, part, _, outer = blocks[-1]
+                    blocks[-1][1:3] = outer and not part, True
+                continue
+            if not on:
+                continue
             m = re.match(rf"({IDENT})\s*:", line)
             if m:
                 define(prog.labels[thread], m[1], len(prog.words[thread]))
@@ -284,7 +318,8 @@ def assemble(source, depth=DEFAULT_DEPTH):
                     raise AsmError("use: .equ NAME expression")
                 if any(m[1] in t for t in prog.labels):
                     raise AsmError(f"'{m[1]}' is defined twice")
-                define(consts, m[1], evaluate(m[2], consts))
+                define(consts, m[1], evaluate(defines.get(m[1], m[2]), consts))
+                used.add(m[1])
             elif line.startswith(".thread"):
                 m = re.fullmatch(r"\.thread ([0-9]+)", line)
                 if not m or int(m[1]) >= N_THREADS:
@@ -300,6 +335,10 @@ def assemble(source, depth=DEFAULT_DEPTH):
                 prog.lines[thread].append(no)
         except AsmError as e:
             raise AsmError(f"line {no}: {e}") from None
+    if blocks:
+        raise AsmError(f"line {blocks[-1][0]}: '.if' without '.endif'")
+    if set(defines) - used:
+        raise AsmError(f"no .equ for {', '.join(sorted(set(defines) - used))}")
     for no, t, addr, line in todo:
         try:
             prog.words[t][addr] = encode(line, {**consts, **prog.labels[t]}, depth)
@@ -333,10 +372,13 @@ def main(argv=None):
     ap.add_argument("source")
     ap.add_argument("-o", "--output", help="write a $readmemh image")
     ap.add_argument("--depth", type=int, default=DEFAULT_DEPTH, help="instructions per thread (default %(default)s)")
+    ap.add_argument("-D", metavar="NAME=VALUE", action="append", default=[], help="replace the value of an .equ")
     args = ap.parse_args(argv)
     try:
+        if not all("=" in d for d in args.D):
+            raise AsmError("use: -D NAME=VALUE")
         with open(args.source, encoding="utf-8") as f:
-            prog = assemble(f.read(), args.depth)
+            prog = assemble(f.read(), args.depth, dict(d.split("=", 1) for d in args.D))
     except (AsmError, OSError) as e:
         print(f"{args.source}: {e}", file=sys.stderr)
         return 1

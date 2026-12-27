@@ -4,11 +4,12 @@ import random
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
 import host
 from host import ID, IDLE, POP, PUSH, STATUS, WPROG, Host
 import asm
+from board import i2c_read, i2c_write, words_of
 from emu_model import Emu
 
 GATES = os.environ.get("GATES") == "1"
@@ -297,3 +298,104 @@ bit:    wait tick | in | tgl uo1 | djnz bit
     diff = [(i, g, w) for i, (g, w) in enumerate(zip(got, want)) if g != w]
     assert len(got) == len(want) and not diff, f"{len(diff)} clocks differ, first {diff[:3]}"
     assert len(set(want)) >= 6
+
+
+# ------------------------------------------------------------------ the programs of examples/, wired to each other outside the chip
+async def _examples(dut, programs, wires, push, want, clocks):
+    """Loads the programs over SPI, runs them for that many clocks and pops the results.  Then the model gets the inputs that the chip has
+    had, and its pins have to be the same in every clock."""
+    words = [[], []]
+    for name, defines in programs:
+        words = [a or b for a, b in zip(words, words_of(name, defines))]
+    h = await boot(dut, SCK_4)
+    ins, outs = [], []
+
+    async def board():
+        while True:
+            await FallingEdge(dut.clk)
+            outs.append(outputs(dut))
+            ui, uio = wires(*outs[-1])
+            h.set_user(ui)
+            dut.uio_in.value = uio
+            ins.append((ui & 0x1F | IDLE, uio))
+    b = cocotb.start_soon(board())
+    for t in range(2):
+        await h.load(t, words[t])
+        await h.push(t, push[t])
+    h.half = SCK_6
+    first_out = len(outs)
+    await h.run(3)
+    await ClockCycles(dut.clk, clocks)
+    b.cancel()
+    for t in range(2):
+        assert (await h.status(t))["rx"] == len(want[t])
+        got = await h.pop(t, len(want[t]))
+        assert got == want[t], (t, got, want[t])
+
+    def model(skip):
+        """Pins of the model if the threads start in clock `skip` of the recording."""
+        e = Emu()
+        for t in range(2):
+            e.load(t, words[t])
+            for v in push[t]:
+                e.host_push(t, v)
+        for i in ins[skip - 4:skip]:
+            e.step(*i)
+        for t in range(2):
+            e.start(t)
+        trace = []
+        for i in ins[skip:]:
+            trace.append((e.uo_out & 0x7F, e.uio_out, e.uio_oe))
+            e.step(*i)
+        return trace, e
+    change = next(i for i in range(first_out, len(outs)) if outs[i] != outs[first_out])
+    trace, _ = model(first_out)
+    skip = change - next(i for i, v in enumerate(trace) if v != trace[0])      # nothing depends on the inputs until then
+    trace, e = model(skip)
+    diff = [(i, g, w) for i, (g, w) in enumerate(zip(outs[skip:], trace, strict=True)) if g != w]
+    assert not diff, f"{len(diff)} of {len(trace)} clocks differ, first {diff[:3]}"
+    assert [list(e.rx[t].q) for t in range(2)] == want and len(trace) >= clocks
+    dut._log.info(f"{len(trace)} clocks compared, {len(set(trace))} different states of the pins")
+
+
+@cocotb.test()
+async def test_example_uart(dut):
+    text = [0x4A, 0x00, 0xFF, 0x53]
+    await _examples(dut, [("uart.s", {"RATE": 5_000_000})], lambda uo, uio, oe: (uo & 1, 0xFF), [text, []], [[], text], 700)
+
+
+async def _example_spi(dut, mode):
+    d = {"CPOL": mode >> 1, "CPHA": mode & 1}
+    a, b = [0x81, 0x3C, 0xF5], [0x1E, 0xD3, 0x70]
+    await _examples(dut, [("spi_controller.s", {"RATE": 3_750_000, **d}), ("spi_target.s", d)],
+                    lambda uo, uio, oe: ((uo & 7) << 1 | (uio >> 4 & 1 if oe >> 4 & 1 else 1), 0xFF), [[3] + a, b], [b, a], 600)
+
+
+@cocotb.test()
+async def test_example_spi_mode_0(dut):
+    await _example_spi(dut, 0)
+
+
+@cocotb.test()
+async def test_example_spi_mode_1(dut):
+    await _example_spi(dut, 1)
+
+
+@cocotb.test()
+async def test_example_spi_mode_2(dut):
+    await _example_spi(dut, 2)
+
+
+@cocotb.test()
+async def test_example_spi_mode_3(dut):
+    await _example_spi(dut, 3)
+
+
+@cocotb.test()
+async def test_example_i2c(dut):
+    def bus(uo, uio, oe):
+        assert not uio & oe, "a pin drives the bus high"
+        sda, scl = not oe & 5, not oe & 10
+        return 0, 0xF0 | scl << 3 | sda << 2 | scl << 1 | sda
+    await _examples(dut, [("i2c_controller.s", {"RATE": 1_000_000}), ("i2c_target.s", {})], bus,
+                    [i2c_write(0x42, [0xA7]) + i2c_read(0x42, 1), [0x5C]], [[0x84, 0, 0xA7, 0, 0x85, 0, 0x5C, 1], [0xA7]], 3400)

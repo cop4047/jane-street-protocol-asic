@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Do the scenarios of board.py need every instruction of examples/?  Each instruction is changed in several ways and the scenarios of that
+program have to fail on the golden model.  Prints the changes that nobody notices; exit code 1 if one is not in EQUIVALENT.
+
+    python3 mutate_examples.py [part of a group name]
+"""
+import os
+import sys
+from concurrent.futures import ProcessPoolExecutor
+
+from board import SCENARIOS, run_on_model
+import isa
+
+NOP = 0
+
+
+def mutants(w):
+    """(description, word)"""
+    yield "original", w
+    yield "nop", NOP
+    if not w >> 31:
+        if w >> 28:
+            yield "no wait", w & 0x0FFFFFFF
+        if w >> 21 & 7 and w >> 15 & 3:
+            yield "without slot B", w & ~(0x3F << 11)
+        if w >> 10 & 1:
+            yield "without in", w & ~(1 << 10)
+        if w >> 8 & 3:
+            yield "without branch", w & ~0x3FF
+    elif w >> 28 == 0b1000 and w >> 24 & 1:
+        for d in (1, -1):
+            yield f"immediate {d:+}", w & ~0xFFFF | (w + d) & 0xFFFF
+    elif w >> 28 == 0b1001:
+        yield "always taken", 0x00000200 | w & 0xFF
+        if w >> 24 & 15 in (5, 6):
+            yield "other bit", w ^ 1 << 8
+    elif w >> 28 == 0b1010:
+        yield "blocking or not", w ^ 1 << 26
+        yield "other half", w ^ 1 << 25
+    elif w >> 28 == 0b1011:
+        if w >> 21 & 7:
+            yield "no wait", w & ~(7 << 21 | 15 << 24)
+        for b in range(16):
+            if w >> b & 1 and w & 0xFFFF != 1 << b:
+                yield f"without control bit {b}", w & ~(1 << b)
+        if w & 3:
+            yield "whole or half", w ^ 3
+
+
+# One program each.  CPOL only changes operands, CPHA selects different instructions of the target.
+PROGRAMS = {"uart": ["uart"], "i2c_controller": ["i2c_controller"], "i2c_target": ["i2c_target"],
+            "spi_controller": [f"spi_controller mode {m}" for m in range(4)],
+            "spi_target CPHA 0": ["spi_target mode 0", "spi_target mode 2"], "spi_target CPHA 1": ["spi_target mode 1", "spi_target mode 3"]}
+
+# (program, thread, address, change): why it makes no difference
+MARGIN = "a constant with some margin"
+EQUIVALENT = {
+    ("uart", 0, 2, "immediate +1"): "1/256 clock",
+    ("uart", 1, 2, "immediate +1"): "1/256 clock",
+    ("uart", 0, 3, "whole or half"): "the line is idle for half a bit less before the first byte",
+    ("i2c_controller", 0, 5, "immediate +1"): "bit 0 of osr is never sent",
+    ("i2c_controller", 0, 16, "immediate +1"): MARGIN,
+    ("i2c_controller", 0, 16, "immediate -1"): MARGIN,
+    ("i2c_controller", 0, 28, "whole or half"): MARGIN,
+    ("i2c_target", 1, 28, "immediate +1"): MARGIN,
+    ("i2c_target", 1, 28, "immediate -1"): MARGIN,
+    ("i2c_target", 1, 37, "immediate +1"): "bit 0 of osr is never sent",
+    ("i2c_target", 1, 40, "immediate +1"): MARGIN,
+    ("i2c_target", 1, 40, "immediate -1"): MARGIN,
+    ("spi_controller", 0, 3, "immediate +1"): "1/256 clock",
+    ("spi_controller", 0, 4, "blocking or not"): "n stays 0, and the program asks again",
+}
+
+
+def survives(job):
+    program, t, a, what = job
+    for group in PROGRAMS[program]:
+        for make in SCENARIOS[group].values():
+            for seed in range(2):
+                s = make(seed)
+                if not s.words[t]:
+                    continue
+                word = dict(mutants(s.words[t][a])).get(what)
+                if word is None or (word == s.words[t][a] and what != "original"):
+                    continue
+                words = [list(w) for w in s.words]
+                words[t][a] = word
+                try:
+                    run_on_model(s, words)
+                except AssertionError:
+                    return None
+    return job
+
+
+def main(only=""):
+    jobs, text = [], {}
+    for program, groups in PROGRAMS.items():
+        if only not in program:
+            continue
+        jobs += [(program, t, 0, "original") for t in range(2)]        # the control: this one has to survive
+        for t, words in enumerate(next(iter(SCENARIOS[groups[0]].values()))(0).words):
+            for a, w in enumerate(words):
+                text[program, t, a] = isa.disasm(w)
+                jobs += [(program, t, a, what) for what, m in mutants(w) if m != w]
+    with ProcessPoolExecutor(max(os.cpu_count() - 4, 1)) as pool:
+        left = [r for r in pool.map(survives, jobs, chunksize=2) if r]
+    control = [j for j in jobs if j[3] == "original"]
+    assert all(j in left for j in control), "a scenario fails without any change"
+    jobs, left = [[j for j in js if j not in control] for js in (jobs, left)]
+    new = [r for r in left if r not in EQUIVALENT]
+    for r in left:
+        print(f"{r[0]}, thread {r[1]}, {r[2]:2d} {text[r[:3]]}: {r[3]}" + (f"  [{EQUIVALENT[r]}]" if r in EQUIVALENT else "  NOT NOTICED"))
+    print(f"{len(jobs) - len(left)} of {len(jobs)} changes noticed, {len(left) - len(new)} known to make no difference")
+    return 1 if new else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:2]))

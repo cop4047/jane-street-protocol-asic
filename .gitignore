@@ -1,0 +1,16 @@
+# secrets
+.env
+*.pem
+*.key
+# logs and build products
+/logs/
+*.log
+__pycache__/
+.pytest_cache/
+sim_build*/
+obj_dir/
+results.xml
+*.vcd
+*.fst
+/build/
+/runs/

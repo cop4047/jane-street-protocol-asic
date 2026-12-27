@@ -1,6 +1,7 @@
 """The Tiny Tapeout top level, through its pins only: this file also runs on the synthesised netlist (make gates)."""
 import os
 import random
+import zlib
 
 import cocotb
 from cocotb.clock import Clock
@@ -389,6 +390,23 @@ async def test_example_spi_mode_2(dut):
 @cocotb.test()
 async def test_example_spi_mode_3(dut):
     await _example_spi(dut, 3)
+
+
+@cocotb.test()
+async def test_example_ethernet(dut):
+    """The transmit pair on the receive pin: a frame of four bytes comes back with its FCS."""
+    data = [0x00, 0xFF, 0xA5, 0x1E]
+    await _examples(dut, [("ethernet.s", {})], lambda uo, uio, oe: (uo & 1, 0xFF), [[4, 0] + data, []],
+                    [[], data + list(zlib.crc32(bytes(data)).to_bytes(4, "little"))], 1500)
+
+
+@cocotb.test()
+async def test_example_usb(dut):
+    """Both threads on one bus.  The receiver starts in the middle of an ACK, so it reports the token after it, which has stuffed bits."""
+    def bus(uo, uio, oe):
+        assert oe & 3 in (0, 3)
+        return 0, 0xFC | (uio & 3 if oe & 3 else 1)
+    await _examples(dut, [("usb_ls.s", {})], bus, [[1, 0xD2, 3, 0x69, 0xFF, 0x07], []], [[], [1, 0x69, 1, 0xFF, 1, 0x47, 2]], 3400)
 
 
 @cocotb.test()

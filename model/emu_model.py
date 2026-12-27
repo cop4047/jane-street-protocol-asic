@@ -51,8 +51,8 @@ class Thread:
         self.tick = False                      # an expiry nobody has waited for yet
         self.overrun = self.rxovf = self.illegal = False
         self.halted = False
-        self.phase = False                     # the instruction has done the first of two line symbols; Manchester receiver: window open
-        self.ones = 0                          # USB: ones in a row so far
+        self.phase = False                     # the second of two line symbols comes next; USB receiver: a stuffed bit; Manchester receiver: window open
+        self.ones = 0                          # USB: ones in a row so far, up to 5
         self.rx_last = 0                       # level of the receive pin at the last `in`
         self.stufferr = False
 
@@ -223,28 +223,26 @@ class Emu:
                     got = int(lvl == th.rx_last) if code in (LC_NRZI, LC_USB) else lvl
                     th.rx_last = lvl
                 # which pass is this, and what is on the line in it?
-                second = False
                 if code == LC_MANCH and not manch_rx and sends:
-                    second, again = th.phase, not th.phase
-                    line = bit if second else bit ^ 1
+                    line = bit if th.phase else bit ^ 1
+                    th.phase = again = not th.phase
                 elif code == LC_USB and (sends or rx):
-                    b = bit if sends else got
-                    if th.phase:               # the stuffed bit
-                        second, th.ones = True, 0
-                        if not sends:
-                            stufferr, got = got == 1, 1
-                    elif b and th.ones == 5:
-                        again, th.ones = True, 0
+                    toggle = th.phase or bit == 0 if sends else 0
+                    if th.phase:               # the stuffed bit: sent after the sixth one, but received before the bit that follows it
+                        th.phase, th.ones = False, 0
+                        again = not sends
+                        stufferr = again and got == 1
+                    elif (bit if sends else got) and th.ones == 5:
+                        th.phase, th.ones = True, 0
+                        again = sends
                     else:
-                        th.ones = th.ones + 1 if b else 0
+                        th.ones = th.ones + 1 if (bit if sends else got) else 0
                     if sends:
-                        line = self.out >> apin & 1 ^ (1 if second else bit ^ 1)
+                        line = self.out >> apin & 1 ^ toggle
                 elif code == LC_NRZI and sends:
                     line = self.out >> apin & 1 ^ bit ^ 1
                 elif sends:
                     line = bit
-                if again or second:
-                    th.phase = again
                 # slot B first: slot A wins on the same pin
                 if bop == B_LO:
                     pins.append((bpin, 0, 1))

@@ -4,7 +4,7 @@
 ;               0 sends an EOP alone, the keep-alive of a low-speed port.
 ;             Flag LATE tells that the host was too slow and the packet on the wire is broken.
 ;   thread 1  to the host: 1 and a byte for every byte from the PID to the CRC, then 2 if the packet was intact or 3 if not.  It also reports
-;             the packets of thread 0.
+;             the packets of thread 0.  A 3 without bytes also comes after the FIFO was full: packets may be missing there.
 ; J, the idle state, is DM high and DP low: the pull-up is at DM.
 
         .equ CLK  60000000
@@ -22,10 +22,11 @@
         mov per, period(CLK, RATE)
         mov frac, frac(CLK, RATE)
 idle:   pull y
-        tstart | clrerr | clrf LATE
+        beq y, 0, start
+        pull z                          ; the PID
+start:  tstart | clrerr | clrf LATE
         hi DM | lo DP
         beq y, 0, eop
-        pull z                          ; the PID
         mov cfg, USB | CRC_TX
         mov osr, 0x80                   ; SYNC
         mov x, 8
@@ -58,24 +59,31 @@ crc:    wait tick | outdiff DM | djnz crc
 eop:    wait tick | lo DM | lo DP
         wait tick
         wait tick | hi DM
-        wait tick | z DM | z DP
         berr overrun, late
+leave:  wait tick | z DM | z DP
         jmp idle
-late:   setf LATE
-        jmp idle
+late:   setf LATE                       ; before the bus is free again
+        jmp leave
 
         .thread 1
         mov cfg, inpin(DM) | USB | RESYNC | CRC_RX
         mov per, period(CLK, RATE)
         mov frac, frac(CLK, RATE)
         tstart
-quiet:  clrerr
-still:  wait tick | in                  ; seven bits without an edge: no packet
-        berr stuff, idle
-        jmp still
-idle:   mov isr, 0xFFFF
+quiet:  mov x, 2
+ones:   clrerr
+still:  wait tick | in                  ; a packet may be on the line: wait for its end, or for seven ones, twice because the first
+        berr stuff, seven               ; sample has nothing to be compared with and can make seven out of six
+        bph DM, still
+        bph DP, still
+        jmp idle
+seven:  djnz x, ones
+idle:   wait high DM | in               ; J
+        mov isr, 0xFFFF
+        wait fall DM                    ; a tick of the idle line could come just after this edge and read the first K twice
 hunt:   wait tick | in
         shr y, isr, 12
+        beq y, 15, idle                 ; that was no SYNC
         bne y, 8, hunt                  ; the end of SYNC; its first bits may be missing
         clrerr
         mov z, 0
@@ -103,7 +111,8 @@ ok:     berr stuff, bad
         mov z, LEFT5
 start:  crc1
         jmp byte
-eop:    bne x, 8, wrong
+eop:    berr stuff, wrong
+        bne x, 8, wrong
         beq z, 0, wrong
         xor y, y, z
         mov x, 2
@@ -112,7 +121,9 @@ wrong:  mov x, 3
 tell:   brxf slow
         push x
         jmp idle
+slow:   push x
+        jmp bad                         ; the host has to know that packets may be missing
 late:   push isr.h
 bad:    mov x, 3
-slow:   push x                          ; no telling where in a packet the line is by now
+        push x                          ; no telling where in a packet the line is by now
         jmp quiet

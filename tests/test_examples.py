@@ -1,11 +1,12 @@
 """The programs of examples/ on the golden model, against the devices of tb/board.py.  tb/test_protocols.py runs the same on the RTL."""
 import os
+import random
 import sys
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tb"))
-from board import SCENARIOS, I2cBus, I2cController, SpiController, SpiLoop, SpiTarget, Uart, run_on_model  # noqa: E402
+from board import SCENARIOS, I2cBus, Ethernet, I2cController, SpiController, SpiLoop, SpiTarget, Uart, Usb, run_on_model, usb_packets  # noqa: E402
 
 SEEDS = int(os.environ.get("EXAMPLE_SEEDS", "3"))
 
@@ -35,6 +36,11 @@ def i2c_judged_by(rate, slower, seed):
     lambda s: SpiLoop(1, 5_000_000, seed=s),
     lambda s: i2c_judged_by(400_000, 100_000, s),
     lambda s: i2c_judged_by(1_000_000, 400_000, s),
+    lambda s: Ethernet((), [("good", 60), ("good", 100)], jitter=12.0, seed=s),
+    lambda s: Ethernet((), [("good", 60), ("good", 100)], lost=57, seed=s),
+    lambda s: Usb(usb_packets(random.Random(s), "dev", 9), jitter=12.0, seed=s),
+    lambda s: Usb(usb_packets(random.Random(s), "dev", 9), lost=5, seed=s),
+    lambda s: Usb(usb_packets(random.Random(s), "dev", 9), se0=20.0, seed=s),
 ])
 def test_the_devices_notice_bus_timing_that_cannot_work(make):
     """Outside the documented limits something has to go wrong, or the devices would not be checking anything."""

@@ -15,6 +15,7 @@ CRC, count a loop and branch. One protocol bit therefore costs one or two instru
 | The next address, not the current one, goes to the program store | Taken branches cost nothing, and a RAM with a registered address has the same timing as flip-flops | Critical path is condition → next address → store |
 | Free-running timer instead of delay counts in the instructions | Bit times do not depend on the length of the code path and do not drift; a missed deadline sets an error flag | 25 flip-flops per thread |
 | CRC as a right-shifting LFSR with a programmable polynomial | One circuit for every CRC up to 32 bits, whatever its bit order | 32 flip-flops per thread more than a fixed polynomial |
+| Line codes work inside `out` and `in`, chosen by `cfg` | A 10BASE-T bit has 6 clocks: no time to compute half bits in software. The programs count bits and never see a stuffed one | 8 flip-flops per thread; an instruction can take a second pass, which is one more input of the next address |
 | Pins named in the instruction, except the receive pin | Programs read like a waveform; two pins change in the same clock | 8 instruction bits for the output pins |
 
 State in flip-flops, counted from the definitions below (64 instructions per thread, FIFOs of 8 bytes). This is arithmetic, not a
@@ -23,11 +24,11 @@ synthesis result:
 | Item | Bits |
 |---|---:|
 | Program store, 2 × 64 × 32 | 4096 |
-| Threads, 2 × (x y z osr isr per 96, frac 8, cfg 11, crc 32, poly 32, pc 6, timer 25, error flags 3, halted 1) | 428 |
+| Threads, 2 × (x y z osr isr per 96, frac 8, cfg 13, crc 32, poly 32, pc 6, timer 25, line code 5, error flags 4, halted 1) | 444 |
 | FIFO data, 4 × 8 × 8, and pointers, 4 × 8 | 288 |
 | Pins: out 16, oe 8, synchroniser and edge detector 48 | 72 |
 | Shared flags 4, run bits 2 | 6 |
-| **Total** | **4890** |
+| **Total** | **4906** |
 
 The program store is 84 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
 grow to 256 instructions without a change to the encoding.
@@ -65,10 +66,33 @@ Registers shorter than 16 bits read with zeros above.
 | 8 | `TXCRC` | `out…` sends the CRC register instead of `osr`; the CRC takes in nothing meanwhile |
 | 9 | `CRCINV` | `TXCRC` sends the complement |
 | 10 | `RESYNC` | every edge on the receive pin restarts the timer at half a period |
-| 13:11 | – | reserved for line coding (Manchester, NRZI, bit stuffing) |
-| 15:14 | – | reserved |
+| 12:11 | – (0), `NRZI` (1), `MANCH` (2), `USB` (3) | line code of `out…` and `in`, below |
+| 15:13 | – | reserved |
 
 Reserved bits ignore writes and read as zero.
+
+### Line codes
+
+They change what `out`, `outod`, `outdiff` and `in` do with a bit. Shift registers, CRC and loop counters always see the decoded bits.
+
+| Code | Sending | Receiving |
+|---|---|---|
+| `NRZI` | a 0 is the inverse of what the output flop of pin A has, a 1 leaves it as it is | a bit is 1 if the receive pin has the same level as at the last `in` |
+| `USB` | NRZI, and after the sixth 1 in a row a 0 that is in no register | NRZI, and the bit after the sixth 1 is dropped; if it is a 1, the error flag `stuff` is set |
+| `MANCH` without `RESYNC` | the complement of the bit, then the bit (10BASE-T: a 1 rises in the middle) | no change |
+| `MANCH` with `RESYNC` | no change | the timer finds the edges in the middle of the bits, below |
+
+* **Two passes.** An instruction that has to put two symbols on the line, or to drop one, runs twice, and it waits twice if it has a wait: `wait tick | outdiff uo0 | djnz bit` with
+  a timer of half a bit sends whole Manchester bits. The first pass drives the pins, samples for the next `in`, and takes its tick; shift registers, CRC, `x` and the
+  branch follow in the second one.
+* USB: the sixth 1 is delivered at once, and the *next* `in` drops the stuffed bit. So a program sees each bit in the clock in which it was sampled, which it needs
+  to notice the end of a packet. A sender puts the stuffed bit on the line before the next instruction, also after the last bit of a CRC.
+* USB counts the ones of `out` if an instruction has both `out` and `in`. The count is 0 after the start of the thread and only `USB` changes it.
+* Every `in` stores the level for the next NRZI bit, whatever the code is.
+* **Manchester receiver.** After each edge that counts, and after `tstart` or `thalf`, the thread is blind for edges until the timer has expired once; that expiry is not a tick. The next edge counts, and
+  restarts the timer with a *whole* period. With `per` = 3/4 of a bit the edge between two equal bits is skipped, the one in the middle of the next bit is seen, and a tick means that there was
+  none for 6/4 of a bit: the signal has ended. While the thread is blind, waits for edges on *any* pin do not see them.
+* Change the code between bits, not between the two passes: `tstart` clears a second pass that is still to come.
 
 ### Pins
 
@@ -89,7 +113,7 @@ clock off. The timer runs by itself while `per` ≠ 0. When it expires a *tick* 
 takes it. One tick is kept until it is taken. If another arrives before that, one is lost and the `overrun` flag is set.
 
 * `tstart` in clock *n* makes the next tick available in clock *n* + `per`; `thalf`, in clock *n* + ⌊`per`/2⌋ (at least 1 clock later in
-  both cases). Both drop a waiting tick and clear the accumulated fraction. An edge under `RESYNC` acts like `thalf`; an explicit
+  both cases). Both drop a waiting tick and clear the accumulated fraction. An edge under `RESYNC` acts like `thalf`, or like `tstart` with `MANCH`; an explicit
   restart in the same clock takes precedence.
 * A wait completing in the clock of a restart still takes its tick.
 * A new `per` or `frac` counts from the next reload on. After the change from 0 the timer continues from where it stopped, which is
@@ -106,8 +130,8 @@ Four flags are visible to both threads. Changes are seen one clock later. Settin
 
 ### Error flags (per thread, sticky)
 
-`overrun`: a tick was lost, also one that nobody wanted because the thread was idle; see the example in section 5. `rxovf`: `push.nb` dropped a byte. `illegal`: a reserved instruction was reached;
-the thread has stopped, and only a restart clears it. `clrerr` clears the first two; an error in the same clock stays set.
+`stuff`: a seventh 1 in a row was received under `USB`. `overrun`: a tick was lost, also one that nobody wanted because the thread was idle; see the example in section 5. `rxovf`: `push.nb` dropped a byte. `illegal`: a reserved instruction was reached;
+the thread has stopped, and only a restart clears it. `clrerr` clears `stuff`, `overrun` and `rxovf`; an error in the same clock stays set.
 
 ### Running
 
@@ -167,7 +191,7 @@ Every instruction takes one clock, plus the clocks it waits. While it waits it h
 | 10 | `btxe L` | the FIFO from the host is empty |
 | 11 | `brxf L` | the FIFO to the host is full |
 | 12, 13 | `bfs` `bfc` `flag, L` | the shared flag (select mod 4) is 1, 0 |
-| 14 | `berr overrun, L`, `berr rxovf, L` | the error flag is set (select mod 2: 0, 1) |
+| 14 | `berr overrun, L`, `berr rxovf, L`, `berr stuff, L` | the error flag is set (select mod 4: 0, 1, and 2 or 3) |
 | 15 | – | reserved |
 
 ### FIFO (31:28 = 1010)

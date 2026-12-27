@@ -48,12 +48,16 @@ def mutants(w):
 
 
 # One program each.  CPOL only changes operands, CPHA selects different instructions of the target.
-PROGRAMS = {"uart": ["uart"], "i2c_controller": ["i2c_controller"], "i2c_target": ["i2c_target"],
+PROGRAMS = {"uart": ["uart"], "ethernet": ["ethernet"], "usb_ls": ["usb_ls"], "i2c_controller": ["i2c_controller"], "i2c_target": ["i2c_target"],
             "spi_controller": [f"spi_controller mode {m}" for m in range(4)],
             "spi_target CPHA 0": ["spi_target mode 0", "spi_target mode 2"], "spi_target CPHA 1": ["spi_target mode 1", "spi_target mode 3"]}
 
 # (program, thread, address, change): why it makes no difference
 MARGIN = "a constant with some margin"
+FRAC = "it is 0 already, or 1/256 clock"
+ROOM = "the branch before it has looked: the FIFO is ready"
+NO_RX = "the receive pin is not used"
+START = "any phase will do, and the timer runs as soon as per is not 0"
 EQUIVALENT = {
     ("uart", 0, 2, "immediate +1"): "1/256 clock",
     ("uart", 1, 2, "immediate +1"): "1/256 clock",
@@ -67,6 +71,42 @@ EQUIVALENT = {
     ("i2c_target", 1, 37, "immediate +1"): "bit 0 of osr is never sent",
     ("i2c_target", 1, 40, "immediate +1"): MARGIN,
     ("i2c_target", 1, 40, "immediate -1"): MARGIN,
+    ("ethernet", 0, 4, "immediate +1"): MARGIN,
+    ("ethernet", 0, 4, "immediate -1"): MARGIN,
+    ("ethernet", 0, 5, "nop"): FRAC,
+    ("ethernet", 0, 5, "immediate +1"): FRAC,
+    ("ethernet", 0, 5, "immediate -1"): FRAC,
+    ("ethernet", 0, 9, "blocking or not"): ROOM,
+    ("ethernet", 0, 13, "immediate +1"): NO_RX,
+    ("ethernet", 0, 15, "nop"): "it is 0 already",
+    ("ethernet", 0, 30, "immediate +1"): NO_RX,
+    ("ethernet", 0, 34, "immediate +1"): MARGIN,
+    ("ethernet", 0, 34, "immediate -1"): MARGIN,
+    ("ethernet", 1, 2, "nop"): MARGIN,
+    ("ethernet", 1, 2, "immediate +1"): MARGIN,
+    ("ethernet", 1, 2, "immediate -1"): MARGIN,
+    ("ethernet", 1, 5, "nop"): START,
+    ("ethernet", 1, 5, "whole or half"): START,
+    ("ethernet", 1, 6, "immediate +1"): MARGIN,
+    ("ethernet", 1, 6, "immediate -1"): MARGIN,
+    ("ethernet", 1, 10, "immediate +1"): "the high level at the end of a frame moves this bit out",
+    ("ethernet", 1, 10, "immediate -1"): "a row of ones is no more an SFD than a row of zeros",
+    ("usb_ls", 0, 2, "nop"): FRAC,
+    ("usb_ls", 0, 2, "immediate +1"): FRAC,
+    ("usb_ls", 0, 9, "immediate +1"): NO_RX,
+    ("usb_ls", 0, 35, "immediate +1"): NO_RX,
+    ("usb_ls", 1, 1, "immediate +1"): "every edge restarts the timer",
+    ("usb_ls", 1, 1, "immediate -1"): "every edge restarts the timer",
+    ("usb_ls", 1, 2, "nop"): FRAC,
+    ("usb_ls", 1, 2, "immediate +1"): FRAC,
+    ("usb_ls", 1, 2, "immediate -1"): FRAC,
+    ("usb_ls", 1, 3, "nop"): START,
+    ("usb_ls", 1, 3, "whole or half"): START,
+    ("usb_ls", 1, 13, "immediate -1"): "bit 0 moves out before it is looked at",
+    ("usb_ls", 1, 28, "nop"): "then it waits two instructions later, and stuffing or CRC tell that bits are missing",
+    ("usb_ls", 1, 30, "blocking or not"): ROOM,
+    ("usb_ls", 1, 32, "blocking or not"): ROOM,
+    ("usb_ls", 1, 53, "blocking or not"): ROOM,
     ("spi_controller", 0, 3, "immediate +1"): "1/256 clock",
     ("spi_controller", 0, 4, "blocking or not"): "n stays 0, and the program asks again",
 }

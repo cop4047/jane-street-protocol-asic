@@ -10,7 +10,7 @@
 SHELL       := /bin/bash
 ROOT        := $(abspath $(CURDIR)/..)
 CORE_SHARDS ?= 8
-CORE_PROGRAMS ?= 80
+CORE_PROGRAMS ?= 120
 RTL := $(addprefix $(ROOT)/src/,proto_sync2.sv proto_rst_sync.sv proto_fifo.sv proto_imem.sv proto_thread.sv proto_core.sv \
          proto_host_spi.sv tt_um_cop4047_proto_emu.v)
 SHARDS := $(addprefix core-,$(shell seq 1 $(CORE_SHARDS)))

@@ -60,8 +60,8 @@ end:    wait tick | hi TX | lo TXN | djnz end   ; 300 ns high: end of the frame
 late:   setf LATE
         jmp idle
 quiet:  djnz x, gap
-        mov x, 6
-pulse:  hi TX | djnz pulse              ; 100 ns
+        mov x, 5
+pulse:  hi TX | djnz pulse              ; 100 ns with the jump
         jmp idle
 
         .thread 1
@@ -71,11 +71,12 @@ pulse:  hi TX | djnz pulse              ; 100 ns
         mov polyl, 0x8320
         mov polyh, 0xEDB8
         tstart
-quiet:  wait edge_or_tick RX | lo DV | jtick idle       ; not into the middle of a frame
+quiet:  mov x, 4                        ; not into the middle of a frame: there the first tick can be a wrong one, because the timer may
+still:  wait edge_or_tick RX | lo DV | jtick none       ; follow the edges between the bits until two different bits come
         jmp quiet
-idle:   mov isr, 0
-        wait edge RX | in
-hunt:   wait edge_or_tick RX | in | jtick idle
+none:   djnz x, still
+idle:   mov isr, 0                      ; the end of a frame and the high level after it could look like an SFD
+hunt:   wait edge_or_tick RX | in       ; between frames the ticks fill isr with the level at rest
         shr y, isr, 8
         bne y, 0xD5, hunt
         crc1 | clrerr | clrf GOOD | clrf BAD

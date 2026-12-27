@@ -57,8 +57,8 @@ module proto_thread #(
     logic [15:0] tcnt;                      // timer: clocks to go
     logic [7:0]  tacc;                      // accumulated fraction
     logic        tick;                      // an expiry that nobody has waited for yet
-    logic        phase;                     // line code: second symbol of a bit; Manchester receiver: the window for edges is open
-    logic [2:0]  ones;                      // USB: consecutive ones so far, 0 to 5
+    logic        phase;                     // line code: the second symbol of a bit comes next; USB receiver: a stuffed bit; Manchester receiver: the window for edges is open
+    logic [2:0]  ones;                      // USB: consecutive ones so far, up to 5
     logic        rx_last;                   // NRZI: level of the receive pin at the last `in`
     logic        stufferr;                  // USB: a seventh one was received
 
@@ -122,7 +122,7 @@ module proto_thread #(
         endcase
     wire ff_ready = ff_push ? !rx_full : !tx_empty;
     wire done     = active && (is_fifo ? (ff_ready || ff_nb) : met);
-    wire hold;                              // line code: only the pins act now, and the instruction runs once more
+    wire hold;                              // line code: only the pins and the line code act now, and the instruction runs once more
     wire fin      = done && !hold;
     wire ev_go    = done && is_ev;
     wire ctl_go   = done && is_ctl;
@@ -175,15 +175,16 @@ module proto_thread #(
 
     // Line codes.  A bit that needs two symbols on the line takes two passes of its instruction: a Manchester bit is its complement and
     // then itself, the sixth one in a row is a 1 and then a stuffed 0.  `out` decides if an instruction has both `out` and `in`.
+    // A receiver gets the sixth one at once, and the first pass of its next `in` drops the stuffed bit: what looks like a sixth one can
+    // be the end of the packet, which the program has to see before another bit has passed.
     wire usb_go   = ev_go && lc_usb && (is_out || ev_in);
     wire usb_bit  = is_out ? tx_bit : rx_dec;
     wire sixth    = lc_usb && (is_out || ev_in) && usb_bit && (ones == 3'd5);
-    assign hold   = is_ev && !phase && ((man_tx && is_out) || sixth);
-    wire second   = phase && ev_go && ((man_tx && is_out) || usb_go);
+    wire man_go   = ev_go && man_tx && is_out;
+    assign hold   = is_ev && (phase ? lc_usb && ev_in && !is_out : is_out && (man_tx || sixth));
     wire tx_line  = lc_nrzi ? out_q[ev_apin] ^ (!tx_bit || (lc_usb && phase)) : tx_bit ^ (man_tx && !phase);
-    wire rx_bit   = rx_dec || (lc_usb && phase && !is_out);         // the second pass delivers the one of the first
     wire crc_step = (shift_tx && (cfg_txcrc || cfg_crc_tx)) || (shift_rx && cfg_crc_rx && !cfg_txcrc);
-    wire crc_fb   = !cfg_txcrc && (crc[0] ^ (cfg_crc_tx ? tx_bit : rx_bit));
+    wire crc_fb   = !cfg_txcrc && (crc[0] ^ (cfg_crc_tx ? tx_bit : rx_dec));
 
     logic [31:0] crc_ones;                  // ones over the width of the polynomial
     logic        any_above;
@@ -331,13 +332,13 @@ module proto_thread #(
             illegal <= is_ill;
             overrun <= (overrun && !(ctl_go && instr[4])) || t_lost;
             rxovf   <= (rxovf && !(ctl_go && instr[4])) || (is_fifo && ff_push && ff_nb && rx_full);
-            if (restart || (man_rx && resync) || second) phase <= 1'b0;
-            else if ((ev_go && hold) || (man_rx && expire)) phase <= 1'b1;
+            if (restart || (man_rx && resync) || (phase && (man_go || usb_go))) phase <= 1'b0;
+            else if (man_go || (usb_go && sixth) || (man_rx && expire)) phase <= 1'b1;
             if (usb_go) ones <= (!usb_bit || sixth || phase) ? '0 : ones + 1'b1;
             if (ev_go && ev_in) rx_last <= rx_lvl;
             stufferr <= (stufferr && !(ctl_go && instr[4])) || (usb_go && !is_out && phase && rx_dec);
             if (shift_tx && !cfg_txcrc) osr <= cfg_txmsb ? {osr[14:0], 1'b0} : {1'b0, osr[15:1]};
-            if (shift_rx)               isr <= cfg_rxmsb ? {isr[14:0], rx_bit} : {rx_bit, isr[15:1]};
+            if (shift_rx)               isr <= cfg_rxmsb ? {isr[14:0], rx_dec} : {rx_dec, isr[15:1]};
             if (crc_step)               crc <= {1'b0, crc[31:1]} ^ (poly & {32{crc_fb}});
             if (ctl_go && instr[3])      crc <= crc_ones;
             else if (ctl_go && instr[2]) crc <= '0;

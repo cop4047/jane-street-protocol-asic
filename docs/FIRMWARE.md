@@ -1,4 +1,4 @@
-# UART, SPI and I2C programs
+# Protocol programs
 
 Each program is one source file in `examples/`; pins, rates and modes are `.equ` constants at its top, which `asm.py -D NAME=value` replaces. The comment at the top
 of each file says which bytes the host exchanges with it.
@@ -10,6 +10,8 @@ of each file says which bytes the host exchanges with it.
 | `spi_target.s` | 1 | 25 (CPHA 0), 21 (CPHA 1) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | modes 0–3, MISO released while CS# is high |
 | `i2c_controller.s` | 0 | 33 | SDA `uio0`, SCL `uio1` | START, repeated START, STOP, ACK/NACK; waits for a target that stretches SCL |
 | `i2c_target.s` | 1 | 49 | SDA `uio2`, SCL `uio3` | 7-bit address, reads and writes; stretches SCL while the host is not ready |
+| `ethernet.s` | 0 and 1 | 44 + 29 | TX pair `uo0`, `uo1`, RX `ui0` (from a comparator), DV `uo2` | 10BASE-T frames, full duplex: preamble, FCS, frame gap, end of frame, link pulses |
+| `usb_ls.s` | 0 and 1 | 46 + 61 | DM `uio0`, DP `uio1` | USB low-speed packets, for either end: SYNC, stuffing, CRC5, CRC16, EOP, keep-alive |
 
 A controller and a target of the same bus fit into the chip together, because they are written for different threads and pins.
 
@@ -26,15 +28,24 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | MISO changes up to 5 clocks after the SCK edge | |
 | I2C controller | 1 MHz; each clock period is longer by the rise time of SCL | The high time starts when SCL is seen high. |
 | I2C target | tested with the shortest times of the 1 MHz mode | |
+| Ethernet receiver | each edge up to 8 ns off its place | 60 MHz samples every 16.7 ns, and the receiver has to tell 50 ns from 100 ns after any single edge: 25/3 ns is what is left. That is enough for a clean short link; there is no equaliser and no PLL for a long cable. |
+| | bit rate up to 3 % off; 11 bits of the preamble have to arrive | Every bit is measured from the edge of the one before |
+| Ethernet transmitter | the host has 0.8 µs per byte and the 8 bytes of the FIFO | Else the frame is broken and flag LATE is set |
+| USB receiver | bit rate up to 3 % off; edges 6 clocks (100 ns) off with 1.5 %; EOP from 30 clocks (0.5 µs); 4 of the 8 bits of SYNC may be missing | It samples in the middle, counted from the last edge |
+| | ready 16 bits of idle line after its start, or after the next EOP | Before that it cannot know whether a row of ones is data |
+
+Both threads of `usb_ls.s` only build and check packets. Which packet follows which, addresses, retries and the 1 ms frames are the business of the host, and so is the turnaround time: a USB device has to answer
+within a few bit times, for which the packet has to be in the FIFO in time, or the program has to be extended. Ethernet and USB also need their analogue parts outside the chip: a line driver,
+transformer and comparator, or the resistors of a USB port.
 
 The I2C controller has no timeout for a target that holds SCL for ever, and does not check for a second controller: it reports the bytes that were on the bus, so the host
 can compare. The host gets a thread out of any wait by stopping and starting it; every program then releases its `uio` pins first.
 
-`overrun` means nothing in these programs, because their timers run on while a thread waits for the host.
+`overrun` means nothing to the host in these programs, because their timers run on while a thread waits for the host. Ethernet and USB have flags or report bytes for it, see the top of each file.
 
 ## Tests
 
-`tb/board.py` has the devices on the other end of the wires: UART, SPI and I2C controllers and targets with an unrelated bit rate, delays, pauses, glitches, transfers that are broken off,
+`tb/board.py` has the devices on the other end of the wires: UART, SPI and I2C controllers and targets, an Ethernet station and a USB port with an unrelated bit rate, delays, pauses, glitches, transfers that are broken off,
 traffic for others, slow edges and stretching. They are written from the protocols and check the timing on the wires, I2C against the minimum times of the I2C-bus
 specification for 100 kHz, 400 kHz and 1 MHz.
 

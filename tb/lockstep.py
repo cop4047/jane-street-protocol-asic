@@ -127,6 +127,12 @@ def program(rng, depth):
             words[a + 2] = 0x00000200 | a
     if rng.random() < 0.8:                                    # a running timer, or the first wait for a tick is the last instruction
         words[0] = 0x81500000 | rng.randrange(1, 40)
+    if rng.random() < 0.4:                                    # a line code with rows of ones, in both directions
+        a = rng.randrange(3, depth - 8)
+        cfg = rng.getrandbits(11) | rng.choice((1, 2, 2, 3, 3, 3, 3)) << 11
+        shift = rng.choice((4 << 21, 5 << 21, 7 << 21, 1 << 10, 1 << 10, 1 << 10, 1 << 10, 4 << 21 | 1 << 10)) | rng.getrandbits(4) << 17 | rng.choice((0, 1 << 28))
+        words[a:a + 4] = [0x81700000 | cfg, 0x81300000 | rng.choice((0xFFFF, rng.getrandbits(16) | rng.getrandbits(16))),
+                          0x81000000 | rng.randrange(8, 40), shift | 1 << 8 | a + 3]
     if rng.random() < 0.5:                                    # a CRC register that is not 0
         words[1] = 0x81800000 | rng.getrandbits(16)
     return words

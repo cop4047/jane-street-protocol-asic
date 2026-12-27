@@ -170,7 +170,7 @@ def test_register_file():
     assert (th.crc, th.poly) == (0xFFFF1234, 0xFFFF5678)
     th = regs(ones + "mov crch, 0x1234\n mov polyh, 0x5678")
     assert (th.crc, th.poly) == (0x1234FFFF, 0x5678FFFF)
-    assert regs("mov cfg, 0xFFFF\n mov z, cfg").z == 0x07FF
+    assert regs("mov cfg, 0xFFFF\n mov z, cfg").z == 0x1FFF
     assert regs("mov frac, 0xFFFF\n mov z, frac").z == 0xFF
     assert regs("nop\n nop\n mov z, pc").z == 2
     r = Rig("mov uo, 0xFFA5\n mov uo, 0x0F0A\n mov uio, 0x3C18\n nop\n mov x, uo\n mov y, uio\n mov z, pins\n halt").run(20, ui=0x5A, uio=0xC3)
@@ -731,7 +731,7 @@ def test_state_stays_within_its_flip_flops():
         for t in range(2):
             th = e.th[t]
             assert all(0 <= v < 1 << 16 for v in (th.x, th.y, th.z, th.osr, th.isr, th.per, th.tcnt))
-            assert 0 <= th.frac < 256 and 0 <= th.tacc < 256 and th.cfg & ~0x7FF == 0 and 0 <= th.pc < 64
+            assert 0 <= th.frac < 256 and 0 <= th.tacc < 256 and th.cfg & ~0x1FFF == 0 and 0 <= th.pc < 64 and 0 <= th.ones <= 5
             assert 0 <= th.crc < 1 << 32 and 0 <= th.poly < 1 << 32
             assert len(e.tx[t].q) <= 4 and len(e.rx[t].q) <= 4
     done = sum(len(random_run(s, check=check).trace) for s in range(300))
@@ -742,7 +742,7 @@ def test_threads_do_not_disturb_each_others_timing():
     """Without the shared state (flags, and reading back output flops) thread 0 does the same with and without thread 1."""
     def private(w):
         if w >> 31 == 0:
-            return w >> 21 & 7 != 3
+            return w >> 21 & 7 not in (3, 4, 5, 7)         # with NRZI `out` depends on the flop
         if w >> 28 == 8:
             return not (w >> 16 & 15 >= 14 or (not w >> 24 & 1 and w & 15 >= 14))
         if w >> 28 == 9:
@@ -756,6 +756,115 @@ def test_threads_do_not_disturb_each_others_timing():
             checked += len(b)
             assert a == b and vars(both.th[0]) == vars(alone.th[0])
     assert checked > 2000
+
+
+# ------------------------------------------------------------------ line codes
+def ones_and_zeros(rng, n):
+    """Mostly ones, in rows of every length."""
+    return [int(rng.random() < .85) for _ in range(n)]
+
+
+def send(code, bits, pin="uo0", op="out", start="lo uo0"):
+    """The level of the pin in every symbol, one per tick."""
+    value = sum(b << i for i, b in enumerate(bits))
+    r = Rig(f"mov cfg, {code}\n {start}\n mov per, 3\n mov osr, {value}\n mov x, {len(bits)}\n tstart\n l: wait tick | {op} {pin} | djnz l\n halt").run(200)
+    assert r.th.halted and r.th.osr == 0 and not r.th.overrun
+    end = r.times(7)[0]
+    return r, [r.out[c + 1] & 0xFFFF for c in range(8, end, 3)]      # tstart is in clock 5, the first tick in clock 8
+
+
+def test_nrzi_changes_the_level_for_a_zero():
+    for start, level in ("lo uo0", 0), ("hi uo0", 1):
+        want = []
+        for b in [0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1]:
+            level ^= not b
+            want.append(int(level))
+        r, got = send("NRZI", [0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1], start=start)
+        assert [g & 1 for g in got] == want
+
+
+def test_manchester_sends_the_complement_first():
+    bits = [1, 0, 0, 1, 1, 1, 0, 1]
+    r, got = send("MANCH", bits, op="outdiff")
+    assert got == [2 - v for b in bits for v in (1 - b, b)]          # uo0 is the bit, uo1 its complement
+    r = Rig("mov cfg, MANCH\n mov osr, 1\n outod uio0\n out uio1 | in\n halt").run(10, ui=1)
+    assert [r.oe[c] for c in range(3, 7)] == [1, 0, 2, 2] and [r.out[c] >> 9 & 1 for c in (5, 6)] == [1, 0]
+    assert r.times(2) == [2, 3] and r.times(3) == [4, 5] and r.th.isr == 0x8000, "two passes, and one bit received"
+
+
+def test_manchester_feeds_the_crc_once_per_bit():
+    src = "mov polyl, 0xA001\n crc1\n mov osr, 0x5C3A\n mov cfg, CRC_TX{}\n mov x, 16\n l: out uo0 | djnz l"
+    assert regs(src.format("")).crc == regs(src.format(" | MANCH")).crc == regs(src.format(" | USB")).crc == regs(src.format(" | NRZI")).crc != 0xFFFF
+
+
+def test_usb_sends_a_zero_after_six_ones():
+    rng = random.Random(4)
+    for _ in range(60):
+        bits, want, ones, level = ones_and_zeros(rng, 16), [], 0, 0
+        for b in bits:
+            level ^= 1 - b
+            want.append(level)
+            ones = ones + 1 if b else 0
+            if ones == 6:
+                level, ones = 1 - level, 0
+                want.append(level)
+        r, got = send("USB", bits)
+        assert [g & 1 for g in got] == want
+
+
+def receive(symbols):
+    """`symbols` are levels of ui0, one per tick.  Ends right after the last one."""
+    n = len(symbols)
+    return Rig("mov cfg, inpin(ui0) | USB | RXMSB\n mov per, 3\n tstart\n l: wait tick | in | jmp l").run(
+        3 + 3 * n, ui=lambda c: symbols[min(max((c - 1) // 3, 0), n - 1)]).th
+
+
+def test_usb_receiver_drops_the_stuffed_bit():
+    rng = random.Random(5)
+    for _ in range(60):
+        bits, level, symbols, ones = [0] + ones_and_zeros(rng, 15), 0, [], 0
+        for b in bits:
+            level ^= 1 - b
+            symbols.append(level)
+            ones = ones + 1 if b else 0
+            if ones == 6:
+                level, ones = 1 - level, 0
+                symbols.append(level)
+        th = receive(symbols)
+        assert th.isr == int("".join(map(str, bits)), 2) and not th.stufferr
+
+
+def test_usb_sixth_one_arrives_at_once_and_a_seventh_is_an_error():
+    for n, isr, error in (6, 0x1F, False), (7, 0x3F, False), (8, 0x3F, True), (9, 0x7F, True):
+        th = receive([1] * n)                                # the level was 0 before: a 0, then ones
+        assert (th.isr, th.stufferr) == (isr, error), n
+    src = "mov cfg, USB\n" + "in\n" * 9 + "{}\n berr stuff, bad\n halt\n bad: mov y, 1"
+    th = regs(src.format("nop"))                             # the level is 0 all the time: ones from the start
+    assert (th.y, th.isr, th.ones) == (1, 0xFF80, 3)
+    assert regs(src.format("clrerr")).y == 0
+
+
+def test_every_in_remembers_the_level_for_nrzi():
+    src = "nop\n nop\n nop\n in\n mov cfg, NRZI\n mov isr, 0\n nop\n nop\n nop\n in\n halt"
+    for first, second in (0, 0), (0, 1), (1, 0), (1, 1):     # whatever the code was at the first `in`
+        r = Rig(src).run(20, ui=lambda c: first if c < 4 else second)
+        assert r.th.isr == (0x8000 if first == second else 0)
+
+
+def test_manchester_receiver_ignores_edges_inside_the_window():
+    src = "mov cfg, inpin(ui0) | MANCH | RESYNC\n mov per, 6\n tstart\n l: wait edge_or_tick ui0 | jmp l"
+    flips = [30, 33, 38, 41, 47]                             # seen two clocks later; 33 and 41 are less than 6 clocks after a counted one
+    r = Rig(src).run(80, ui=lambda c: sum(c >= f for f in flips) & 1)
+    seen = [c for c in r.times(3) if c > 30]
+    assert seen[:3] == [32, 40, 49]
+    assert seen[3:] == [61, 67, 73, 79], "without edges the first tick comes after two periods, then one per period"
+    assert r.th.overrun is False
+
+
+def test_manchester_window_and_waits_for_edges():
+    r = Rig("mov cfg, inpin(ui0) | MANCH | RESYNC\n mov per, 6\n tstart\n wait rise ui0\n wait fall ui0\n halt").run(
+        80, ui=lambda c: sum(c >= f for f in (30, 33, 39, 46)) & 1)
+    assert r.times(3) == [32] and r.times(4) == [48], "the falling edge at 33 is inside the window"
 
 
 def test_model_does_not_share_the_assemblers_tables():

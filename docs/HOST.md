@@ -89,9 +89,9 @@ the FPGA attributes and the FIFO's head register were dropped.
 
 | | |
 |---|---:|
-| Cells | 19,210, of which 5,017 flip-flops |
-| Cell area | 0.442 mm², about 44 % of the nominal 1.0 mm² of 8x4 tiles |
-| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 9.1 ns of the 16.7 ns at 60 MHz |
+| Cells | 19,216, of which 5,033 flip-flops |
+| Cell area | 0.444 mm², about 44 % of the nominal 1.0 mm² of 8x4 tiles |
+| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 8.8 ns of the 16.7 ns at 60 MHz |
 
 The path is ABC's estimate without wires, clock-to-output and setup times. It says that the architecture has room, not that the chip runs at 60 MHz; only
 place and route can say that.
@@ -102,7 +102,7 @@ place and route can say that.
 
 * `test_core.py`: the core next to `model/emu_model.py`, all registers of both threads, pins, flags and FIFOs compared in every clock. Directed programs, then
   random programs with random pins, host traffic and restarts. Each random run fails if a wait, pin operation, ALU operation, register, branch
-  direction, FIFO form or control bit has not occurred at least three times.
+  direction, FIFO form, control bit, or line code with each of its passes has not occurred at least three times.
 * `test_protocols.py`: the programs of `examples/` with devices on the pins, compared in the same way (docs/FIRMWARE.md).
 * `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, a UART and the programs of `examples/`, whose pins must be those of
   the model in every clock.

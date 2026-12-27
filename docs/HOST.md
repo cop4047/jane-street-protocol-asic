@@ -1,0 +1,107 @@
+# Host link, pins and RTL structure
+
+## Pins
+
+| Pin | Use |
+|---|---|
+| `ui[4:0]` | inputs of the programs |
+| `ui[5]` | host SPI clock (SCK) |
+| `ui[6]` | host SPI data in (MOSI) |
+| `ui[7]` | host SPI chip select, active low (CS#) |
+| `uo[6:0]` | outputs of the programs |
+| `uo[7]` | host SPI data out (MISO); while CS# is high it is 1 if a byte is waiting in either FIFO to the host |
+| `uio[7:0]` | programs, with output enable |
+
+The host is whatever drives these pins; on the Tiny Tapeout demo board that is the RP2350. A program can read `ui[7:5]`. If it writes `uo7`, the
+flip-flop changes and can be read back, but not the pin. Everything else in docs/ISA.md is unaffected.
+
+## SPI
+
+Mode 0, most significant bit first. CS# frames a transaction: one command byte, then any number of data bytes. Bits 7:4 of the command are the
+operation, bit 0 the thread. An incomplete byte is ignored.
+
+| Command | Data from the host | Data to the host |
+|---|---|---|
+| `0t` status | – | repeats four bytes: `halted illegal rxovf overrun` and the shared flags 3:0; bytes in the FIFO to the host; bytes in the FIFO to the thread; `pc` |
+| `1t` write program | address, then words of 4 bytes, most significant first | status byte |
+| `2t` read program | address, then anything | undefined byte during the address and the byte after it, then words |
+| `3t` push | bytes for the thread; one that finds the FIFO full is dropped | status byte |
+| `4t` pop | anything | the oldest bytes; 0 if there is none |
+| `50` run | bits 1:0 are the run bits of threads 1 and 0; every byte takes effect at once | status byte |
+| `60` identify | – | repeats `50 45 01`, then log2 of the instructions per thread (high half) and of the FIFO depth (low half): `63` |
+
+Others do nothing. The **status byte** comes back with every command byte, and with the data bytes where the table says so. It is a picture from before
+the byte it accompanies:
+
+| 7 | 6 | 5 | 4 | 3 | 2 | 1 | 0 |
+|---|---|---|---|---|---|---|---|
+| thread 1: byte waiting | FIFO to the thread full | halted | error | thread 0: the same | | | |
+
+* Addresses count up by themselves and wrap at the end of the bank.
+* **Write or read a program only while its thread is stopped.** A running thread has already fetched its next instruction, and reading returns what it
+  executes.
+* A byte leaves the FIFO when the host clocks out its first bit, not before: ending the transaction after *n* bytes takes exactly *n* bytes.
+* A 0 from `pop` can be data or an empty FIFO; ask for the level first.
+* To restart a thread, clear its run bit and set it again, in one transaction if it has to be quick: `50 00 03`. Threads started by the same byte start
+  in the same clock. Stopping a thread clears its error flags, so read them before.
+* The design loses its programs when it is deselected or loses power.
+
+### Speed
+
+SCK and CS# are sampled with the core clock; there is no second clock domain. Tested in simulation, with an SCK that drifts through all phases of a 60 MHz clock:
+
+| Transfer | SCK up to | at 60 MHz |
+|---|---|---|
+| to the chip | clk / 4 | 15 MHz |
+| from the chip | clk / 6 | 10 MHz |
+
+Pads and board delay come on top and are not in these numbers. Leave 5 clocks between CS# falling and the first rising edge of SCK, and keep CS# high for 3.
+Both programs of 64 instructions take 516 bytes, 0.28 ms at 15 MHz. 15 Mbit/s also keep up with the 10 Mbit/s of an Ethernet frame.
+
+MISO moves on after the *rising* edge of SCK, 2 to 3 clocks later because of the synchroniser. A host that samples at the rising edge gets the bit from before with 2 or
+more clocks of hold time, and the synchroniser has almost a whole period instead of half of one.
+
+## Structure
+
+| File | Content |
+|---|---|
+| `src/tt_um_cop4047_proto_emu.v` | top level: pins, reset synchroniser |
+| `src/proto_host_spi.sv` | SPI target, commands |
+| `src/proto_core.sv` | input synchronisers, run bits, output pins, shared flags, two of each of the following |
+| `src/proto_thread.sv` | decoder, registers, timer, CRC, next address |
+| `src/proto_imem.sv` | program store, 64 × 32, flip-flops |
+| `src/proto_fifo.sv` | 8-byte FIFO, two per thread |
+
+`proto_sync2`, `proto_rst_sync` and `proto_fifo` are adapted from `mdp_sync2`, `mdp_rst_sync` and `mdp_fifo` of the fpga-pipeline library: resets were added or made active low, and
+the FPGA attributes and the FIFO's head register were dropped.
+
+| Decision | Reason | Price |
+|---|---|---|
+| The next address goes to the program store, whose output is registered | A taken branch costs no clock, and the 64:1 multiplexer is only behind the branch logic, not in front of every register | The loop condition → next address → multiplexer has to fit in one clock |
+| Program store in flip-flops | Ordinary static timing and gate-level simulation | About 67 µm² per bit with its hold multiplexer; a latch has 31. It is a module of its own so that it can be replaced |
+| One adder per thread for add, subtract, comparisons and counters | Two subtractors less | A multiplexer in front of it |
+| `djnz` compares with 1 instead of testing the result for 0 | The branch does not wait for the adder | A 16-bit comparator, shared with `beq` and `bne` |
+| The run bit clears a thread, `rst_n` clears only what drives pins, flags, FIFO pointers and the host link | Outputs go off in reset even without a clock; no reset tree to the threads and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway |
+
+## Size and speed
+
+`scripts/synth_yosys.ys` on the IHP sg13cmos5l cells (typical corner) [synthesis, not placed: no clock tree, hold buffers or wires]:
+
+| | |
+|---|---:|
+| Cells | 19,210, of which 5,017 flip-flops |
+| Cell area | 0.442 mm², about 44 % of the nominal 1.0 mm² of 8x4 tiles |
+| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 9.1 ns of the 16.7 ns at 60 MHz |
+
+The path is ABC's estimate without wires, clock-to-output and setup times. It says that the architecture has room, not that the chip runs at 60 MHz; only
+place and route can say that.
+
+## Tests
+
+`cd tb && make -j8` under Linux or WSL2 (cocotb, Icarus Verilog, Verilator); `make -j16 gates` after `scripts/fetch_cells.sh` and `scripts/synth_yosys.ys`.
+
+* `test_core.py`: the core next to `model/emu_model.py`, all registers of both threads, pins, flags and FIFOs compared in every clock. Directed programs, then
+  random programs with random pins, host traffic and restarts. Each random run fails if a wait, pin operation, ALU operation, register, branch
+  direction, FIFO form or control bit has not occurred at least three times.
+* `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, and a UART whose pins must be those of the model in every clock.
+  `make gates` runs it on the synthesised netlist with IHP's cell models. There the program store is tested in eight parts, because the netlist is slow.

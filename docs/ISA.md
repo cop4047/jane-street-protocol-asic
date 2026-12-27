@@ -74,6 +74,7 @@ Reserved bits ignore writes and read as zero.
 
 A 4-bit code names a pin. As an input, 0–7 is `ui0`–`ui7`; as an output, 0–7 is `uo0`–`uo7`. 8–15 is `uio0`–`uio7` either way.
 
+* The host link of the chip shares `ui5`–`ui7` and takes the pin of `uo7` (docs/HOST.md); the other 20 pins are free.
 * **Inputs** pass two flip-flops. An instruction in clock *n* sees the level that was at the pin at the clock edge ending clock
   *n* − 2. An *edge* is a difference between the levels seen in clock *n* and clock *n* − 1; edges are not remembered.
 * **Outputs** are flip-flops: a pin written in clock *n* changes at the edge that ends clock *n*.

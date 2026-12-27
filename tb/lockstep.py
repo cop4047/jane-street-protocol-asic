@@ -1,0 +1,212 @@
+"""proto_core and model/emu_model.py side by side: the same inputs in every clock, and every register compared in every clock."""
+import random
+
+from cocotb.clock import Clock
+from cocotb.triggers import RisingEdge
+
+import host  # noqa: F401  (puts toolchain/ and model/ on the path)
+from emu_model import Emu, N_THREADS
+
+CLK_PS = 16666                            # 60 MHz
+# name, width: the order of `dbg` in src/proto_thread.sv, highest bits first
+FIELDS = [("x", 16), ("y", 16), ("z", 16), ("osr", 16), ("isr", 16), ("per", 16), ("frac", 8), ("cfg", 16), ("crc", 32), ("poly", 32),
+          ("pc", 16), ("tcnt", 16), ("tacc", 8), ("tick", 1), ("overrun", 1), ("rxovf", 1), ("illegal", 1), ("halted", 1), ("pad", 7)]
+
+
+def pack(th):
+    v = 0
+    for name, width in FIELDS:
+        v = v << width | int(getattr(th, name, 0))
+    return v
+
+
+def unpack(v):
+    out = {}
+    for name, width in reversed(FIELDS):
+        out[name], v = v & (1 << width) - 1, v >> width
+    return out
+
+
+class Lockstep:
+    def __init__(self, dut):
+        self.dut = dut
+        self.emu = Emu()
+        self.dbg = [dut.g_thr[t].u_thread.dbg for t in range(N_THREADS)]
+        self.ui = self.uio = 0
+        self.compared = 0
+        self._idle()
+
+    def _idle(self):
+        """Host inputs for the coming clock; the methods below replace some of them."""
+        self.h = {"thr": 0, "run": None, "prog": None, "push": None, "pop": False}
+
+    async def start(self):
+        d = self.dut
+        d.rst_n.value = 0
+        d.h_prog_re.value = 0
+        self._apply()
+        Clock(d.clk, CLK_PS, unit="ps").start()
+        for _ in range(3):
+            await RisingEdge(d.clk)
+        d.rst_n.value = 1
+        await RisingEdge(d.clk)            # the first clock out of reset clears the threads, which have no reset of their own
+        self.emu.reset()
+        self._model()
+
+    def _apply(self):
+        d, h = self.dut, self.h
+        d.ui_in.value, d.uio_in.value = self.ui, self.uio
+        d.h_thr.value = h["thr"]
+        d.h_run_we.value, d.h_run.value = h["run"] is not None, h["run"] or 0
+        d.h_prog_we.value = h["prog"] is not None
+        d.h_addr.value, d.h_prog_d.value = h["prog"] or (0, 0)
+        d.h_push.value, d.h_push_d.value = h["push"] is not None, h["push"] or 0
+        d.h_pop.value = h["pop"]
+
+    def _model(self):
+        """One clock edge of the model with the inputs that the RTL has seen.  The FIFOs decide with their state before the edge."""
+        e, h, t = self.emu, self.h, self.h["thr"]
+        push = h["push"] is not None and not e.tx[t].full
+        pop = h["pop"] and not e.rx[t].empty
+        e.step(self.ui, self.uio)
+        if push:
+            e.tx[t].q.append(h["push"])
+        if pop:
+            e.rx[t].q.popleft()
+        if h["prog"]:
+            e.imem[t][h["prog"][0]] = h["prog"][1]
+        if h["run"] is not None:
+            for i in range(N_THREADS):
+                if (h["run"] >> i & 1) != e.run[i]:
+                    (e.stop if e.run[i] else e.start)(i)
+
+    def compare(self):
+        d, e, t = self.dut, self.emu, self.h["thr"]
+        for i in range(N_THREADS):
+            got, want = int(self.dbg[i].value), pack(e.th[i])
+            if got != want:
+                g, w = unpack(got), unpack(want)
+                diff = {k: f"rtl {g[k]:#x}, model {w[k]:#x}" for k in g if g[k] != w[k]}
+                raise AssertionError(f"clock {e.cycle}, thread {i}: {diff}; last instructions {self.last(i)}")
+        got = {"uo": d.uo_out, "uio": d.uio_out, "oe": d.uio_oe, "flags": d.h_flags, "run": d.run, "in": d.in_lvl, "edge": d.in_edge,
+               "tx level": d.h_tx_level, "rx level": d.h_rx_level, "rx_avail": d.rx_avail, "tx_full": d.tx_full, "pc": d.h_pc}
+        want = {"uo": e.uo_out, "uio": e.uio_out, "oe": e.uio_oe, "flags": e.flags, "run": e.run[0] | e.run[1] << 1, "in": e.s2,
+                "edge": e.s2 ^ e.s3, "tx level": len(e.tx[t].q), "rx level": len(e.rx[t].q),
+                "rx_avail": sum((not e.rx[i].empty) << i for i in range(2)), "tx_full": sum(e.tx[i].full << i for i in range(2)), "pc": e.th[t].pc}
+        if not e.rx[t].empty:
+            got["head"], want["head"] = d.h_pop_d, e.rx[t].q[0]
+        bad = {k: f"rtl {got[k].value}, model {want[k]:#x}" for k in want if int(got[k].value) != want[k]}
+        assert not bad, f"clock {e.cycle}: {bad}; last instructions {self.last(0)} {self.last(1)}"
+        self.compared += 1
+
+    def last(self, t):
+        return [f"{c}:{pc}:{w:08x}" for c, th, pc, w in (self.emu.trace or [])[-12:] if th == t]
+
+    async def clock(self, ui=None, uio=None, **host_inputs):
+        """One clock with these inputs.  The state is compared just before the edge that ends it."""
+        self.ui = self.ui if ui is None else ui
+        self.uio = self.uio if uio is None else uio
+        self._idle()
+        self.h.update(host_inputs)
+        self._apply()
+        await RisingEdge(self.dut.clk)
+        self.compare()
+        self._model()
+
+    async def load(self, thread, words):
+        """The rest of the bank is filled with reserved words, so that leaving the program shows up."""
+        for a in range(self.emu.depth):
+            await self.clock(thr=thread, prog=(a, words[a] if a < len(words) else 0xFFFFFFFF))
+
+
+# ------------------------------------------------------------------ random programs
+def program(rng, depth):
+    """Random instructions.  Most branches lead a little forwards: with targets anywhere a thread is soon caught in a tiny loop."""
+    words = [word(rng) for _ in range(depth)]
+    for a in range(1, depth - 1):                             # a constant and a branch on it: random values are never equal
+        if rng.random() < 0.07:
+            r, k = rng.randrange(5), rng.choice((0, 1, 1, 2, 0xFFF))
+            words[a] = 0x81000000 | r << 20 | k
+            words[a + 1] = 0x90000000 | rng.choice((1, 2, 3, 4, 5, 6, 9)) << 24 | r << 20 | rng.choice((k, k, rng.randrange(4))) << 8
+    for a, w in enumerate(words):
+        if (not w >> 31 or w >> 28 == 9) and rng.random() < 0.85:
+            words[a] = w & ~0xFF | (a + rng.randrange(2, 7)) & 0xFF
+    for a in range(2, depth - 3):                             # fill a FIFO until it is full, or empty it: a loop of three
+        if rng.random() < 0.02:
+            push = rng.getrandbits(1)
+            words[a] = 0xA4000000 | push << 27 | rng.randrange(5) << 20
+            words[a + 1] = 0x90000000 | (10 + push) << 24 | a + 3
+            words[a + 2] = 0x00000200 | a
+    if rng.random() < 0.8:                                    # a running timer, or the first wait for a tick is the last instruction
+        words[0] = 0x81500000 | rng.randrange(1, 40)
+    if rng.random() < 0.5:                                    # a CRC register that is not 0
+        words[1] = 0x81800000 | rng.getrandbits(16)
+    return words
+
+
+def word(rng):
+    """A random instruction.  Every bit can be anything, but the mix keeps the threads running and the timer busy."""
+    r = rng.random()
+    w = rng.getrandbits(32)
+    if r < 0.46:                                              # event
+        w &= 0x7FFFFFFF
+        if rng.random() < 0.6:
+            w &= ~(7 << 28)                                   # no wait
+        return w
+    if r < 0.70:                                              # ALU
+        w = 1 << 31 | w & 0x0FFFFFFF
+        k = rng.random()
+        if k < 0.35:                                          # mov or add of a small constant
+            w = w & ~(6 << 25) | 1 << 24
+            w = w & ~0xFFFF | rng.randrange(12)
+        if k < 0.12:
+            w = w & ~(0xF << 20) | rng.choice((5, 0)) << 20   # a short period or loop
+        elif k > 0.85:
+            w = 1 << 31 | 1 << 24 | 7 << 20 | rng.getrandbits(16)      # mov cfg
+        elif rng.random() < 0.6 and w >> 20 & 15 == 12:
+            w ^= 8 << 20                                      # fewer jumps to anywhere
+        return w
+    if r < 0.84:                                              # branch
+        w = 0x90000000 | w & 0x0FFFFFFF
+        if rng.random() < 0.5:
+            w = w & ~(0xFFF << 8) | rng.randrange(4) << 8
+        if rng.random() < 0.2:
+            w = w & ~(15 << 24) | rng.choice((10, 11, 12, 13)) << 24      # FIFO states and flags, which change rarely
+        if w >> 24 & 15 == 15 and rng.random() < 0.95:
+            w &= ~(1 << 24)
+        return w
+    if r < 0.93:                                              # FIFO
+        w = 0xA0000000 | w & 0x0FFFFFFF
+        return w | 1 << 26 if rng.random() < 0.7 else w       # more that do not block: a FIFO can be empty or full for long
+    if r < 0.99:                                             # control
+        w = 0xB0000000 | w & 0x0FFFFFFF
+        if rng.random() < 0.9:
+            w &= ~(1 << 5)                                    # rarely halt
+        if rng.random() < 0.5:
+            w &= ~3
+        if rng.random() < 0.6:
+            w &= ~(1 << 6)
+        if rng.random() < 0.5:
+            w &= ~(15 << 8)                                   # setting wins, so the flags would mostly be set
+        return w
+    return w
+
+
+def describe(w):
+    """The coverage points of an instruction, from the bit positions in docs/ISA.md."""
+    if not w >> 31:
+        return [f"wait {w >> 28 & 7}", f"slot A {w >> 21 & 7}", f"slot B {w >> 15 & 3}", f"in {w >> 10 & 1}", f"next {w >> 8 & 3}"]
+    fmt = w >> 28 & 7
+    if fmt == 0:
+        return [f"alu {w >> 25 & 7} imm {w >> 24 & 1}", f"rd {w >> 20 & 15}", f"ra {w >> 16 & 15}"]
+    if fmt == 1:
+        return [f"branch {w >> 24 & 15}"]
+    if fmt == 2:
+        return [f"fifo push {w >> 27 & 1} nb {w >> 26 & 1} high {w >> 25 & 1}"]
+    if fmt == 3:
+        return [f"control wait {w >> 21 & 7}"] + [f"control bit {i}" for i in range(16) if w >> i & 1 and i != 7]
+    return ["reserved"]
+
+
+def new_rng(shard, salt):
+    return random.Random(f"{salt}-{shard}")

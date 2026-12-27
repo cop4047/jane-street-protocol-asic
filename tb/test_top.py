@@ -1,0 +1,299 @@
+"""The Tiny Tapeout top level, through its pins only: this file also runs on the synthesised netlist (make gates)."""
+import os
+import random
+
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import ClockCycles, RisingEdge, Timer
+
+import host
+from host import ID, IDLE, POP, PUSH, STATUS, WPROG, Host
+import asm
+from emu_model import Emu
+
+GATES = os.environ.get("GATES") == "1"
+CLK_PS = 16666                            # 60 MHz
+SCK_8 = 4 * CLK_PS + 37                   # half a period of SCK a little slower than clk/8: the phase drifts through every position
+SCK_6 = 3 * CLK_PS + 37
+SCK_4 = 2 * CLK_PS + 37
+
+
+async def boot(dut, half=SCK_8):
+    """Power on: the outputs must be off before there is any clock."""
+    dut.ena.value = 1
+    dut.uio_in.value = 0
+    dut.ui_in.value = IDLE
+    dut.rst_n.value = 0
+    dut.clk.value = 0
+    await Timer(100, unit="ns")
+    assert (int(dut.uo_out.value), int(dut.uio_out.value), int(dut.uio_oe.value)) == (0, 0, 0), "outputs in reset without a clock"
+    Clock(dut.clk, CLK_PS, unit="ps").start()
+    await ClockCycles(dut.clk, 5)
+    dut.rst_n.value = 1
+    await ClockCycles(dut.clk, 6)
+    return Host(dut, half)
+
+
+def outputs(dut):
+    return int(dut.uo_out.value) & 0x7F, int(dut.uio_out.value), int(dut.uio_oe.value)
+
+
+@cocotb.test()
+async def test_identity_and_status_after_reset(dut):
+    h = await boot(dut)
+    assert await h.command(ID, 0, [0] * 5) == (0, [0x50, 0x45, 0x01, 0x63, 0x50])
+    for t in range(2):
+        assert set((await h.status(t)).values()) == {0}
+    assert outputs(dut) == (0, 0, 0)
+
+
+async def _part_of_the_store(dut, part):
+    thread, first = part >> 2, 16 * (part & 3)
+    h = await boot(dut, SCK_4)
+    rng = random.Random(part)
+    want = [rng.getrandbits(32) for _ in range(16)]
+    await h.load(thread, [0])                                  # the dummy byte of a readback comes from word 0
+    await h.load(thread, want, addr=first)
+    await h.load(1 - thread, [~w & 0xFFFFFFFF for w in want[:2]], addr=first)       # the same addresses in the other bank
+    await h.load(thread, [5, 6], addr=first ^ 32)                                   # and in the other half of this one
+    h.half = SCK_6
+    assert await h.read_program(thread, 16, addr=first) == want
+
+
+for _p in range(8):                       # the netlist is slow: its 128 words are divided among eight tests that can run side by side
+    async def _test(dut, part=_p):
+        await _part_of_the_store(dut, part)
+    globals()[f"test_program_words_{_p}"] = cocotb.test(name=f"test_program_words_{_p}", skip=not GATES)(_test)
+
+
+@cocotb.test(skip=GATES)
+async def test_every_program_word(dut):
+    """All 128 words written and read back in one go, at the highest speed documented for each direction."""
+    h = await boot(dut)
+    rng = random.Random(1)
+    want = [[rng.getrandbits(32) for _ in range(64)] for _ in range(2)]
+    h.half = SCK_4
+    for t in range(2):
+        await h.load(t, want[t])
+    h.half = SCK_6
+    for t in range(2):
+        got = await h.read_program(t, 64)
+        assert got == want[t], [(i, hex(g), hex(w)) for i, (g, w) in enumerate(zip(got, want[t])) if g != w][:4]
+
+@cocotb.test()
+async def test_partial_and_wrapping_loads(dut):
+    """One word in the middle, and a transaction that goes on from the last address to the first."""
+    h = await boot(dut)
+    rng = random.Random(2)
+    await h.load(1, [0])                                       # the dummy byte of a readback comes from word 0
+    a, b = [rng.getrandbits(32) for _ in range(3)], [rng.getrandbits(32) for _ in range(6)]
+    await h.load(1, a, addr=16)
+    await h.load(1, [a[1] ^ 0xFFFFFFFF], addr=17)
+    await h.load(0, b, addr=61)
+    await h.load(0, [1, 2, 3], addr=62)
+    h.half = SCK_6
+    assert await h.read_program(1, 3, addr=16) == [a[0], a[1] ^ 0xFFFFFFFF, a[2]]
+    assert await h.read_program(0, 6, addr=61) == [b[0], 1, 2, 3, b[4], b[5]]
+
+
+@cocotb.test()
+async def test_shortest_chip_select_times(dut):
+    """5 clocks from CS# to SCK and 3 clocks between transactions, at every phase of the core clock."""
+    h = await boot(dut, SCK_6)
+    h.lead, h.gap = 5 * CLK_PS, 3 * CLK_PS
+    await h.load(1, [0xF0000000])
+    await h.run(2)
+    for i in range(60):
+        await Timer(CLK_PS + i * CLK_PS // 60, unit="ps")
+        assert await h.command(ID, i & 1, [0] * 4) == (0x30, [0x50, 0x45, 0x01, 0x63]), i
+        assert (await h.command(STATUS, 1, [0]))[1] == [0xC0], i
+
+
+@cocotb.test()
+async def test_aborted_transactions(dut):
+    h = await boot(dut)
+    await h.load(0, [0x11111111, 0x22222222])
+    # 31 bits of a word, then CS# goes high: nothing is written; the next command starts from its first bit
+    await h.select()
+    for b in (WPROG << 4, 0, 0xFF, 0xFF, 0xFF):
+        await h.bits(b)
+    await h.bits(0x7F, 7)
+    await h.deselect()
+    assert await h.read_program(0, 2) == [0x11111111, 0x22222222]
+    # a byte that is cut short is not pushed, and SCK without CS# does nothing
+    await h.push(0, [0xAB])
+    await h.select()
+    await h.bits(PUSH << 4)
+    await h.bits(0x55, 7)
+    await h.deselect()
+    await h.bits(PUSH << 4)
+    await h.bits(0x55)
+    assert (await h.status(0))["tx"] == 1
+    # unknown commands
+    for op in range(7, 16):
+        await h.command(op, 0, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+    s = await h.status(0)
+    assert (s["tx"], s["rx"], s["flags"]) == (1, 0, 0)
+    assert await h.read_program(0, 2) == [0x11111111, 0x22222222]
+
+
+@cocotb.test()
+async def test_fifos_and_the_attention_line(dut):
+    """A program that returns every byte plus 1.  FIFO levels, full and empty, and MISO as the 'byte waiting' line."""
+    h = await boot(dut)
+    echo = asm.assemble("""
+        l: pull x
+        add x, x, 1
+        push x
+        jmp l""").words[0]
+    await h.load(1, echo)
+    status = await h.push(1, range(10, 20))                    # ten bytes into eight places: the last two are dropped
+    assert (await h.status(1))["tx"] == 8
+    assert [s >> 6 & 1 for s in status] == [0] * 8 + [1, 1], "'full' in the answers"      # each answer is from before its own byte
+    assert not int(dut.uo_out.value) >> 7
+    await h.run(2)
+    await ClockCycles(dut.clk, 60)
+    assert int(dut.uo_out.value) >> 7, "MISO must tell that bytes are waiting"
+    assert (await h.status(1))["rx"] == 8 and (await h.status(0))["rx"] == 0
+    assert await h.pop(0, 2) == [0, 0]                         # the other thread's FIFO is empty
+    first, data = await h.command(POP, 1, [0, 0, 0])
+    assert first >> 7 and data == [11, 12, 13]
+    assert (await h.status(1))["rx"] == 5
+    h.half = SCK_6
+    assert await h.pop(1, 7) == [14, 15, 16, 17, 18, 0, 0]
+    assert not int(dut.uo_out.value) >> 7
+    for i in range(0, 40, 5):                                  # and a stream that goes around the FIFOs
+        await h.push(1, [i, i + 1, i + 2, i + 3, i + 4])
+        await ClockCycles(dut.clk, 30)
+        assert await h.pop(1, 5) == [i + 1, i + 2, i + 3, i + 4, i + 5]
+
+
+@cocotb.test()
+async def test_no_byte_is_lost_while_the_host_polls(dut):
+    """The host reads without asking for the level, while bytes arrive at every point of its transfers.  An empty FIFO answers 0 and
+    must not take a byte with it that has arrived since."""
+    n = 40 if GATES else 200
+    h = await boot(dut, SCK_6)
+    await h.load(0, asm.assemble(f"""
+        mov per, 149
+        tstart
+        mov x, {n}
+        mov y, 1
+        l: wait tick
+        push y
+        add y, y, 1
+        djnz x, l
+        halt""").words[0])
+    await h.run(1)
+    got = await h.pop(0, n * 149 // 48 + 40)
+    assert [b for b in got if b] == list(range(1, n + 1))
+    assert got.count(0) > n // 2
+
+
+@cocotb.test()
+async def test_run_stop_and_errors(dut):
+    h = await boot(dut)
+    await h.load(0, asm.assemble("""
+        hi uio2 | z uo3
+        setf 1 | setf 3
+        nop
+        wait high ui1
+        push.nb pc
+        mov x, 8
+        l: push.nb x | djnz l""".replace("push.nb x | djnz l", "push.nb x\n djnz x, l") + "\n halt").words[0])
+    await h.load(1, [0xF0000000])
+    await h.run(3)
+    s = await h.status(0)
+    assert (s["halted"], s["flags"], s["pc"]) == (0, 0b1010, 3)
+    s = await h.status(1)
+    assert (s["halted"], s["illegal"], s["pc"]) == (1, 1, 0)
+    assert outputs(dut) == (8, 4, 4)
+    first, _ = await h.command(STATUS)
+    assert first == 0b0011_0000                                # thread 1: halted, error
+    h.set_user(2)
+    await ClockCycles(dut.clk, 60)
+    s = await h.status(0)
+    assert (s["halted"], s["rxovf"], s["rx"], s["pc"]) == (1, 1, 8, 8)
+    assert await h.pop(0, 8) == [4, 8, 7, 6, 5, 4, 3, 2]
+    await h.run(1)                                             # stop thread 1; thread 0 was running already: no restart
+    assert (await h.status(1))["illegal"] == 0
+    assert (await h.status(0))["halted"] == 1
+    await h.command(host.RUN, 0, [0, 1])                       # restart in one transaction
+    s = await h.status(0)
+    assert (s["halted"], s["rx"]) == (1, 8)
+    dut.rst_n.value = 0                                        # reset in the middle: outputs off at once
+    await Timer(1, unit="ns")
+    assert outputs(dut) == (0, 0, 0)
+
+
+@cocotb.test()
+async def test_waveform_is_that_of_the_model(dut):
+    """A UART transmitter and its receiver, loaded over SPI: received bytes, and every output pin in every clock as in the model."""
+    src = """
+        .thread 0
+        .equ TX uo0
+        hi TX
+        mov per, 8
+        mov frac, 173                   ; 60 MHz / 6.92 Mbaud
+        tstart
+next:   pull osr
+        mov x, 8
+        tclr | clrerr
+        wait tick | lo TX | hi uio5
+bit:    wait tick | out TX | djnz bit
+        wait tick | hi TX | z uio5
+        wait tick
+        jmp next
+        .thread 1
+        mov cfg, inpin(ui0)
+        mov per, 8
+        mov frac, 173
+start:  wait fall ui0 | thalf | setf 0
+        wait tick
+        bph ui0, start
+        mov x, 8
+bit:    wait tick | in | tgl uo1 | djnz bit
+        wait tick
+        push isr.h
+        jmp start"""
+    prog = asm.assemble(src)
+    h = await boot(dut)
+    text = b"Hi, IHP!"
+    for t in range(2):
+        await h.load(t, prog.words[t])
+    await h.push(0, text)
+
+    trace, n = [], 1100
+
+    async def monitor():                                       # also the wire from uo0 to ui0
+        while len(trace) < 20000:
+            await RisingEdge(dut.clk)
+            trace.append(outputs(dut))
+            h.set_user(trace[-1][0] & 1)
+    m = cocotb.start_soon(monitor())
+    await h.run(3)
+    await ClockCycles(dut.clk, n + 100)
+    m.cancel()
+    assert await h.pop(1, len(text)) == list(text)
+
+    e = Emu()
+    for t in range(2):
+        e.load(t, prog.words[t])
+    for b in text:
+        e.host_push(0, b)
+    for _ in range(4):
+        e.step()
+    e.start(0)
+    e.start(1)
+    model, wire = [], 0
+    for _ in range(n):
+        out = (e.uo_out & 0x7F, e.uio_out, e.uio_oe)
+        model.append(out)
+        e.step(ui_in=wire | IDLE, uio_in=0)                    # the RTL sees the level that the monitor has set after the edge before
+        wire = out[0] & 1
+    start = next(i for i, v in enumerate(trace) if v != trace[0])
+    first = next(i for i, v in enumerate(model) if v != model[0])
+    got, want = trace[start:start + n - first], model[first:]
+    diff = [(i, g, w) for i, (g, w) in enumerate(zip(got, want)) if g != w]
+    assert len(got) == len(want) and not diff, f"{len(diff)} clocks differ, first {diff[:3]}"
+    assert len(set(want)) >= 6

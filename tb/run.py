@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Builds and runs one testbench in a directory of its own, so that several can run at the same time.
+
+    python3 run.py core|top|gates  all|directed|random  shard
+"""
+import os
+import re
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+from cocotb_tools.runner import get_runner
+
+TB = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(TB)
+RTL = ["proto_sync2.sv", "proto_rst_sync.sv", "proto_fifo.sv", "proto_imem.sv", "proto_thread.sv", "proto_core.sv", "proto_host_spi.sv",
+       "tt_um_cop4047_proto_emu.v"]
+
+
+def connect_delayed(src, dst):
+    """The cell models see their inputs through nets that the timing checks drive ('delayed_D').  Icarus has no timing checks, so
+    the nets are connected here.  10 ps on everything but the clocks keep a flip-flop from seeing data of the same edge; the
+    clock pins are used directly, because one more event per flip-flop and edge would halve the speed of the simulation."""
+    clocks = ("CLK", "GATE", "GATE_N")
+
+    def wires(m):
+        names = [n.strip() for n in m[1].split(",")]
+        assert all(n.startswith("delayed_") for n in names), m[0]
+        return " ".join(f"wire #0.01 {n} = {n[8:]};" for n in names if n[8:] not in clocks)
+    with open(src, encoding="utf-8") as f:
+        text, n = re.subn(r"\bwire (delayed_[^;]*);", wires, f.read())
+    text = re.sub(r"\bdelayed_(%s)\b" % "|".join(clocks), r"\1", text)
+    assert n, "no delayed nets: has the cell library changed?"
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write(text)
+    return dst
+
+
+def main(kind, part, shard):
+    src = os.environ.get("RTL_DIR", os.path.join(ROOT, "src"))
+    sources, defines = [os.path.join(src, f) for f in RTL], {}
+    if kind == "gates":
+        sources = [os.path.join(ROOT, "build", *f) for f in (("pdk", "sg13cmos5l_udp.v"), ("pdk", "sg13cmos5l_stdcell.v"), ("netlist.v",))]
+        defines = {"FUNCTIONAL": 1}
+    top, module = ("proto_core", "test_core") if kind == "core" else ("tt_um_cop4047_proto_emu", "test_top")
+    sys.path.insert(0, TB)
+    os.environ["PYTHONPATH"] = os.pathsep.join([TB, os.environ.get("PYTHONPATH", "")])
+    with tempfile.TemporaryDirectory(prefix=f"proto_{kind}_{shard}_") as work:      # on the Linux disk: /mnt/c is slow
+        if kind == "gates":
+            sources[1] = connect_delayed(sources[1], os.path.join(work, "cells.v"))
+        r = get_runner("icarus")
+        r.build(sources=sources, hdl_toplevel=top, build_dir=work, defines=defines, build_args=["-g2012"], timescale=("1ns", "1ps"), always=True)
+        xml = r.test(hdl_toplevel=top, test_module=module, build_dir=work, test_dir=work, results_xml=os.path.join(work, "results.xml"),
+                     test_filter=None if part == "all" else part + "$", extra_env={"SHARD": shard, "GATES": str(int(kind == "gates"))})
+        cases = [c for c in ET.parse(xml).getroot().iter("testcase") if c.find("skipped") is None]
+        bad = [c.get("name") for c in cases if c.find("failure") is not None or c.find("error") is not None]
+    print(f"{kind} {part} {shard}: {len(cases) - len(bad)} of {len(cases)} passed" + (f", FAILED: {bad}" if bad else ""))
+    return 1 if bad or not cases else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:4]))

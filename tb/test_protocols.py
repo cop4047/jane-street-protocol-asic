@@ -29,7 +29,7 @@ async def run_scenario(dut, s):
         assert s.c < s.limit, f"not finished after {s.c} clocks"
         ui, uio, h = s.clock(ls.emu)
         await ls.clock(ui, uio, **h)
-        left -= s.finished()
+        left -= s.done()
     s.finish(ls.emu)
     assert ls.compared - before == s.c > 0
     dut._log.info(f"{s.c} clocks compared")

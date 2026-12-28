@@ -15,8 +15,8 @@
         tstart
 stop:   wait tick | hi TX               ; the stop bit, and one bit of idle line at the very start
         pull osr
-        tclr                            ; forget a tick that has passed while the FIFO was empty
         mov x, 8
+        tclr                            ; forget a tick that has passed while the FIFO was empty: a tick that is kept starts the bit too late
         wait tick | lo TX               ; the start bit: a whole number of bits after the stop bit began, one if a byte was waiting
 bit:    wait tick | out TX | djnz bit
         jmp stop

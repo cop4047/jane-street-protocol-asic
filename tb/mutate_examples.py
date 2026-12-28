@@ -61,7 +61,6 @@ START = "any phase will do, and the timer runs as soon as per is not 0"
 EQUIVALENT = {
     ("uart", 0, 2, "immediate +1"): "1/256 clock",
     ("uart", 1, 2, "immediate +1"): "1/256 clock",
-    ("uart", 0, 3, "whole or half"): "the line is idle for half a bit less before the first byte",
     ("i2c_controller", 0, 5, "immediate +1"): "bit 0 of osr is never sent",
     ("i2c_controller", 0, 16, "immediate +1"): MARGIN,
     ("i2c_controller", 0, 16, "immediate -1"): MARGIN,
@@ -142,7 +141,7 @@ def main(only=""):
             for a, w in enumerate(words):
                 text[program, t, a] = isa.disasm(w)
                 jobs += [(program, t, a, what) for what, m in mutants(w) if m != w]
-    with ProcessPoolExecutor(max(os.cpu_count() - 4, 1)) as pool:
+    with ProcessPoolExecutor(int(os.environ.get("JOBS", max(os.cpu_count() - 4, 1)))) as pool:
         left = [r for r in pool.map(survives, jobs, chunksize=2) if r]
     control = [j for j in jobs if j[3] == "original"]
     assert all(j in left for j in control), "a scenario fails without any change"

@@ -53,6 +53,8 @@ class Scenario:
     idle = (0xFF, 0xFF)                    # ui and uio before the start
     leftover = 0                           # uio pins that the program before has left driving low
     leftover_flags = 0                     # and shared flags that it has left set
+    threads = range(N_THREADS)              # whose FIFOs this host serves
+    unread = False                         # the chip still has bytes for it
 
     def __init__(self, programs, seed=0, push_rate=1.0, pop_rate=1.0):
         """programs: [(file, defines)].  The rates are the probability per clock that the host does what it could do."""
@@ -76,8 +78,8 @@ class Scenario:
 
     def host(self, e):
         """At most one byte per clock, like the host link."""
-        can = [(t, True) for t in range(N_THREADS) if self.to_chip[t] and not e.tx[t].full and self.rng.random() < self.push_rate]
-        can += [(t, False) for t in range(N_THREADS) if not e.rx[t].empty and self.rng.random() < self.pop_rate]
+        can = [(t, True) for t in self.threads if self.to_chip[t] and not e.tx[t].full and self.rng.random() < self.push_rate]
+        can += [(t, False) for t in self.threads if not e.rx[t].empty and self.rng.random() < self.pop_rate]
         if not can:
             return {}
         t, push = self.rng.choice(can)
@@ -86,9 +88,14 @@ class Scenario:
         self.from_chip[t].append(e.rx[t].q[0])
         return {"thr": t, "pop": True}
 
+    def observe(self, e):
+        """What the host can read and the devices want to know."""
+        self.flags = e.flags
+        self.unread = any(e.rx[t].q for t in self.threads)
+
     def clock(self, e):
         """The inputs of the chip for this clock: ui, uio, host."""
-        self.flags = e.flags
+        self.observe(e)
         ui, uio = self.wires(e.uo_out, e.uio_out, e.uio_oe)
         h = self.host(e)
         self.c += 1
@@ -104,6 +111,9 @@ class Scenario:
 
     def finished(self):
         raise NotImplementedError
+
+    def done(self):
+        return self.finished() and not self.unread
 
     def check(self, e):
         raise NotImplementedError
@@ -124,7 +134,7 @@ def run_on_model(s, words=None):
     while left:
         assert s.c < s.limit, f"not finished after {s.c} clocks: pc {[th.pc for th in e.th]}, host got {s.from_chip}"
         advance(e, *s.clock(e))
-        left -= s.finished()
+        left -= s.done()
     s.finish(e)
     return e
 
@@ -167,11 +177,12 @@ def uart_decode(line, bit):
 
 
 class Uart(Scenario):
-    """Both directions at the same time, with unrelated data.  `error`: how much faster the bits of the other side are."""
+    """Both directions at the same time, with unrelated data.  `error`: how much faster the bits of the other side are.
+    every: the host sends one byte each so many clocks."""
 
-    def __init__(self, rate, error=0.0, n=8, seed=0, bad_frames=False, overflow=False, pins=(0, 0), **kw):
+    def __init__(self, rate, error=0.0, n=8, seed=0, bad_frames=False, overflow=False, pins=(0, 0), every=0, **kw):
         super().__init__([("uart.s", {"RATE": rate, "TX": f"uo{pins[0]}", "RX": f"ui{pins[1]}"})], seed, **kw)
-        self.pins = pins
+        self.pins, self.every = pins, every
         rng, self.bit = self.rng, CLK / rate
         self.sent = [0x00, 0xFF, 0x55, 0x80, 0x01][:n] + [rng.getrandbits(8) for _ in range(n - 5)]
         self.to_chip[0].extend(self.sent)
@@ -198,7 +209,13 @@ class Uart(Scenario):
 
     def host(self, e):
         self.pop_rate = 0.0 if self.overflow and self.c < self.end + self.bit else self.pop_rate or 1.0
-        return super().host(e)
+        rate = self.push_rate
+        if self.c < self.every * (len(self.sent) - len(self.to_chip[0])):
+            self.push_rate = 0.0
+        try:
+            return super().host(e)
+        finally:
+            self.push_rate = rate
 
     def finished(self):
         return self.c > max(self.end + self.bit, self.t_low + 12 * self.bit) and not self.to_chip[0]
@@ -208,11 +225,12 @@ class Uart(Scenario):
         line = self.line[self.line.index(1):]
         got, starts = uart_decode(line, self.bit)
         assert got == self.sent, (got, self.sent)
-        assert starts[0] >= int(self.bit), "a whole bit of idle line before the first start bit"
-        assert all((t - starts[0] + 1) % self.bit <= 2.5 for t in starts), "start bits are a whole number of bits apart"
-        if self.push_rate == 1:
+        assert starts[0] >= int(2 * self.bit), "a stop bit and a whole bit of idle line before the first start bit"
+        grid = round(self.bit * 256) / 256       # the period that the timer has: over many bits the difference adds up
+        assert all(abs(t - starts[0] - grid * round((t - starts[0]) / grid)) < 1 for t in starts), "start bits are a whole number of bits apart"
+        if self.push_rate == 1 and not self.every:
             for i, t in enumerate(starts):
-                assert abs(t - starts[0] - 10 * i * self.bit) <= 1, "bytes must follow each other without a gap"
+                assert abs(t - starts[0] - 10 * i * grid) < 1, "bytes must follow each other without a gap"
         want = self.expected[:8] if self.overflow else self.expected
         assert self.from_chip[1] == want, (self.from_chip[1], want)
         assert e.th[1].rxovf == (len(want) < len(self.expected))
@@ -426,7 +444,7 @@ class SpiLoop(Scenario):
         self.to_chip[1].extend(self.b)
 
     def host(self, e):
-        if self.c < 5:                         # the target needs its first answer before the controller starts
+        if self.c < 5 and self.to_chip[1]:     # the target needs its first answer before the controller starts
             return {"thr": 1, "push": self.to_chip[1].popleft()}
         return super().host(e)
 
@@ -836,9 +854,9 @@ def eth_decode(tx):
 
 
 class Ethernet(Scenario):
-    """Both directions at the same time.  `sizes`: frames for the chip to send.  `frames`: what arrives, as (kind, bytes before the FCS) with
+    """Both directions at the same time.  `sizes`: frames for the chip to send.  `frames`: what arrives, as (kind, number of random bytes or list of bytes before the FCS) with
     the kinds good, fcs (one bit is wrong), cut (the last bits are missing), odd (the FCS is right, but there are 4 bits more than whole bytes),
-    pulse (a link pulse) and noise.  stall: (frame, clocks, where): the host pauses in the "middle" of this frame, before its
+    pulse (a link pulse), noise and sfd (noise that looks like the SFD without a preamble).  stall: (frame, clocks, where): the host pauses in the "middle" of this frame, before its
     "data" or before the high byte of its "length".
     jitter: ns that every edge is off, in either direction; rest: level of the comparator without a signal; lost: bits missing at the start."""
     leftover_flags = 7
@@ -860,10 +878,13 @@ class Ethernet(Scenario):
         self.expected = [(f + fcs(f), True) for f in self.sent] if loop else []
         ev, t, ns = [], start + rng.random(), CLK / 1e9 / (1 + ppm / 1e6)
         for kind, n in frames:
-            data = [rng.getrandbits(8) for _ in range(n)]
+            data = n if isinstance(n, list) else [rng.getrandbits(8) for _ in range(n)]
             bits = [1, 0] * 31 + [1, 1] + lsb_first(data + fcs(data))
             if kind == "pulse":
                 ev += [(t, 1), (t + self.LINK_NS * ns, rest)]
+                t += 3000 * ns
+            elif kind == "sfd":
+                ev += [(t + 50 * i * ns, v) for i, v in enumerate(v for b in (1, 0, 1, 0, 1, 0, 1, 1) for v in (1 - b, b))] + [(t + 800 * ns, rest)]
                 t += 3000 * ns
             elif kind == "noise":
                 for _ in range(rng.randrange(1, 9)):
@@ -919,9 +940,9 @@ class Ethernet(Scenario):
             self.rx = self.wave.popleft()[1]
         return (tx if self.loop else self.rx) | 0xFE, 0xFF
 
-    def clock(self, e):
+    def observe(self, e):
+        super().observe(e)
         self.level = len(e.rx[1].q)
-        return super().clock(e)
 
     def host(self, e):
         if len(self.to_chip[0]) == self.pause_at and self.pause < self.stall[1]:
@@ -1275,6 +1296,7 @@ def usb_faults(seed):
 
 
 # ================================================================== what the tests run
+ENDS_LIKE_SFD = [0xE9, 0xAE, 0x42, 0x21, 0xD3, 0xEE]     # the last 15 bits of the FCS and the high level behind it are 8 bits of preamble and the SFD
 SCENARIOS = {
     "uart": {
         "115200 baud": lambda s: Uart(115_200, seed=s),
@@ -1283,6 +1305,7 @@ SCENARIOS = {
         "921600 baud, glitches and framing errors": lambda s: Uart(921_600, .02, n=12, seed=s, bad_frames=True, pins=(5, 3)),
         "2 Mbaud, slow host": lambda s: Uart(2_000_000, n=12, seed=s, push_rate=.004, pop_rate=.02),
         "3 Mbaud, host does not listen": lambda s: Uart(3_000_000, n=12, seed=s, overflow=True),
+        "2.5 Mbaud, a byte in every clock of a bit": lambda s: Uart(2_500_000, n=30, seed=s, every=401),      # 401 and the 24 clocks of a bit have no common factor
     },
     "i2c_controller": {
         "100 kHz": lambda s: I2cController(100_000, seed=s, short=True),
@@ -1307,6 +1330,9 @@ SCENARIOS = {
         "8 ns of jitter, 100 ppm slow, part of the preamble": lambda s: Ethernet((), [("good", 60), ("good", 100), ("good", 31)], 8.0, -100, 0, 41, seed=s),
         "damaged frames, link pulses, noise": lambda s: Ethernet((), [("fcs", 20), ("good", 14), ("pulse", 0), ("cut", 17), ("odd", 12), ("good", 15), ("noise", 0),
                                                                       ("good", 16), ("noise", 0), ("pulse", 0), ("good", 1)], 4.0, 50, s & 1, seed=s),
+        "noise that looks like the SFD": lambda s: Ethernet((), [("good", 12), ("sfd", 0), ("good", 7), ("sfd", 0), ("sfd", 0), ("good", 9)], seed=s),
+        "started during a frame with an SFD in its data": lambda s: Ethernet((), [("good", [0] * 12 + [0x55, 0x55, 0x55, 0xD5] * 12), ("good", 21)], start=-700 - 97 * s, seed=s),
+        "a frame that ends like an SFD": lambda s: Ethernet((), [("good", ENDS_LIKE_SFD), ("good", 9)], seed=s),
         "started during a frame": lambda s: Ethernet((), [("good", 60), ("good", 21), ("good", 22)], 4.0, start=-700 - 97 * s, seed=s),
         "one frame not fetched": lambda s: Ethernet((), [("good", 20), ("good", 30), ("good", 25)], 2.0, deaf=1, seed=s),
         "the host is late with one frame": lambda s: Ethernet((20, 40, 30), stall=(1, 600, "middle"), seed=s),

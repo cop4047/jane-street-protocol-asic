@@ -4,6 +4,7 @@
 ;             the frame on the wire is broken.  Frames are at least 9.6 us apart; a link pulse is sent after 16 ms without a frame.
 ;   thread 1  to the host: the bytes from the destination address to the FCS.  DV is high during a frame.  Before it falls, either flag GOOD
 ;             or flag BAD is set: wrong FCS, not a whole number of bytes, or the FIFO was full.  The next frame clears both.
+;             If the signal ends right behind the SFD, BAD is set and DV stays low.
 ; TX and TX xor 1 are the two ends of the transmit pair, both low when idle.  RX comes from a comparator, high while RD+ is above RD-.
 
         .equ CLK  60000000
@@ -77,8 +78,8 @@ still:  wait edge_or_tick RX | lo DV | jtick none       ; follow the edges betwe
 none:   djnz x, still
 idle:   mov isr, 0                      ; the end of a frame and the high level after it could look like an SFD
 hunt:   wait edge_or_tick RX | in       ; between frames the ticks fill isr with the level at rest
-        shr y, isr, 8
-        bne y, 0xD5, hunt
+        xor y, isr, 0xD555              ; the SFD and 8 bits of preamble: a few pulses of noise can look like the SFD alone
+        bne y, 0, hunt
         crc1 | clrerr | clrf GOOD | clrf BAD
 byte:   mov x, 8                        ; at most four instructions fit between two bits
 bit:    wait edge_or_tick RX | jtick end

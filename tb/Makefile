@@ -4,9 +4,14 @@
 #   make protocols       the programs of examples/ with devices on the pins, the RTL compared with the model in every clock
 #   make mutate          changes every instruction of examples/ and expects a failure (model only)
 #   make top             the Tiny Tapeout top level through its pins only
-#   make gates           the same pin-level tests on build/netlist.v (scripts/fetch_cells.sh and scripts/synth_yosys.ys first)
+#   make random          random boards of tb/fuzz.py on proto_core, and random SPI traffic on the pins of the top level
+#   make fuzz            many more random boards, on the model alone
+#   make mutate-rtl      changes every operator of the RTL and expects a failure; takes hours of processor time (MUTATION_FLAGS="--sample 40")
+#   make area            synthesis for the IHP cells, compared with the budget (YOSYS=path)
+#   make gates           the pin-level tests on build/netlist.v (scripts/fetch_cells.sh and scripts/synth_yosys.ys first)
 #   make lint            Verilator -Wall
 # CORE_SHARDS=n CORE_PROGRAMS=n   how many independent random runs, and how many programs in each
+# RANDOM_SHARDS=n RANDOM_CLOCKS=n RANDOM_TRANSACTIONS=n FUZZ_BOARDS=n   the same for `make random` and `make fuzz`
 SHELL       := /bin/bash
 ROOT        := $(abspath $(CURDIR)/..)
 CORE_SHARDS ?= 8
@@ -17,8 +22,8 @@ SHARDS := $(addprefix core-,$(shell seq 1 $(CORE_SHARDS)))
 RUN     = cd $(ROOT)/tb && python3 run.py
 export CORE_PROGRAMS
 
-.PHONY: all core protocols mutate top gates lint directed $(SHARDS)
-all: lint core protocols top
+.PHONY: all core protocols random fuzz mutate mutate-rtl area top gates lint directed $(SHARDS)
+all: lint core protocols random top
 core: directed $(SHARDS)
 directed:
 	$(RUN) core 'directed.*' 0
@@ -30,12 +35,27 @@ PROTOCOLS := $(shell cd $(ROOT)/tb && python3 board.py)
 protocols: $(foreach s,$(PROTOCOL_SEEDS),$(addsuffix .$(s),$(addprefix protocols-,$(PROTOCOLS))))
 protocols-%:
 	$(RUN) protocols test_$(basename $*) $(subst .,,$(suffix $*))
+RANDOM_SHARDS ?= 4
+FUZZ_BOARDS   ?= 2000
+random: $(foreach s,$(shell seq 1 $(RANDOM_SHARDS)),boards-$(s) link-$(s))
+boards-%:
+	$(RUN) random test_boards $*
+link-%:
+	$(RUN) link test_host_link $*
+gates-link-%:
+	$(RUN) gates-link test_host_link $*
+fuzz:
+	cd $(ROOT)/tb && python3 fuzz.py $(FUZZ_BOARDS)
+mutate-rtl:
+	cd $(ROOT)/tb && python3 mutation_test.py $(MUTATION_FLAGS)
+area:
+	cd $(ROOT) && python3 scripts/area_report.py
 mutate:
 	cd $(ROOT)/tb && python3 mutate_examples.py
 # one process per test: they do not depend on each other, and the netlist is slow
 TOP_TESTS := $(shell sed -n 's/^async def test_\(.*\)(dut):/\1/p' $(ROOT)/tb/test_top.py)
 top: $(addprefix top-,$(TOP_TESTS))
-gates: $(addprefix gates-,$(filter-out every_program_word,$(TOP_TESTS)) $(addprefix program_words_,0 1 2 3 4 5 6 7))
+gates: $(addprefix gates-,$(filter-out every_program_word,$(TOP_TESTS)) $(addprefix program_words_,0 1 2 3 4 5 6 7) $(addprefix link-,1 2 3 4))
 top-%:
 	$(RUN) top $* 0
 gates-%:

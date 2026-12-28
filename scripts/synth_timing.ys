@@ -1,0 +1,8 @@
+# Longest path between flip-flops in the slow corner (1.08 V, 125 C) as ABC estimates it: no wires, no clock-to-output and setup times.
+# Run by scripts/area_report.py, which reads the delay from the log.
+read_liberty -lib build/pdk/sg13cmos5l_stdcell_slow_1p08V_125C.lib
+read_verilog -sv -DSYNTHESIS src/proto_sync2.sv src/proto_rst_sync.sv src/proto_fifo.sv src/proto_imem.sv src/proto_thread.sv src/proto_core.sv src/proto_host_spi.sv src/tt_um_cop4047_proto_emu.v
+hierarchy -check -top tt_um_cop4047_proto_emu
+synth -flatten -top tt_um_cop4047_proto_emu
+dfflibmap -liberty build/pdk/sg13cmos5l_stdcell_slow_1p08V_125C.lib
+abc -liberty build/pdk/sg13cmos5l_stdcell_slow_1p08V_125C.lib -script +strash;&get,-n;&dch,-f;&nf;&put;buffer,-c;topo;upsize,-D,12000;dnsize,-D,12000;stime,-p

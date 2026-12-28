@@ -1,0 +1,12 @@
+# Where the area goes: the same synthesis as scripts/synth_yosys.ys, but every module on its own, so that the cells keep their module.
+# Logic is not shared or simplified across modules here, so the sum differs a little from the area of the flat netlist.
+# Run by scripts/area_report.py; writes build/modules.json.
+read_liberty -lib build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib
+read_verilog -sv -DSYNTHESIS src/proto_sync2.sv src/proto_rst_sync.sv src/proto_fifo.sv src/proto_imem.sv src/proto_thread.sv src/proto_core.sv src/proto_host_spi.sv src/tt_um_cop4047_proto_emu.v
+hierarchy -check -top tt_um_cop4047_proto_emu
+synth -top tt_um_cop4047_proto_emu
+dfflibmap -liberty build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib
+abc -liberty build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib -D 16667
+opt_clean -purge
+check -assert -mapped
+tee -q -o build/modules.json stat -json -liberty build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib

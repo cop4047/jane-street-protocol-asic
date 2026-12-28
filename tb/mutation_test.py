@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Mutation test of the RTL: does the regression notice every small change of the hardware?
+
+    python3 mutation_test.py [-k text] [-f file] [-j jobs] [--sample n] [--list]
+
+The changes are not chosen by hand: every operator, condition, constant, bit select and register assignment of src/ is changed, one at a time
+(OPERATORS below).  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
+makes no difference, or it is a hole in the tests and the exit code is 1.  What does not compile is no evidence and is counted by itself.
+
+Adapted from tb_itch/mutation_test.py of the fpga-pipeline library: a copy of the RTL for every change, so that the repository is never
+modified; the unchanged design has to pass first, under the same conditions; an undecided run is never counted as noticed.
+"""
+import argparse
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+TB = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(os.path.dirname(TB), "src")
+TIMEOUT_S = int(os.environ.get("MUTATION_TIMEOUT", "1200"))
+
+# The tests for a file, those that find most first: arguments of run.py
+RANDOM = [("core", "random_programs", str(i)) for i in range(1, 5)]
+CORE = [RANDOM[0], ("core", "directed.*", "0"), *RANDOM[1:], ("random", "test_boards", "1")]
+PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
+TESTS = {
+    "proto_thread.sv": CORE,
+    "proto_core.sv": CORE + PINS,
+    "proto_fifo.sv": CORE + PINS,
+    "proto_imem.sv": CORE + PINS,
+    "proto_sync2.sv": CORE + PINS,
+    "proto_rst_sync.sv": PINS,
+    "proto_host_spi.sv": PINS,
+    "tt_um_cop4047_proto_emu.v": PINS,
+}
+
+# (file, part of the text that --list prints, enough to mean exactly one change): why it makes no difference
+NO_THREAD = "only seen in the first clock after a reset, when no thread runs and all levels are 0, so that there is no rising edge of SCK either"
+SET_FIRST = "every command sets it before anything looks at it"
+ZERO = "right after a reset this loads the status of thread 0, which is 0, as the register is"
+EMPTY = "after a reset the FIFOs are empty, so that there is nothing to pop, and the first edge of SCK clears it"
+EQUIVALENT = {
+    ("proto_core.sv", "if (!rst_n) s3 <= ["): NO_THREAD,
+    ("proto_core.sv", "if (!rst_n) [s3 <="): NO_THREAD,
+    ("proto_host_spi.sv", "[cmd <= C_STATUS"): SET_FIRST,
+    ("proto_host_spi.sv", "h_thr <= [1'b0"): SET_FIRST,
+    ("proto_host_spi.sv", "[h_thr <= 1'b0"): SET_FIRST,
+    ("proto_host_spi.sv", "h_addr <= ['0"): SET_FIRST,
+    ("proto_host_spi.sv", "[h_addr <= '0"): SET_FIRST,
+    ("proto_host_spi.sv", "load <= [1'b0"): ZERO,
+    ("proto_host_spi.sv", "[load <= 1'b0"): ZERO,
+    ("proto_host_spi.sv", "armed <= [1'b0 -> 1'b1]; (1 of 3)"): EMPTY,
+    ("proto_host_spi.sv", "[armed <= 1'b0; -> ;] (1 of 3)"): EMPTY,
+    ("proto_host_spi.sv", "tx <= {|rx_avail, [7'd0 -> 7'd1]}"): "the falling edge of CS# loads the status byte before any of these bits is shifted to the pin",
+    ("proto_host_spi.sv", "{tx[6:0], [1'b0 -> 1'b1]}"): "it gets to the pin only behind the last bit of a byte, and the next answer is there two clocks later, before SCK can rise",
+    ("proto_host_spi.sv", "cmd == C_RPROG [&& -> ||] have_addr"): "it also reads while the host writes: the thread stands still and nobody looks at the word",
+}
+
+
+def constant(m):
+    width, base, digits = int(m[1]), m[2], m[3]
+    if base == "b":
+        return f"{width}'b{digits[:-1]}{1 - int(digits[-1])}"
+    return f"{width}'d{(int(digits) + 1) % (1 << width)}"
+
+
+OPERATORS = [                                  # pattern, replacement
+    (r"&&", "||"), (r"\|\|", "&&"), (r"==", "!="), (r"!=", "=="),
+    (r"(?<![\w)])!(?=[\w(])", ""), (r"~(?=[\w({])", ""),
+    (r" \+ ", " - "), (r" - ", " + "), (r" & ", " | "), (r" \| ", " & "), (r" \^ ", " & "),
+    (r" \? ", " && 1'b0 ? "), (r" \? ", " || 1'b1 ? "),
+    (r"\b(\d+)'([bd])(\d+)\b", constant), (r"(?<![\w])'0", "'1"),
+    (r"(?<=\w)\[(\d+)\](?![^=]*(?<![=!<])=(?!=))", lambda m: f"[{int(m[1]) ^ 1}]"),       # not on the left of an assignment
+    (r"(?:\{[^{}]*\}|\b\w+(?:\[[^\]]*\])*) *<= [^;]*;", ";"),                              # a register keeps its value
+]
+
+
+def negated_ifs(line):
+    """`if (c)` -> `if (!(c))`"""
+    for m in re.finditer(r"\bif \(", line):
+        depth, i = 1, m.end()
+        while depth and i < len(line):
+            depth += {"(": 1, ")": -1}.get(line[i], 0)
+            i += 1
+        if not depth:
+            yield m.end(), i - 1, f"!({line[m.end():i - 1]})"
+
+
+def mutants(file):
+    """(line number, text for people, the whole changed file).  Lines that occur more than once get a number: "(2 of 3)"."""
+    found = list(changes_of(file))
+    total, so_far = Counter(what for _, what, _ in found), Counter()
+    for n, what, text in found:
+        so_far[what] += 1
+        yield n, what + (f" ({so_far[what]} of {total[what]})" if total[what] > 1 else ""), text
+
+
+def changes_of(file):
+    with open(os.path.join(SRC, file), encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    inside = False                             # the body of the module
+    debug = False
+    for n, full in enumerate(lines):
+        line = re.sub(r"/\*.*?\*/", lambda m: " " * len(m[0]), full).split("//")[0].rstrip()
+        debug = (debug or line.startswith("`ifndef SYNTHESIS")) and not line.startswith("`endif")
+        if not inside or debug or line.startswith("`") or re.match(r"\s*wire _unused", line):
+            inside = inside or line == ");"
+            continue
+        changes = [(m.start(), m.end(), new(m) if callable(new) else new) for old, new in OPERATORS for m in re.finditer(old, line)]
+        for a, b, new in changes + list(negated_ifs(line)):
+            text = f"{line[:a]}[{line[a:b].strip()} -> {new.strip()}]{line[b:]}".strip()
+            yield n + 1, re.sub(r"\s+", " ", text), "\n".join(lines[:n] + [line[:a] + new + line[b:]] + lines[n + 1:])
+
+
+def run(file, text):
+    """(verdict, what noticed it)"""
+    with tempfile.TemporaryDirectory(prefix="mutant_") as d:
+        src = os.path.join(d, "src")
+        shutil.copytree(SRC, src)
+        with open(os.path.join(src, file), "w", encoding="utf-8") as f:
+            f.write(text)
+        for test in TESTS[file]:
+            try:
+                r = subprocess.run([sys.executable, "run.py", *test], cwd=TB, env=dict(os.environ, RTL_DIR=src), stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, errors="replace", timeout=TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                return "undecided", f"{' '.join(test)}: no result in {TIMEOUT_S} s"
+            if re.search(r"passed, FAILED: \[", r.stdout):
+                return "noticed", " ".join(test)
+            if r.returncode:
+                return ("undecided" if "results.xml" in r.stdout else "not compiled"), " ".join(re.findall(r".*error.*", r.stdout)[:2])[:200]
+    return "missed", ""
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-k", default="", help="only changes with this text")
+    ap.add_argument("-f", choices=TESTS, action="append", help="only this file")
+    ap.add_argument("-j", type=int, default=max(os.cpu_count() // 3, 1))
+    ap.add_argument("--sample", type=int, help="only so many, drawn at random")
+    ap.add_argument("--list", action="store_true")
+    a = ap.parse_args()
+    every = [(f, *m) for f in TESTS for m in mutants(f)]
+    known = set()
+    for file, part in EQUIVALENT:
+        hits = [j[:3] for j in every if j[0] == file and part in j[2]]
+        if len(hits) != 1:                     # one reason excuses one change
+            sys.exit(f"EQUIVALENT: {part!r} is in {len(hits)} changes of {file}")
+        known.update(hits)
+    jobs = [j for j in every if a.k in j[2] and j[0] in (a.f or TESTS)]
+    if a.sample:
+        jobs = random.Random(0).sample(jobs, min(a.sample, len(jobs)))
+    if a.list:
+        for f, n, what, _ in jobs:
+            print(f"{f}:{n}: {what}")
+        return 0
+
+    count, by_test, bad = Counter(), Counter(), 0
+    with ThreadPoolExecutor(a.j) as pool:
+        # the control: without a change every test has to pass, or a failing one proves nothing
+        control = {pool.submit(run, f, open(os.path.join(SRC, f), encoding="utf-8").read()): f for f in {min(f for f in TESTS if TESTS[f] == TESTS[j[0]]) for j in jobs}}
+        todo = {pool.submit(run, f, text): (f, n, what) for f, n, what, text in jobs}
+        for done in as_completed([*control, *todo]):
+            verdict, detail = done.result()
+            if done in control:
+                if verdict != "missed":
+                    print(f"INVALID: the tests fail without any change: {detail}", flush=True)
+                    pool.shutdown(cancel_futures=True)
+                    return 2
+                print(f"control: the design as it is passes the tests of {control[done]}", flush=True)
+                continue
+            job = todo[done]
+            if verdict == "missed" and job in known:
+                verdict = "no difference"
+            elif verdict == "noticed" and job in known:
+                verdict = "noticed, but listed as equivalent"
+            count[verdict] += 1
+            by_test[detail] += verdict == "noticed"
+            if verdict not in ("noticed", "no difference"):
+                bad += verdict != "not compiled"
+                print(f"{verdict.upper()} {job[0]}:{job[1]}: {job[2]}  {detail if verdict != 'missed' else ''}", flush=True)
+    print(f"{len(jobs)} changes: " + ", ".join(f"{n} {v}" for v, n in count.most_common()))
+    print("noticed by: " + ", ".join(f"{t} {n}" for t, n in by_test.most_common() if n))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

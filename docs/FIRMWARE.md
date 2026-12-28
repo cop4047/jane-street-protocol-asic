@@ -53,6 +53,7 @@ specification for 100 kHz, 400 kHz and 1 MHz.
 |---|---|
 | `make protocols` | every scenario on the RTL; all registers, pins and FIFOs are compared with `model/emu_model.py` in every clock |
 | `make top`, `make gates` | each program loaded over SPI, controller wired to target, on the chip's pins or the netlist; pins compared with the model in every clock |
+| `make random`, `make fuzz` | random boards inside the limits above, two unrelated programs at a time among them (docs/VERIFICATION.md) |
 | `python3 -m pytest ../tests/test_examples.py` | the scenarios on the model alone, with more seeds, and that they fail outside the limits above |
 | `make mutate` | every instruction of every program is changed in several ways on the model; the scenarios have to notice |
 

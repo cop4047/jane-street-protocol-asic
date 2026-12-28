@@ -42,6 +42,7 @@ the byte it accompanies:
   executes.
 * A byte leaves the FIFO when the host clocks out its first bit, not before: ending the transaction after *n* bytes takes exactly *n* bytes.
 * A 0 from `pop` can be data or an empty FIFO; ask for the level first.
+* A reset ends a transaction. If CS# stays low, the next bit is the first one of a new command.
 * To restart a thread, clear its run bit and set it again, in one transaction if it has to be quick: `50 00 03`. Threads started by the same byte start
   in the same clock. Stopping a thread clears its error flags, so read them before.
 * The design loses its programs when it is deselected or loses power.
@@ -85,20 +86,22 @@ the FPGA attributes and the FIFO's head register were dropped.
 
 ## Size and speed
 
-`scripts/synth_yosys.ys` on the IHP sg13cmos5l cells (typical corner) [synthesis, not placed: no clock tree, hold buffers or wires]:
+`scripts/area_report.py` on the IHP sg13cmos5l cells (typical corner) [synthesis, not placed: no clock tree, hold buffers or wires]:
 
 | | |
 |---|---:|
 | Cells | 19,216, of which 5,033 flip-flops |
-| Cell area | 0.444 mm², about 44 % of the nominal 1.0 mm² of 8x4 tiles |
+| Cell area | 0.444 mm², 36 % of the 1.225 mm² of the 8x4 block |
 | Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 8.8 ns of the 16.7 ns at 60 MHz |
 
 The path is ABC's estimate without wires, clock-to-output and setup times. It says that the architecture has room, not that the chip runs at 60 MHz; only
-place and route can say that.
+place and route can say that. Area per module and the limits that the script checks: README.md.
 
 ## Tests
 
-`cd tb && make -j8` under Linux or WSL2 (cocotb, Icarus Verilog, Verilator); `make -j16 gates` after `scripts/fetch_cells.sh` and `scripts/synth_yosys.ys`.
+Everything that runs, and what it cannot find: docs/VERIFICATION.md. In short:
+
+`cd tb && make -j8` under Linux or WSL2 (cocotb, Icarus Verilog, Verilator); `make -j16 gates` after `scripts/fetch_cells.sh` and `scripts/area_report.py`.
 
 * `test_core.py`: the core next to `model/emu_model.py`, all registers of both threads, pins, flags and FIFOs compared in every clock. Directed programs, then
   random programs with random pins, host traffic and restarts. Each random run fails if a wait, pin operation, ALU operation, register, branch
@@ -107,3 +110,4 @@ place and route can say that.
 * `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, a UART and the programs of `examples/`, whose pins must be those of
   the model in every clock.
   `make gates` runs it on the synthesised netlist with IHP's cell models. There the program store is tested in eight parts, because the netlist is slow.
+* `test_random.py`: random boards, and random SPI traffic on the pins (docs/VERIFICATION.md).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds and runs one testbench in a directory of its own, so that several can run at the same time.
 
-    python3 run.py core|protocols|top|gates  all|name of a test  shard
+    python3 run.py core|protocols|random|top|link|gates|gates-link  all|name of a test  shard
 """
 import os
 import re
@@ -15,6 +15,7 @@ TB = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TB)
 RTL = ["proto_sync2.sv", "proto_rst_sync.sv", "proto_fifo.sv", "proto_imem.sv", "proto_thread.sv", "proto_core.sv", "proto_host_spi.sv",
        "tt_um_cop4047_proto_emu.v"]
+CHIP = "tt_um_cop4047_proto_emu"
 
 
 def connect_delayed(src, dst):
@@ -39,19 +40,20 @@ def connect_delayed(src, dst):
 def main(kind, part, shard):
     src = os.environ.get("RTL_DIR", os.path.join(ROOT, "src"))
     sources, defines = [os.path.join(src, f) for f in RTL], {}
-    if kind == "gates":
+    if kind in ("gates", "gates-link"):
         sources = [os.path.join(ROOT, "build", *f) for f in (("pdk", "sg13cmos5l_udp.v"), ("pdk", "sg13cmos5l_stdcell.v"), ("netlist.v",))]
         defines = {"FUNCTIONAL": 1}
-    top, module = {"core": ("proto_core", "test_core"), "protocols": ("proto_core", "test_protocols")}.get(kind, ("tt_um_cop4047_proto_emu", "test_top"))
+    top, module = {"core": ("proto_core", "test_core"), "protocols": ("proto_core", "test_protocols"), "random": ("proto_core", "test_random"),
+                   "link": (CHIP, "test_random"), "gates-link": (CHIP, "test_random")}.get(kind, (CHIP, "test_top"))
     sys.path.insert(0, TB)
     os.environ["PYTHONPATH"] = os.pathsep.join([TB, os.environ.get("PYTHONPATH", "")])
     with tempfile.TemporaryDirectory(prefix=f"proto_{kind}_{shard}_") as work:      # on the Linux disk: /mnt/c is slow
-        if kind == "gates":
+        if kind in ("gates", "gates-link"):
             sources[1] = connect_delayed(sources[1], os.path.join(work, "cells.v"))
         r = get_runner("icarus")
         r.build(sources=sources, hdl_toplevel=top, build_dir=work, defines=defines, build_args=["-g2012"], timescale=("1ns", "1ps"), always=True)
         xml = r.test(hdl_toplevel=top, test_module=module, build_dir=work, test_dir=work, results_xml=os.path.join(work, "results.xml"),
-                     test_filter=None if part == "all" else part + "$", extra_env={"SHARD": shard, "GATES": str(int(kind == "gates"))})
+                     test_filter=None if part == "all" else part + "$", extra_env={"SHARD": shard, "GATES": str(int(kind in ("gates", "gates-link")))})
         cases = [c for c in ET.parse(xml).getroot().iter("testcase") if c.find("skipped") is None]
         bad = [c.get("name") for c in cases if c.find("failure") is not None or c.find("error") is not None]
     print(f"{kind} {part} {shard}: {len(cases) - len(bad)} of {len(cases)} passed" + (f", FAILED: {bad}" if bad else ""))

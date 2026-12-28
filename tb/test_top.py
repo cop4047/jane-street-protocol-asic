@@ -49,6 +49,26 @@ async def test_identity_and_status_after_reset(dut):
     assert outputs(dut) == (0, 0, 0)
 
 
+@cocotb.test()
+async def test_reset_goes_through_two_flip_flops(dut):
+    """The reset begins at once and ends with the second clock edge, whenever the pin changes.  One flip-flop less would work here just as
+    well, because nothing is metastable in a simulation: so this looks at the reset inside the chip."""
+    await boot(dut)
+    rng = random.Random(3)
+    for _ in range(40):
+        await RisingEdge(dut.clk)
+        await Timer(rng.randrange(100, CLK_PS - 1100), unit="ps")
+        dut.rst_n.value = 0
+        await Timer(1, unit="ns")              # the cells of the netlist need some time; the next edge comes later
+        assert dut.rst_s_n.value == 0, "the reset waits for the clock"
+        await ClockCycles(dut.clk, rng.randrange(1, 4))
+        await Timer(rng.randrange(100, CLK_PS - 100), unit="ps")
+        dut.rst_n.value = 1
+        for edge, before in (1, 0), (2, 0), (3, 1):
+            await RisingEdge(dut.clk)          # the value from before the edge
+            assert dut.rst_s_n.value == before, f"in front of edge {edge} after the release"
+
+
 async def _part_of_the_store(dut, part):
     thread, first = part >> 2, 16 * (part & 3)
     h = await boot(dut, SCK_4)

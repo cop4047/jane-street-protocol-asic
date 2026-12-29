@@ -1,0 +1,21 @@
+﻿{
+  "//": "Tiny Tapeout IHP CMOS5L (8x4 tiles) LibreLane/OpenLane configuration",
+  "DESIGN_NAME": "tt_um_cop4047_proto_emu",
+  "VERILOG_FILES": [
+    "dir::tt_um_cop4047_proto_emu.v",
+    "dir::proto_core.sv",
+    "dir::proto_thread.sv",
+    "dir::proto_imem.sv",
+    "dir::proto_fifo.sv",
+    "dir::proto_host_spi.sv",
+    "dir::proto_sync2.sv",
+    "dir::proto_rst_sync.sv"
+  ],
+  "CLOCK_PORT": "clk",
+  "CLOCK_NET": "clk",
+  "CLOCK_PERIOD": 16.66,
+  "FP_CORE_UTIL": 45,
+  "PL_TARGET_DENSITY_PCT": 50,
+  "SYNTH_ELABORATE_ONLY": 0,
+  "RUN_LINTER": 1
+}

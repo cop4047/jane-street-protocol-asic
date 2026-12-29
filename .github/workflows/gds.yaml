@@ -1,0 +1,18 @@
+﻿name: gds
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  gds:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Tiny Tapeout IHP GDS & Run Precheck
+        uses: TinyTapeout/tt-gds-action@ihp-cmos5l
+        with:
+          pdk: ihp-sg13cmos5l

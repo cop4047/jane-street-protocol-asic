@@ -1,0 +1,49 @@
+﻿project:
+  title:        "Programmable Dual-Thread Serial Protocol Emulator"
+  author:       "Alexander Ross (cop4047)"
+  discord:      ""
+  description:  "Dual-thread pin-timing VLIW protocol processor supporting UART, SPI, I2C, 10BASE-T Ethernet, and Low-Speed USB via SPI-loaded microcode."
+  language:     "SystemVerilog"
+  clock_hz:     60000000
+  tiles:        "8x4"
+  top_module:   "tt_um_cop4047_proto_emu"
+
+  source_files:
+    - "tt_um_cop4047_proto_emu.v"
+    - "proto_core.sv"
+    - "proto_thread.sv"
+    - "proto_imem.sv"
+    - "proto_fifo.sv"
+    - "proto_host_spi.sv"
+    - "proto_sync2.sv"
+    - "proto_rst_sync.sv"
+
+pinout:
+  ui[0]: "Protocol input 0"
+  ui[1]: "Protocol input 1"
+  ui[2]: "Protocol input 2"
+  ui[3]: "Protocol input 3"
+  ui[4]: "Protocol input 4"
+  ui[5]: "Host SPI SCK"
+  ui[6]: "Host SPI MOSI"
+  ui[7]: "Host SPI CS_n (active low)"
+
+  uo[0]: "Protocol output 0"
+  uo[1]: "Protocol output 1"
+  uo[2]: "Protocol output 2"
+  uo[3]: "Protocol output 3"
+  uo[4]: "Protocol output 4"
+  uo[5]: "Protocol output 5"
+  uo[6]: "Protocol output 6"
+  uo[7]: "Host SPI MISO"
+
+  uio[0]: "Bidirectional protocol I/O 0 (e.g. I2C SDA / USB D+)"
+  uio[1]: "Bidirectional protocol I/O 1 (e.g. I2C SCL / USB D-)"
+  uio[2]: "Bidirectional protocol I/O 2"
+  uio[3]: "Bidirectional protocol I/O 3"
+  uio[4]: "Bidirectional protocol I/O 4"
+  uio[5]: "Bidirectional protocol I/O 5"
+  uio[6]: "Bidirectional protocol I/O 6"
+  uio[7]: "Bidirectional protocol I/O 7"
+
+yaml_version: 6

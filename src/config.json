@@ -1,4 +1,4 @@
-﻿{
+{
   "//": "Tiny Tapeout IHP CMOS5L (8x4 tiles) LibreLane/OpenLane configuration",
   "DESIGN_NAME": "tt_um_cop4047_proto_emu",
   "VERILOG_FILES": [

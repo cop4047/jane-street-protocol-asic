@@ -38,7 +38,7 @@ module core_props #(
     input wire [31:0]   t_instr [0:1],
     input wire [15:0]   in_lvl, in_edge,
     input wire [1:0][7:0]    tx_rd_d, thr_tx_d, thr_rx_d, rx_wr_d,        // both ends of the wires between a thread and its FIFOs
-    input wire [1:0]         thr_tx_empty, thr_rx_full,
+    input wire [1:0]         thr_tx_empty, thr_rx_full, thr_tx_pop, thr_rx_push, tx_rd, rx_wr,
     input wire [1:0]         mem_we,                                      // the ports of the program stores
     input wire [1:0][AW-1:0] mem_waddr,
     input wire [1:0][31:0]   mem_wdata,
@@ -129,6 +129,7 @@ module core_props #(
         // with this the proofs of the FIFOs and of the threads are about the same bytes
         `ALWAYS(a_bytes, thr_tx_d[t] == tx_rd_d[t] && rx_wr_d[t] == thr_rx_d[t] && t_rx_d[t] == rx_rd_d[t])
         `ALWAYS(a_ports, tx_wr[t] == (h_push && sel) && rx_rd[t] == (h_pop && sel))
+        `ALWAYS(a_strobes, thr_tx_pop[t] == tx_rd[t] && thr_rx_push[t] == rx_wr[t] && tx_rd[t] == tx_pop[t] && rx_wr[t] == rx_push[t])
         `ALWAYS(a_wants, thr_wants[t] == {t_out_we[t], t_out_d[t], t_oe_we[t], t_oe_d[t], t_set[t], t_clr[t]})
         `ALWAYS(a_thread, thr_run[t] == run[t] && thr_run_next[t] == run_next[t] && thr_instr[t] == t_instr[t])
         `ALWAYS(a_status, thr_tx_empty[t] == (t_txl[t] == '0) && thr_rx_full[t] == (t_rxl[t] == DEPTH))
@@ -164,15 +165,102 @@ module pll_glue_props (
     `REACH(c_tick, got_tick && en && n == 16'd2 && d == 16'd5)
 endmodule
 
+// The learner and the CRC hunter exist once and belong to both threads.  From docs/ISA.md, section 6: what a program reads and writes with sget and sput, and what the
+// two units see.  What they make of it is another matter: learner_props.sv, and for the hunter only the lockstep tests.
+module unit_glue_props (
+    input wire             clk, rst_n,
+    input wire [1:0]       run, halted,
+    input wire [1:0][31:0] instr,
+    input wire [1:0][15:0] operand, got,                            // of sput; what sget delivers
+    input wire [15:0]      in_lvl, in_edge,
+    // the ports of proto_learner
+    input wire [3:0]       l_lvl, l_edg, l_mask,
+    input wire             l_arm, l_stop,
+    input wire [15:0]      l_result, l_pairs, l_unit_d,
+    input wire [7:0]       l_roles, l_unit_n,
+    // the ports of crc_hunter, and of the threads that deliver its bits
+    input wire             h_bit_we, h_bit_d, h_start, h_stop, h_arm,
+    input wire [15:0]      h_alive,
+    input wire [3:0]       h_frames,
+    input wire [1:0]       bit_we, bit_d,
+    input wire             hunt_on, hunt_t,                         // where the RTL keeps the two
+    input wire [8:0]       resets                                   // of every unit that has one
+);
+    logic started = 1'b0;
+    always_ff @(posedge clk) started <= 1'b1;
+    wire ok = rst_n;
+
+    a_resets: assert property (@(posedge clk) resets == {9{rst_n}});        // the proofs of the units begin with a reset, so each of them has to get it
+
+    logic [1:0] to_learn, to_hunt;
+    always_comb
+        for (int t = 0; t < 2; t++) begin
+            to_learn[t] = run[t] && !halted[t] && instr[t][31:27] == 5'b11001 && instr[t][19:16] == 4'd2;
+            to_hunt[t]  = run[t] && !halted[t] && instr[t][31:27] == 5'b11001 && instr[t][19:16] == 4'd7;
+        end
+    wire [15:0] learn = to_learn[0] ? operand[0] : to_learn[1] ? operand[1] : 16'd0;        // thread 0 wins
+    wire [15:0] hunt  = to_hunt[0]  ? operand[0] : to_hunt[1]  ? operand[1] : 16'd0;
+    `ALWAYS(a_learn, l_arm == learn[0] && l_stop == learn[1] && (!l_arm || l_mask == learn[7:4]))
+    `ALWAYS(a_pins, l_lvl == in_lvl[3:0] && l_edg == in_edge[3:0])
+    `ALWAYS(a_hunt, h_start == hunt[0] && h_stop == hunt[1] && h_arm == hunt[2])
+
+    logic on, who;                                                  // each write of `hunt` sets both anew; off after a reset
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)        {on, who} <= '0;
+        else if (|to_hunt) {on, who} <= hunt[4:3];
+    `ALWAYS(a_whose, hunt_on == on && hunt_t == who)                // makes a_bits inductive
+    `ALWAYS(a_bits, h_bit_we == (on && bit_we[who]) && (!h_bit_we || h_bit_d == bit_d[who]))
+
+    // the best hypothesis is the last one that is left, and it is the only one if there is none below it either
+    logic [3:0] best;
+    logic [4:0] left;
+    always_comb begin
+        best = '0;
+        left = '0;
+        for (int i = 0; i < 16; i++) begin
+            if (h_alive[i]) best = 4'(i);
+            left = left + 5'(h_alive[i]);
+        end
+    end
+    for (genvar t = 0; t < 2; t++) begin : g
+        logic [15:0] want;
+        always_comb
+            case (instr[t][19:16])
+                4'd2:    want = l_result;
+                4'd3:    want = {8'd0, l_roles};
+                4'd4:    want = {8'd0, l_unit_n};
+                4'd5:    want = l_unit_d;
+                4'd6:    want = l_pairs;
+                4'd7:    want = {4'd0, h_frames, 2'd0, left == 5'd1, left != '0, best};
+                4'd8:    want = h_alive;
+                default: want = 16'd0;
+            endcase
+        `IF_THEN(a_sget, instr[t][19:16] > 4'd1, got[t] == want)     // 0 and 1: pll_glue_props
+    end
+    `REACH(c_conflict, &to_learn && operand[0][1:0] == 2'd2 && operand[1][1:0] == 2'd1)
+    `REACH(c_other, h_bit_we && who && bit_we[0] && bit_d[0] != bit_d[1])
+    `REACH(c_mute, bit_we[1] && on && !who && !h_bit_we)
+endmodule
+
+bind proto_core unit_glue_props u_unit_glue (
+    .clk, .rst_n, .run, .halted, .instr({t_instr[1], t_instr[0]}), .operand({g_thr[1].u_thread.sig_d, g_thr[0].u_thread.sig_d}),
+    .got({g_thr[1].u_thread.sig_q, g_thr[0].u_thread.sig_q}), .in_lvl, .in_edge,
+    .l_lvl(u_learner.lvl), .l_edg(u_learner.edg), .l_mask(u_learner.arm_mask), .l_arm(u_learner.arm), .l_stop(u_learner.stop),
+    .l_result(u_learner.result), .l_pairs(u_learner.pairs), .l_unit_d(u_learner.unit_d), .l_roles(u_learner.roles), .l_unit_n(u_learner.unit_n),
+    .h_bit_we(u_hunter.bit_we), .h_bit_d(u_hunter.bit_d), .h_start(u_hunter.start), .h_stop(u_hunter.stop), .h_arm(u_hunter.arm),
+    .h_alive(u_hunter.alive), .h_frames(u_hunter.frames),
+    .bit_we({g_thr[1].u_thread.bit_we, g_thr[0].u_thread.bit_we}), .bit_d({g_thr[1].u_thread.bit_d, g_thr[0].u_thread.bit_d}), .hunt_on, .hunt_t,
+    .resets({u_sync.rst_n, u_learner.rst_n, u_hunter.rst_n, g_thr[1].u_pll.rst_n, g_thr[0].u_pll.rst_n, g_thr[1].u_tx.rst_n, g_thr[0].u_tx.rst_n, g_thr[1].u_rx.rst_n, g_thr[0].u_rx.rst_n}));
+
 bind proto_core pll_glue_props u_pll_glue0 (
-    .clk, .rst_n, .run(run[0]), .run_next(run_next[0]), .halted(halted[0]), .instr(t_instr[0]), .sig_d(t_sig_d[0]),
+    .clk, .rst_n, .run(run[0]), .run_next(run_next[0]), .halted(halted[0]), .instr(t_instr[0]), .sig_d(g_thr[0].u_thread.sig_d),
     .ask_load(g_thr[0].u_thread.pll_load), .ask_half(g_thr[0].u_thread.pll_half), .got_tick(g_thr[0].u_thread.pll_tick),
     .clr(g_thr[0].u_pll.clr), .en(g_thr[0].u_pll.en), .load(g_thr[0].u_pll.load), .half(g_thr[0].u_pll.half), .tick(g_thr[0].u_pll.tick),
     .n(g_thr[0].u_pll.n), .d(g_thr[0].u_pll.d),
     .sig_r(t_sig_r[0]), .sig_q(g_thr[0].u_thread.sig_q));
 
 bind proto_core pll_glue_props u_pll_glue1 (
-    .clk, .rst_n, .run(run[1]), .run_next(run_next[1]), .halted(halted[1]), .instr(t_instr[1]), .sig_d(t_sig_d[1]),
+    .clk, .rst_n, .run(run[1]), .run_next(run_next[1]), .halted(halted[1]), .instr(t_instr[1]), .sig_d(g_thr[1].u_thread.sig_d),
     .ask_load(g_thr[1].u_thread.pll_load), .ask_half(g_thr[1].u_thread.pll_half), .got_tick(g_thr[1].u_thread.pll_tick),
     .clr(g_thr[1].u_pll.clr), .en(g_thr[1].u_pll.en), .load(g_thr[1].u_pll.load), .half(g_thr[1].u_pll.half), .tick(g_thr[1].u_pll.tick),
     .n(g_thr[1].u_pll.n), .d(g_thr[1].u_pll.d),
@@ -183,6 +271,8 @@ bind proto_core core_props #(.AW(AW), .FAW(FAW)) u_core_props (
     .tx_pop({g_thr[1].tx_pop, g_thr[0].tx_pop}), .rx_push({g_thr[1].rx_push, g_thr[0].rx_push}),
     .tx_rd_d({g_thr[1].u_tx.rd_data, g_thr[0].u_tx.rd_data}), .thr_tx_d({g_thr[1].u_thread.tx_data, g_thr[0].u_thread.tx_data}),
     .thr_rx_d({g_thr[1].u_thread.rx_data, g_thr[0].u_thread.rx_data}), .rx_wr_d({g_thr[1].u_rx.wr_data, g_thr[0].u_rx.wr_data}),
+    .thr_tx_pop({g_thr[1].u_thread.tx_pop, g_thr[0].u_thread.tx_pop}), .thr_rx_push({g_thr[1].u_thread.rx_push, g_thr[0].u_thread.rx_push}),
+    .tx_rd({g_thr[1].u_tx.rd_en, g_thr[0].u_tx.rd_en}), .rx_wr({g_thr[1].u_rx.wr_en, g_thr[0].u_rx.wr_en}),
     .thr_tx_empty({g_thr[1].u_thread.tx_empty, g_thr[0].u_thread.tx_empty}), .thr_rx_full({g_thr[1].u_thread.rx_full, g_thr[0].u_thread.rx_full}),
     .mem_we({g_thr[1].u_imem.we, g_thr[0].u_imem.we}), .mem_waddr({g_thr[1].u_imem.waddr, g_thr[0].u_imem.waddr}),
     .mem_wdata({g_thr[1].u_imem.wdata, g_thr[0].u_imem.wdata}),

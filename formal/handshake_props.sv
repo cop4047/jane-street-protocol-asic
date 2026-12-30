@@ -20,8 +20,10 @@ module handshake_props #(
     input wire [15:0]   out_we, out_d,                                // everything a thread does to the world outside
     input wire [7:0]    oe_we, oe_d,
     input wire [3:0]    flag_set, flag_clr,
-    input wire          sig_we, bit_we, rx_last, stufferr,
-    input wire [2:0]    ones
+    input wire          sig_we, bit_we, bit_d, phase, rx_last, stufferr,
+    input wire [2:0]    ones,
+    input wire [3:0]    flags,
+    input wire [15:0]   alu
 );
     logic started = 1'b0, run_was = 1'b0;
     always_ff @(posedge clk) begin
@@ -97,36 +99,83 @@ module handshake_props #(
     `IF_NEXT(a_berr, run_next && asks && instr[27:24] == 4'd14, pc == ($past(flag) ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
     `IF_NEXT(a_btxe, run_next && asks && instr[27:24] == 4'd10, pc == ($past(tx_empty) ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
     `IF_NEXT(a_brxf, run_next && asks && instr[27:24] == 4'd11, pc == ($past(rx_full) ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
-    // the loops around them: djnz counts once, in the clock in which its wait is over  (MANCH and USB can run an event twice)
-    `IF_NEXT(a_djnz, run_next && on && done && !instr[31] && instr[9:8] == 2'd1 && !cfg[12], x == $past(x) - 16'd1 && pc == ($past(x) != 16'd1 ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
+    // Two passes, as in timer_props.sv: the pins act in the first one, and the shift registers, CRC, x and the branch follow in the second.
+    wire       sends  = !instr[31] && (instr[23:21] == 3'd4 || instr[23:21] == 3'd5 || instr[23:21] == 3'd7);
+    wire       takes  = !instr[31] && instr[10];
+    wire       man_tx = cfg[12:11] == 2'd2 && !cfg[10], usb = cfg[12:11] == 2'd3;
+    wire       again  = (man_tx && sends && !phase) || (usb && phase && takes && !sends);
+    wire       maybe  = usb && !phase && sends && ones == 3'd5;
+    `IF_NEXT(a_first_pass, run_next && on && done && again, $stable(regs) && $stable(pc))
+    // what the CRC hunter gets: the decoded bits of `in`, each once, and nothing else
+    wire       level_in = in_lvl[cfg[3:0]], bit_in = cfg[11] ? level_in == rx_last : level_in;
+    `IF_THEN(a_feeds_only, bit_we, on && done && takes && !again && bit_d == bit_in)
+    `IF_THEN(a_feeds, on && done && takes && !again && !maybe, bit_we)
+    // the flag `stuff`: a stuffed bit that is a 1; clrerr takes it away
+    `IF_NEXT(a_stuff, run_next && on, stufferr == ($past(usb && phase && done && takes && !sends && bit_in) || $past(stufferr && !clrerr)))
+    // the loops around them: djnz counts once, in the clock in which its wait is over
+    `IF_NEXT(a_djnz, run_next && on && done && !instr[31] && instr[9:8] == 2'd1 && !again && !maybe, x == $past(x) - 16'd1 && pc == ($past(x) != 16'd1 ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
     `IF_NEXT(a_loop, run_next && asks && instr[27:24] == 4'd9, pc == ($past(v) != 16'd1 ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))        // `pc` cannot be counted
 
+    // the other branches: what they ask, and where they go then
+    wire [15:0] imm12 = {4'd0, instr[19:8]};
+    logic       yes;
+    always_comb
+        case (instr[27:24])
+            4'd0:    yes = crc == 32'd0;                                 // bcrcz
+            4'd1:    yes = v == imm12;                                   // beq bne bltu bgeu
+            4'd2:    yes = v != imm12;
+            4'd3:    yes = v < imm12;
+            4'd4:    yes = v >= imm12;
+            4'd5:    yes = v[instr[11:8]];                               // bbs bbc
+            4'd6:    yes = !v[instr[11:8]];
+            4'd7:    yes = in_lvl[r];                                    // bph bpl
+            4'd8:    yes = !in_lvl[r];
+            4'd12:   yes = flags[r[1:0]];                                // bfs bfc
+            default: yes = !flags[r[1:0]];
+        endcase
+    `IF_NEXT(a_asks, run_next && asks && (instr[27:24] <= 4'd8 || instr[27:24] == 4'd12 || instr[27:24] == 4'd13), pc == ($past(yes) ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
+
+    // the ALU: where its result goes.  That `alu` is the right one is a proof of its own, alu_props.sv: two different adders and shifters in twelve copies are too much for one.
+    wire        calc = on && instr[31:28] == 4'b1000;
+    for (genvar i = 0; i < 12; i++) begin : g_alu
+        localparam logic [15:0] WIDTH = (i == 6) ? 16'h00FF : (i == 7) ? 16'h3FFF : 16'hFFFF;
+        `IF_NEXT(a_result, run_next && calc && r == 4'(i), regs[i] == ($past(alu) & WIDTH))
+    end
+    `IF_NEXT(a_result_pc, run_next && calc && r == 4'd12, pc == $past(alu[AW-1:0]))
+    wire [7:0] a_which = alu[15:8], a_level = alu[7:0];
+    `IF_THEN(a_result_uo, calc && r == 4'd14, out_we == {8'd0, a_which} && (out_d[7:0] & a_which) == (a_level & a_which) && oe_we == '0)
+    `IF_THEN(a_result_uio, calc && r == 4'd15, out_we == {a_which, 8'd0} && (out_d[15:8] & a_which) == (a_level & a_which) && oe_we == a_which && (oe_d & a_which) == a_which)
+
     // Nothing else is written: each register changes only if the instruction is one that writes it.
-    wire       alu = instr[31:28] == 4'b1000, sget = instr[31:27] == 5'b11000, count = instr[31:24] == 8'b1001_1001, event_ = !instr[31], ctl = instr[31:28] == 4'b1011;
-    wire       sends = event_ && (instr[23:21] == 3'd4 || instr[23:21] == 3'd5 || instr[23:21] == 3'd7);
-    wire       takes = event_ && instr[10];
+    wire       sget = instr[31:27] == 5'b11000, count = instr[31:24] == 8'b1001_1001, event_ = !instr[31], ctl = instr[31:28] == 4'b1011;
     wire       feeds = (cfg[8] || cfg[7:6] == 2'd1 || cfg[7:6] == 2'd2) && (sends || takes);
     for (genvar i = 0; i < 12; i++) begin : g_write
-        wire may = ((alu || sget || count || tx_pop) && r == 4'(i)) || (i == 0 && event_ && instr[9:8] == 2'd1) || (i == 3 && sends) || (i == 4 && takes)
+        wire may = ((calc || sget || count || tx_pop) && r == 4'(i)) || (i == 0 && event_ && instr[9:8] == 2'd1) || (i == 3 && sends) || (i == 4 && takes)
                    || ((i == 8 || i == 9) && (feeds || (ctl && (instr[2] || instr[3]))));
         `IF_NEXT(a_only, run_next && on && !may, regs[i] == $past(regs[i]))
         localparam logic [15:0] WIDTH = (i == 6) ? 16'h00FF : (i == 7) ? 16'h3FFF : 16'hFFFF;
         `IF_NEXT(a_count, run_next && on && count && r == 4'(i), regs[i] == (($past(regs[i]) - 16'd1) & WIDTH))
     end
+    // sget and djnz on uo and uio, as pull and the ALU: high byte which pins, low byte their levels
+    wire [15:0] puts = sget ? sig_q : v - 16'd1;
+    wire [7:0]  p_which = puts[15:8], p_level = puts[7:0];
+    `IF_THEN(a_puts_uo, on && (sget || count) && r == 4'd14, out_we == {8'd0, p_which} && (out_d[7:0] & p_which) == (p_level & p_which) && oe_we == '0)
+    `IF_THEN(a_puts_uio, on && (sget || count) && r == 4'd15, out_we == {p_which, 8'd0} && (out_d[15:8] & p_which) == (p_level & p_which) && oe_we == p_which && (oe_d & p_which) == p_which)
     // the same for the pins: an event, or an instruction that writes the register uo or uio, and then only pins of this port
-    wire       writes = alu || sget || count || tx_pop;
+    wire       writes = calc || sget || count || tx_pop;
     `IF_THEN(a_ports, on && !event_, (out_we[7:0] == '0 || (writes && r == 4'd14)) && ((out_we[15:8] | oe_we) == '0 || (writes && r == 4'd15)))
     // and for the address: these go on to the next one, unless they write pc
-    `IF_NEXT(a_goes_on, run_next && on && (alu || instr[31:28] == 4'b1100) && !((alu || sget) && r == 4'd12), pc == $past(pc) + 1'b1)
+    `IF_NEXT(a_goes_on, run_next && on && (calc || instr[31:28] == 4'b1100) && !((calc || sget) && r == 4'd12), pc == $past(pc) + 1'b1)
     `IF_NEXT(a_sget_pc, run_next && on && sget && r == 4'd12, pc == $past(sig_q[AW-1:0]))
 
-    `IF_THEN(a_clean, !run_was, !rxovf && pc == '0 && regs == '0)                             // also in the first clock after a reset
-    `IF_NEXT(a_frozen, run_next && !on, $stable(rxovf) && $stable(pc) && $stable(regs))      // halted, or in the clock before the first instruction
+    `IF_THEN(a_clean, !run_was, !rxovf && !stufferr && ones == '0 && !rx_last && pc == '0 && regs == '0)                             // also in the first clock after a reset
+    `IF_NEXT(a_frozen, run_next && !on, $stable(rxovf) && $stable(stufferr) && $stable(ones) && $stable(rx_last) && $stable(pc) && $stable(regs))      // halted, or in the clock before the first instruction
 
     `REACH(c_stall, $past(push && !nb && rx_full) && rx_push)
     `REACH(c_pull, $past(pull && !nb && tx_empty) && tx_pop)
     `REACH(c_ovf, $past(push && nb && rx_full && !rxovf) && rxovf)
     `REACH(c_empty, $past(pull && nb && tx_empty) && run)
+    `REACH(c_stuff, clrerr && stufferr)
     `REACH(c_clrerr, clrerr && rxovf)
     `REACH(c_pull_pc, $past(tx_pop && r == 4'd12 && !high) && run && pc == AW'(33))
     `REACH(c_last, tx_pop && !run_next)

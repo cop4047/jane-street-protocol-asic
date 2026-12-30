@@ -27,7 +27,8 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | UART without a bit rate | 9 to 130 clocks per bit (6.6 Mbaud to 460,800 baud) | At 7 clocks the sender leaves gaps between its bytes. Slower lines than this work in single tests, but the measured rate can be 1.3 % off |
 | | the first 50 bytes or so are lost, and so is everything until the line has been high for 11 bits | It learns from about 180 edges, then it has to find a start bit |
 | | after a change of the rate it learns again when a stop bit is low | At a rate that happens to give correct stop bits, wrong bytes can arrive before that: up to 20 in the tests |
-| | the measured rate is up to 1 % off | Pauses of any length between the bytes are in the average |
+| | the measured rate is right to 0.1 % if there are no pauses, or pauses of whole bits, between the bytes; a pause of *g* < ½ bit behind every byte makes the bit about *g*/10 too long, a longer one below 1 bit too short, up to 5 % | The learner rounds each run to whole bits, so the clocks of such a pause count and its bits do not. It still receives, but it sends with that rate |
+| | **1.5 stop bits, or pauses near half a bit behind every byte, are not supported:** it may learn again and again. 1 or 2 stop bits are | The same, at the edge of what a receiver stands: `tests/test_adversarial.py` |
 | SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
 | | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
 | SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |

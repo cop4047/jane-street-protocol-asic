@@ -23,6 +23,7 @@ ROOT = os.path.dirname(HERE)
 SRC = os.path.join(ROOT, "src")
 SUITE = os.environ.get("OSS_CAD_SUITE", os.path.expanduser("~/osscad/oss-cad-suite"))
 TIMEOUT_S = int(os.environ.get("FORMAL_TIMEOUT", "1800"))
+ENGINE = "smtbmc yices"                        # of the proofs; --engine takes another one
 
 
 class Proof:
@@ -41,14 +42,17 @@ PROOFS = {
     **{f"fifo_{2 ** a}": Proof("proto_fifo", ["proto_fifo.sv"], ["fifo_props.sv"], cover=2 ** (a + 1) + 6, params={"AW": a}, define="FIFO_ALONE") for a in (1, 2, 3, 4)},
     "timer": Proof("proto_thread", ["proto_thread.sv"], ["timer_props.sv"], cover=16),
     "handshake": Proof("proto_thread", ["proto_thread.sv"], ["handshake_props.sv"], cover=10),
+    "alu": Proof("proto_thread", ["proto_thread.sv"], ["alu_props.sv"], cover=10),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE"),
     "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24),
     "learner": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv"], cover=160, define="IN_LEARNER", witness="WITNESS", search=False),
-    **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1)},
+    **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1, 2)},
+    **{f"bridge_lazy{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r, "STALL": 3}) for r in (0, 1, 2)},
     # controls: these have to fail, and at this assertion
-    **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": int(b == 7)}, fails=f"u_contract.{a}")
-       for b, a in ((1, "a_host"), (2, "a_push"), (3, "a_held"), (4, "a_progress"), (5, "a_claim"), (6, "a_dst_data"), (7, "a_progress"))},
+    **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": reg, "STALL": stall}, fails=f"u_contract.{a}")
+       for b, reg, stall, a in ((1, 0, 0, "a_host"), (2, 0, 0, "a_push"), (3, 0, 0, "a_held"), (4, 0, 0, "a_progress"), (5, 0, 0, "a_claim"), (6, 0, 0, "a_dst_data"),
+                                (7, 1, 0, "a_progress"), (8, 2, 3, "a_progress"), (9, 2, 0, "a_order"))},
 }
 
 
@@ -60,7 +64,7 @@ def sby(p, mode, src, work, props=None):
     params = " ".join(f"-G {k}={v}" for k, v in p.params.items())
     names = " ".join(os.path.basename(f) for f in files if not f.endswith(".svh"))
     define = p.define + " " + (p.witness if mode == "cover" else "")
-    text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "btor btormc" if mode == "cover" else "smtbmc yices",
+    text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "btor btormc" if mode == "cover" else ENGINE,
                       "[script]", f"read_slang {define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", "check -assert", "[files]", *files, ""])
     os.makedirs(work, exist_ok=True)
     cfg = os.path.join(work, f"{mode}.sby")
@@ -92,11 +96,11 @@ def prove(name, src, base):
 
 
 # ------------------------------------------------------------------ do the proofs notice a change?  The changes are those of tb/mutation_test.py.
-JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_thread.sv": ["timer", "handshake"]}
-# proto_thread.sv: only the lines that these two proofs are about, not the decoder of the pins or the CRC.  proto_learner.sv: the lines that measure, count and take the steps, not
+JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["alu", "timer", "handshake"]}
+# proto_thread.sv: only the lines that these three proofs are about, not what an event does to its pins, the line codes or the CRC.  proto_learner.sv: the lines that measure, count and take the steps, not
 # the comparisons that make the verdict
 SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|ticks|un|clocks|units|counting|restart|refind|synced|waited|w0|w1|hm|hg) *(<=|=[^=])|\bstate *<=|\bdone *<=|\bk *<=|m\[4\*i|q\[p\]",
-         "proto_thread.sv": r"\b(expire|ticks|avail|t_first|t_acc|t_lost|tcnt|tacc|tick|consume|restart|resync|tclr|ff_ready|ff_go|tx_pop|rx_push|rx_data|rxovf|overrun)\b"}
+         "proto_thread.sv": r"\b(expire|ticks|avail|t_first|t_acc|t_lost|tcnt|tacc|tick|consume|restart|resync|tclr|ff_ready|ff_go|tx_pop|rx_push|rx_data|rxovf|overrun|alu|shr|mirror|opb|sub|lt|same|br_take|hold|stufferr|bit_we|bit_d)\b"}
 
 
 # Mistakes that reviews put to these proofs; earlier versions let nearly all of them pass.  Each of them has to break the proof that is named.
@@ -160,6 +164,38 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "djnz counts y only": ("handshake", "proto_thread.sv", "is_br && (br_cond == BR_DJNZ);", "is_br && (br_cond == BR_DJNZ) && (instr[23:20] == R_Y);"),
     "djnz pc counts": ("handshake", "proto_thread.sv", "(wr_r == R_PC) && !is_br;", "(wr_r == R_PC);"),
     "a run is counted in two classes": ("learner", "proto_learner.sv", "if (odd)          hm <=", "if (odd || gap)   hm <="),
+    "sget of the learner reads the hunter": ("core", "proto_core.sv", "S_LEARN:  sig_q = learn_q;", "S_LEARN:  sig_q = hunt_q;"),
+    "sget of unit_n reads the roles": ("core", "proto_core.sv", "S_UNIT_N: sig_q = {8'd0, unit_n};", "S_UNIT_N: sig_q = {8'd0, roles};"),
+    "an unknown signal register is not 0": ("core", "proto_core.sv", "default:  sig_q = '0;", "default:  sig_q = '1;"),
+    "the learner is told by the wrong thread": ("core", "proto_core.sv", "learn_d  = t_sig_d[!learn_we[0]];", "learn_d  = t_sig_d[learn_we[0]];"),
+    "arm and stop of the learner are exchanged": ("core", "proto_core.sv", ".arm(|learn_we && learn_d[0]), .stop(|learn_we && learn_d[1])", ".arm(|learn_we && learn_d[1]), .stop(|learn_we && learn_d[0])"),
+    "thread 1 cannot start the learner": ("core", "proto_core.sv", "wire [1:0]  learn_we = {t_sig_we[1] && ", "wire [1:0]  learn_we = {1'b0 && "),
+    "the learner looks at ui7..4": ("core", "proto_core.sv", ".lvl(in_lvl[3:0])", ".lvl(in_lvl[7:4])"),
+    "the hunter takes the bits of the other thread": ("core", "proto_core.sv", "t_bit_we[hunt_t])", "t_bit_we[!hunt_t])"),
+    "the hunter is never told to stop": ("core", "proto_core.sv", ".stop(|hunt_we && hunt_d[1])", ".stop(1'b0)"),
+    "the hunter names the shortest crc": ("core", "proto_core.sv", "for (int i = 1; i < 16; i++)", "for (int i = 15; i > 0; i--)"),
+    "the hunter is always sure": ("core", "proto_core.sv", "wire only = (crcs != '0) && ((crcs & (crcs - 16'd1)) == '0);", "wire only = (crcs != '0);"),
+    "the hunter runs after a reset": ("core", "proto_core.sv", "if (!rst_n)        {hunt_on, hunt_t} <= '0;", "if (!rst_n)        {hunt_on, hunt_t} <= '1;"),
+    "add subtracts": ("alu", "proto_thread.sv", "wire        sub  = !(is_alu && instr[27:25] == 3'd1);", "wire        sub  = 1'b1;"),
+    "and is or": ("alu", "proto_thread.sv", "3'd3:       alu = ra & rb;", "3'd3:       alu = ra | rb;"),
+    "shl shifts to the right": ("alu", "proto_thread.sv", "3'd6:       alu = mirror(shr);", "3'd6:       alu = shr;"),
+    "a shift by 8 or more is one by 8 less": ("alu", "proto_thread.sv", "mirror(ra)) >> rb[3:0];", "mirror(ra)) >> rb[2:0];"),
+    "bltu is taken if equal": ("handshake", "proto_thread.sv", "4'd3:    br_take = lt;", "4'd3:    br_take = lt || same;"),
+    "bbs looks at the next bit": ("handshake", "proto_thread.sv", "4'd5:    br_take = ra[instr[11:8]];", "4'd5:    br_take = ra[instr[11:8] ^ 4'd1];"),
+    "bph asks the output": ("handshake", "proto_thread.sv", "4'd7:    br_take = in_lvl[rsel];", "4'd7:    br_take = out_q[rsel];"),
+    "bfs asks flag 0": ("handshake", "proto_thread.sv", "4'd12:   br_take = flags[rsel[1:0]];", "4'd12:   br_take = flags[0];"),
+    "bcrcz looks at 16 bits": ("handshake", "proto_thread.sv", "4'd0:    br_take = (crc == '0);", "4'd0:    br_take = (crc[15:0] == '0);"),
+    "with a line code every event runs for ever": ("timer", "proto_thread.sv", "assign hold   = is_ev && (phase ? lc_usb && ev_in && !is_out : is_out && (man_tx || sixth));", "assign hold   = is_ev && cfg[12];"),
+    "sget and djnz do not reach uo": ("handshake", "proto_thread.sv", "end else if (wr_en && wr_r == R_UO) begin", "end else if (wr_en && (is_alu || is_fifo) && wr_r == R_UO) begin"),
+    "clrerr leaves stuff": ("handshake", "proto_thread.sv", "stufferr <= (stufferr && !(ctl_go && instr[4]))", "stufferr <= stufferr"),
+    "push and pull feed the hunter": ("handshake", "proto_thread.sv", "assign bit_we = shift_rx;", "assign bit_we = shift_rx || ff_go;"),
+    "a zero is dropped on the way to the FIFO": ("core", "proto_core.sv", "        proto_thread #(.AW(AW)) u_thread (", "        logic thr_rx_push;\n        assign rx_push = thr_rx_push && (rx_d != 8'h00);\n        proto_thread #(.AW(AW)) u_thread (", ".rx_data(rx_d), .rx_push,", ".rx_data(rx_d), .rx_push(thr_rx_push),"),
+    "the learner has no reset": ("core", "proto_core.sv", "proto_learner u_learner (.clk, .rst_n,", "proto_learner u_learner (.clk, .rst_n(1'b1),"),
+    "the byte for the host is gone at the falling edge": ("host", "proto_host_spi.sv", "end else if (rise) begin\n            tx ", "end else if (sck_edge && !cs_n) begin\n            tx "),
+    "only the first bit of an answer is sent": ("host", "proto_host_spi.sv", "tx    <= {tx[6:0], 1'b0};", "tx    <= '0;"),
+    "miso does not tell of a waiting byte": ("host", "proto_host_spi.sv", "tx    <= {|rx_avail, 7'd0};", "tx    <= '0;"),
+    "pop of nothing gives FF": ("host", "proto_host_spi.sv", "rx_avail[h_thr] ? h_pop_d : 8'd0;", "rx_avail[h_thr] ? h_pop_d : 8'hFF;"),
+    "the level to the host is 0": ("host", "proto_host_spi.sv", "answer = 8'(h_rx_level);", "answer = 8'd0;"),
 }
 
 
@@ -231,15 +267,18 @@ def mutate(src, names, text_filter, jobs):
 
 
 def main():
+    global ENGINE
     ap = argparse.ArgumentParser()
     ap.add_argument("names", nargs="*", metavar="name", help=", ".join(PROOFS))
     ap.add_argument("--src", default=SRC)
     ap.add_argument("--keep", help="leave logs and traces in this directory")
     ap.add_argument("--mutate", action="store_true")
     ap.add_argument("--faults", action="store_true", help="the proofs have to notice every one of FAULTS")
+    ap.add_argument("--engine", default=ENGINE, help='for the proofs, as in a file of SymbiYosys: "smtbmc bitwuzla", "abc pdr"')
     ap.add_argument("-k", default="")
     ap.add_argument("-j", type=int, default=max(os.cpu_count() // 3, 1))
     a = ap.parse_args()
+    ENGINE = a.engine
     src = os.path.abspath(a.src)
     unknown = set(a.names) - set(PROOFS)
     if unknown:

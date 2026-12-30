@@ -7,6 +7,9 @@
 // `host_claim` is this time, in proto_host_spi:  (load && cmd == C_POP && rx_avail[h_thr]) || armed,  for the FIFO that h_thr selects.  LATENCY_BYTES is how many bytes the bridge may hold; a bridge without registers has 0.  MAX_STALL is for how many clocks it may
 // leave a byte where it is although it could take it, or give it away.
 // a_order says the right thing for a bridge with registers, but it is not inductive alone: the prover has to be told where the bridge keeps the byte, as in bridge_reference.sv.
+// Two things that it allows.  A full bridge need not take a byte in the clock in which it gives one away: that halves its rate, but else dst_full has to reach src_pop within one clock.
+// And it cannot promise that a byte of the host finds room: the host asks for the level, the bridge fills the last place, and then the host pushes.  While a bridge feeds a FIFO the
+// host must not push into it, or J8 has to keep places free for it.
 // This is for the path of the payload.  A bridge that adds headers or a CRC has to keep it for the bytes that it passes on, before it adds any.
 `default_nettype none
 `include "sva.svh"
@@ -37,7 +40,7 @@ module bridge_contract #(
     always_comb if (!started) assume (!rst_n);
     wire ok = rst_n;
     `IF_THEN(a_pop, src_pop, !src_empty)
-    `IF_THEN(a_claim, src_pop, !host_claim)
+    `IF_THEN(a_claim, src_pop, !host_claim && !host_pop)
     `IF_THEN(a_push, dst_push, !dst_full)
     `IF_THEN(a_host, dst_push, !host_push)
 
@@ -95,6 +98,9 @@ module bridge_contract #(
 
     if (LATENCY_BYTES > 0) begin : g_reg
         `REACH(c_stored, live && ahead == '0 && dst_push && val == 8'hA5)
+    end
+    if (LATENCY_BYTES == 0) begin : g_wire
+        `REACH(c_through, now && dst_push && src_data == 8'hA5)
     end
     `REACH(c_moves, $past(dst_push) && dst_push)
     `REACH(c_waits, !src_empty && dst_full && !dst_push)

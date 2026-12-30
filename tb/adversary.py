@@ -14,6 +14,7 @@ specification allows, and says what still has to be true.
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
 
     python3 adversary.py [scenarios of each kind] [first seed]
+    python3 adversary.py pauses [runs of each kind]        what the learner makes of a clean line with the same pause behind every byte
     python3 adversary.py damage [frames of each kind]      how much of the damage an 8-bit CRC lets through, and what a limit for LEN is worth
 
 The programs in here are part of the tests, not of examples/.  The frame format is that of BACKLOG.md, J7.  It does not say which CRC-8 is meant and what it covers;
@@ -29,6 +30,8 @@ from concurrent.futures import ProcessPoolExecutor
 
 from board import CLK, ILLEGAL, I2cTarget, Scenario, SpiTarget, Uart, run_on_model, uart_decode, uart_wave, words_of
 import asm
+
+asm_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples")
 
 
 def log_uniform(rng, a, b):
@@ -89,9 +92,12 @@ class Line(Scenario):
 
 
 class UnknownBaud(Line):
-    def __init__(self, rate, n=10, seed=0, source=AUTOBAUD, **kw):
+    def __init__(self, rate, n=10, seed=0, source=AUTOBAUD, low=False, **kw):
+        """low: the line is low when the program starts, and that is no edge."""
         super().__init__(source, seed, **kw)
-        rng = self.rng
+        rng, begin = self.rng, 20 + 50 * self.rng.random()
+        if low:
+            self.idle, self.level = (0xFE, 0xFF), 0
         self.sent = [0x00, 0xFF, 0x55][:n] + [rng.getrandbits(8) for _ in range(n - 3)]
         frames = []
         for b in self.sent:
@@ -99,8 +105,10 @@ class UnknownBaud(Line):
                 frames.append(rng.choice([("glitch", rng.uniform(.1, .25), 1.5), (rng.getrandbits(8), 0, 1.5)]))
             frames.append((b, 1, rng.choice((0, 0, rng.random() * 3))))
         # the clock of the sender drifts by up to half a percent after the measurement
-        self.send([(0x55, 1, rng.getrandbits(1))], CLK / rate, 20 + 50 * rng.random())
+        self.send([(0x55, 1, rng.getrandbits(1))], CLK / rate, begin + CLK / rate * low)
         first, start = self.wave, self.end
+        if low:
+            first.appendleft((begin, 1))
         assert first.pop()[1] == first[-1][1] == 1       # the line is high since the stop bit; saying it again could come in the middle of the first bouncing edge
         self.send(frames, CLK / rate * rng.uniform(.995, 1.005), start)
         self.wave = first + deque(bounce(self.wave, .05 * self.bit, .15 * self.bit, rng))
@@ -193,7 +201,14 @@ class LineStorm(Uart):
         wave += more
         self.silent = [[a + 11 * bit, b, None] for a, b in breaks]
         self.calm, self.before_calm = t + rest * bit, None
-        shift = self.calm - self.wave[0][0]
+        begin = self.calm
+        if rest >= self.REST:
+            # Then a break and a glitch on a line at rest.  Nothing at all may come out of them, neither at once nor when the line is high again.
+            up = self.calm + rng.uniform(11, 30) * bit
+            glitch = up + 2 * bit, up + rng.uniform(2.1, 2.35) * bit
+            wave += [(self.calm, 0), (up, 1), (glitch[0], 0), (glitch[1], 1)]
+            begin = glitch[1] + rest * bit
+        shift = begin - self.wave[0][0]
         self.wave = deque(wave + [(a + shift, v) for a, v in self.wave])
         self.end += shift
         self.limit += int(self.end)
@@ -428,21 +443,24 @@ class MalformedDo(Line):
 class StalledHost(Line):
     """The program waits with its byte while the FIFO is full, and misses what is on the line.  So the stream to the host never has a hole, but frames can be mutilated."""
 
-    def __init__(self, rate, n, stall, seed=0, source=DO_GATE, **kw):
-        """stall: the frames, first and last, between whose starts the host does nothing."""
+    def __init__(self, rate, n, stall, seed=0, source=DO_GATE, begin=None, heads=None, **kw):
+        """stall: the frames, first and last, between which the host does nothing.  It begins in any of the first bytes, so the FIFO can be full in front of each push of the program.
+        begin, heads: in which byte, and how many heads of too long frames there are; else they are drawn."""
         super().__init__(source, seed, {"RATE": rate}, **kw)
         rng = self.rng
         self.sent = [do_frame(rng, [rng.getrandbits(8) for _ in range(rng.randrange(2, 8))]) for _ in range(n)]
         line, starts = [], []
         for f in self.sent[:-2]:
             starts.append(len(line))
+            for _ in range(rng.choice((0, 0, 1, 2)) if heads is None else heads):         # heads of frames that are too long, to which the program says 0 at once
+                line += [(b, 1, 0) for b in (0xAA, 0x55, *(rng.getrandbits(8) for _ in range(5)), rng.randrange(LONGEST + 1, 256))]
             line += [(b, 1, 0) for b in f]
         line += [(0, 1, 0)] * (LONGEST + 10)   # the longest frame that a wrong length can begin
         line += [(b, 1, 0) for f in self.sent[-2:] for b in f]
         self.send(line, CLK / rate, 20)
         # It ends in the stop bit before some byte, so the receiver is in step again at once and only the CRC can tell; or anywhere.
         end = starts[stall[1]] + rng.randrange(8) - (rng.uniform(.02, .08) if rng.random() < .7 else rng.random())
-        self.window = [20 + 10 * self.bit * a for a in (starts[stall[0]], end)]
+        self.window = [20 + 10 * self.bit * a for a in (starts[stall[0]] + (rng.uniform(0, 8) if begin is None else begin), end)]
         self.was_full = False
 
     def host(self, e):
@@ -475,13 +493,12 @@ class HostileLearner(Scenario):
     * Pauses of eleven bits of the *wrong* rate, because it looks for a start bit only behind so many high ones.  The attacks have symbols of up to 8 bits: every second pause is 8 times as long.
     * Some bytes without a gap: if its bits are 6 to 15 % too long, it takes the stop bit for bit 7, and samples the gap instead of the stop bit.
     When a whole block has arrived, everything has to be right from then on: each byte of the next two blocks and nothing else, and the answers.
-    The rate is right to 1.5 % if it was measured on the true signal alone.  If the measurement had begun before that, it may be a mixture.  Then it can be wrong by as much as a receiver
-    does not notice, half a bit in 9.5, and the answers have the wrong rate, too."""
+    How right is the rate?  The learner rounds every run between two edges to whole bits, so a pause of .4 bits makes 1.4 bits of time and counts as one: the pauses are in the answer.
+    If it was measured on the true signal alone, average() works out from the wire what it has to be.  If the measurement had begun before that, it may be a mixture.  In both cases
+    it can be wrong by as much as a receiver does not notice, half a bit in 9.5, and the answers have the wrong rate, too."""
     limit = 4_000_000
     BLOCK = 60                                 # bytes; the learner needs about 50
     BLOCKS = 12                                # in which the rate has to be found
-    TOLERANCE = .015                           # docs/FIRMWARE.md: 1 %, and 1.3 % near 130 clocks
-    UNNOTICED = .5 / 9.5
 
     def __init__(self, bit, attacks, seed=0, blocks=BLOCKS, slow=8, dense=40, gaps=(0, 3), **kw):
         """slow: how much longer the long pauses are.  dense: so many bytes of a block have no gap behind them, and the others have one of `gaps` bits."""
@@ -489,7 +506,11 @@ class HostileLearner(Scenario):
         self.bit, self.blocks, self.slow, self.dense, self.gaps = bit, blocks, slow, dense, gaps
         wave, self.t, _ = storm(self.rng, attacks, bit, 3 * bit)
         self.calm, self.began, self.was = self.t, 0, (0, 0)
+        self.edges, self.window = [], None     # the clocks in which the line has changed; when the learner counted for its last credible answer
         self.wave = deque(wave)
+        # a Manchester signal whose halves have the three clocks that docs/ISA.md asks for, and one for the sampling, is no UART
+        times = [a for a, _ in wave]
+        self.no_uart = all(kind == "manchester" for kind, *_ in attacks) and min(b - a for a, b in zip(times, times[1:-1])) >= 4
         self.rx, self.line, self.good, self.n = 1, [], 0, 0
         self.block, self.mark, self.say = None, 0, None
         self.to_chip[0].append(0x69)           # to be sent when it believes that it knows a rate; it must not get stuck with it
@@ -511,16 +532,34 @@ class HostileLearner(Scenario):
         self.block = [self.rng.getrandbits(8) for _ in range(self.BLOCK)]
         gaps = [0] * self.dense + [self.rng.uniform(*self.gaps) for _ in range(self.BLOCK - self.dense)]
         wave, end = uart_wave([(b, 1, g) for b, g in zip(self.block, gaps)], self.bit, max(self.t, self.c + 1))
-        self.wave.extend(wave)
+        self.wave.extend(self.needles(wave) if self.bit >= 20 and self.dense else wave)
         self.t = end + 14 * self.bit * (self.slow if self.n % 2 else 1)
+
+    def needles(self, wave):
+        """Pulses of up to a clock on the true signal.  The learner does not see them, by its filter, and the receiver does not take them for a start bit.  They are away from the middle of the
+        bits, where it samples, and from the start bits, which it would miss after one.  Not if every byte has a pause behind it: the rate can be 5 % off then, and it samples anywhere."""
+        edges = [(t, v) for i, (t, v) in enumerate(wave) if v != (wave[i - 1][1] if i else 1) and not (i + 1 < len(wave) and wave[i + 1][0] == t)]
+        out = list(wave)
+        for (a, v), (b, _) in zip(edges, edges[1:]):
+            at = a + (self.rng.randrange(max(1, int((b - a) / self.bit))) + self.rng.uniform(.2, .3)) * self.bit
+            if self.rng.random() < .15 and at < b - (.8 * self.bit if v else 2):
+                out += [(at, 1 - v), (at + .999, v)]
+        return sorted(out, key=lambda x: x[0])
 
     def observe(self, e):
         super().observe(e)
+        assert not (self.no_uart and self.c < self.calm and e.flags & 2), "a Manchester signal is no UART"
         # The last time that the learner began to measure: a new search for the shortest run, or a shorter one than all before, which throws the average away
         ln = e.learner
         now = ln.state, ln.tmin
         if now != self.was and (ln.state == ln.TMIN != self.was[0] or (ln.state == ln.AVG and self.was[0] in (ln.AVG, ln.MEAS))):
             self.began = self.c
+        if ln.state == ln.MEAS != self.was[0]:
+            self.counting = self.c
+        if ln.state == ln.EVAL != self.was[0]:
+            self.counted = self.counting, self.c
+        if self.was[0] == ln.EVAL != ln.state and ln.ok:
+            self.window = self.counted
         self.was = now
 
     def clock(self, e):
@@ -528,10 +567,41 @@ class HostileLearner(Scenario):
             self.next(e)
         return super().clock(e)
 
+    def average(self):
+        """Between which two lengths the answer has to be: all whole runs of the last measurement, their clocks by their bits.  From the edges on the wire and the true length of a bit; a run
+        that is nearly a half too long may be rounded in both ways.  As in docs/ISA.md, pauses do not count, nor does what no longer fits into the sums.
+        The bits of a run are counted with a first estimate, the mean of the last 16 runs that looked like one bit, and a short pause behind a single bit is in that one as well."""
+        delay = 4                              # clocks from the pin to the learner
+        edges = []                             # without the pulses of one clock
+        for t in self.edges:
+            if edges and t == edges[-1] + 1:
+                edges.pop()
+            else:
+                edges.append(t)
+        inside = [i for i, t in enumerate(edges) if self.window[0] < t + delay <= self.window[1]]
+        assert 128 <= len(inside) <= 130, f"docs/ISA.md: 128 edges for the statistics, and one before them, not {len(inside)}"
+        runs = [b - a for a, b in zip(edges, edges[1:]) if b + delay <= self.window[0]][-64:]
+        ones = [n for n in runs if n <= 1.5 * self.bit][-16:]
+        guess = sum(ones) / len(ones)
+        low, high = math.inf, 0
+        for first in inside[:2]:               # was the edge at either end still in time?
+            for last in inside[-2:]:
+                for unit in (guess * .98, guess * 1.02):
+                    bits = clocks = 0
+                    for a, b in zip(edges[first:last], edges[first + 1:last + 1]):
+                        n = max(1, math.floor((b - a) / unit + .5))
+                        if n < 10 and bits + n <= 255 and clocks + b - a <= 65535:
+                            bits, clocks = bits + n, clocks + b - a
+                    low, high = min(low, clocks / bits), max(high, clocks / bits)
+        return low * .998, high * 1.002
+
     def wires(self, uo, uio, oe):
         self.line.append(uo & 1)
+        was = self.rx
         while self.wave and self.wave[0][0] < self.c + 1:
             self.rx = self.wave.popleft()[1]
+        if self.rx != was:
+            self.edges.append(self.c)
         return 0xFE | self.rx, 0xFF
 
     def finished(self):
@@ -540,7 +610,9 @@ class HostileLearner(Scenario):
     def check(self, e):
         n, d = e.th[1].pll_n, e.th[1].pll_d
         self.pure = self.began > self.calm + 4                      # an edge needs four clocks through the synchroniser and the filter
-        assert abs(d / n / self.bit - 1) < (self.TOLERANCE if self.pure else self.UNNOTICED), f"{d}/{n} clocks per bit, it is {self.bit}, learned {'after' if self.pure else 'during'} the attack"
+        unnoticed = .5 / (9.5 if self.dense else 8.5)               # without a gap the start bit of the next byte is in the place of the stop bit; with gaps only bit 7 can tell
+        self.may = self.average() if self.pure else (0, math.inf)
+        assert abs(d / n / self.bit - 1) < unnoticed and self.may[0] <= d / n <= self.may[1], f"{d}/{n} clocks per bit, it is {self.bit}, learned {'after' if self.pure else 'during'} the attack, and has to be in {self.may}"
         assert (e.th[0].pll_n, e.th[0].pll_d) == (n, d), "thread 0 has another rate than thread 1"
         assert len(self.from_chip[1]) == self.mark, "bytes out of a line at rest"
         got, starts = uart_decode(self.line[self.say:], d / n)
@@ -559,6 +631,16 @@ more:   btxe end
         pull x
         jmp more
 end:    halt
+"""
+
+
+# And what a program can leave behind at the worst.
+DIRTY = """
+        .thread 1
+        hi uio2 | lo uio3
+        lo uio4
+        setf 0 | setf 1 | setf 2 | setf 3
+        halt
 """
 
 
@@ -585,6 +667,14 @@ class HotShift(Scenario):
             for a in range(64):
                 yield {"thr": 1, "prog": (a, words[a] if a < len(words) else ILLEGAL)}
         e = yield {}
+        yield from load(asm.assemble(DIRTY).words[1])
+        yield {"run": 3}
+        e = yield {}
+        while not e.th[1].halted:
+            e = yield {}
+        yield {"run": 1}
+        e = yield {}
+        assert e.flags == 15 and e.uio_oe == 0x1C
         for sub, stop in self.plan:
             sub.threads = (1,)
             yield from load(self.sweep)
@@ -596,7 +686,7 @@ class HotShift(Scenario):
             e = yield {}
             while not e.rx[1].empty:
                 e = yield {"thr": 1, "pop": True}
-            assert e.tx[1].empty or not self.strict
+            assert (e.tx[1].empty and not e.flags and not e.uio_oe & 0x1C) or not self.strict, "the sweep has left something"
             yield from load(sub.words[1])
             self.start = sub
             e = yield {"run": 3}
@@ -656,7 +746,7 @@ class HotShift(Scenario):
 
 # ================================================================== from a seed
 def unknown_baud(rng, seed, wide):
-    return UnknownBaud(round(log_uniform(rng, 9_600 if wide else 150_000, 3_000_000)), n=rng.randrange(3, 16), seed=seed)
+    return UnknownBaud(round(log_uniform(rng, 9_600 if wide else 150_000, 3_000_000)), n=rng.randrange(3, 16), seed=seed, low=rng.random() < .4)
 
 
 def noisy_edges(rng, seed, wide):
@@ -753,6 +843,30 @@ def damage_table(n=40_000):
             print(row)
 
 
+def pause(job):
+    """The error of the learned bit, or None if it did not settle within the blocks."""
+    bit, gap, seed = job
+    s = HostileLearner(bit, [("break", 60)], seed, dense=0, gaps=(gap, gap))
+    try:
+        e = run_on_model(s)
+    except AssertionError as failure:
+        if "not found" not in str(failure):
+            raise
+        return None
+    return e.th[1].pll_d / e.th[1].pll_n / bit - 1
+
+
+def pause_table(n=6):
+    bits, gaps = (12.5, 30, 30.4, 52.08), (0, .1, .25, .4, .45, .5, .55, .75, 1)
+    print(f"pause, bits   error of the learned bit, clocks per bit {bits}   not settled")
+    with ProcessPoolExecutor(int(os.environ.get("JOBS", max(os.cpu_count() // 2, 1)))) as pool:
+        results = list(pool.map(pause, [(bit, gap, seed) for gap in gaps for bit in bits for seed in range(n)]))
+    for i, gap in enumerate(gaps):
+        some = results[i * len(bits) * n:(i + 1) * len(bits) * n]
+        known = [100 * x for x in some if x is not None] or [math.nan]
+        print(f"{gap:11.2f}   {min(known):+.1f} to {max(known):+.1f} %   {some.count(None)} of {len(some)}")
+
+
 def main(n=200, first=0):
     count, clocks, bad, strange = Counter(), Counter(), 0, 0
     with ProcessPoolExecutor(int(os.environ.get("JOBS", max(os.cpu_count() // 2, 1)))) as pool:
@@ -775,4 +889,6 @@ def main(n=200, first=0):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["damage"]:
         sys.exit(damage_table(*map(int, sys.argv[2:3])))
+    if sys.argv[1:2] == ["pauses"]:
+        sys.exit(pause_table(*map(int, sys.argv[2:3])))
     sys.exit(main(*map(int, sys.argv[1:3])))

@@ -40,8 +40,10 @@ def fails(scenario, words=None):
 
 @pytest.mark.parametrize("kind", adv.KINDS)
 def test_attacks(kind):
-    failures = [f for _, _, f, _ in parallel(adv.play, [(kind, seed) for seed in range(SEEDS)]) if f]
+    results = parallel(adv.play, [(kind, seed) for seed in range(SEEDS)])
+    failures = [f for _, _, f, _ in results if f]
     assert not failures, "\n".join(failures)
+    assert sum(strange for *_, strange in results) <= 1 + SEEDS // 50, "mutilated frames were called good: the CRC allows 1 in 256"
 
 
 def test_a_seed_always_gives_the_same_attack():
@@ -82,21 +84,44 @@ def test_the_learner_begins_again_because_of_the_stop_bit():
     assert fails(s)
 
 
+@pytest.mark.parametrize("gap, least, most", [(0, -.001, .001), (.25, .02, .035), (.4, .035, .056)])
+def test_pauses_are_in_the_measured_rate(gap, least, most):
+    """The learner counts whole bits, so the clocks of a pause below half a bit are there and its bits are not.  A pause of g bits behind every byte makes its bit about g / 10 too long, on a
+    clean line.  That still receives, but it answers with the wrong rate, and learning again would not help."""
+    for seed in range(3):
+        s = adv.HostileLearner(30, [("break", 60)], seed, dense=0, gaps=(gap, gap + .02 * (gap > 0)))
+        e = run_on_model(s)
+        assert s.pure and least <= e.th[1].pll_d / e.th[1].pll_n / 30 - 1 <= most, e.th[1].pll_d / e.th[1].pll_n
+
+
+def test_with_half_a_bit_behind_every_byte_it_may_never_settle():
+    """1.5 stop bits, a gap of .5, are an ordinary setting of a UART.  auto_uart.s needs whole ones, or bytes without a gap: docs/FIRMWARE.md."""
+    def reason(gap, seed):
+        return why(adv.HostileLearner(12.5, [("break", 60)], seed, dense=0, gaps=(gap, gap)))
+    assert all("not found in 12 blocks" in reason(.45, seed) for seed in range(3))
+    assert any("not found in 12 blocks" in reason(.5, seed) for seed in range(6))
+    assert not any(reason(gap, seed) for gap in (0, 1) for seed in range(3))
+
+
 class SpoiledLearner(adv.HostileLearner):
+    wrong = 1.03
     def observe(self, e):
         super().observe(e)
         ln = e.learner
         if ln.done and ln.ok and getattr(self, "spoiled", None) != (ln.n, ln.d):
-            ln.d = round(ln.d * 1.03)
+            ln.d = round(ln.d * self.wrong)
             self.spoiled = ln.n, ln.d
 
 
 def test_a_clean_measurement_has_to_be_right():
-    """3 % off is too little to lose a byte.  Behind attacks that the learner cannot take for a signal the oracle has to see it all the same."""
+    """3 % off is too little to lose a byte, and so is 2 % in the other direction.  Behind attacks that the learner cannot take for a signal the oracle has to see it all the same."""
     for attack in "break", "needles":
         assert not fails(adv.HostileLearner(30, [(attack, 100)], 0))
-        reason = why(SpoiledLearner(30, [(attack, 100)], 0))
-        assert "learned after the attack" in reason, reason
+        for wrong in 1.03, .98:
+            s = SpoiledLearner(30, [(attack, 100)], 0)
+            s.wrong = wrong
+            reason = why(s)
+            assert "learned after the attack" in reason, reason
 
 
 def stalled(job):
@@ -106,12 +131,66 @@ def stalled(job):
     return len(s.strange)
 
 
+def stalled_fails(job):
+    source, begin, heads = job
+    return fails(adv.StalledHost(1_000_000, 6, (0, 2), 3, source=source, begin=begin, heads=heads))
+
+
 def test_a_mutilated_frame_needs_the_crc():
     """One stall mutilates one frame, and most of those have a wrong stop bit as well, so it takes many runs to see what the CRC is good for."""
     without = adv.DO_GATE.replace("bcrcz whole", "jmp whole")
     assert without != adv.DO_GATE
     strange = parallel(stalled, [(source, seed) for source in (adv.DO_GATE, without) for seed in range(24)])
     assert sum(strange[:24]) <= 1 and sum(strange[24:]) >= 5, strange
+
+
+@pytest.mark.parametrize("push", ["h3:     push isr.h", "h4:     push isr.h", "h5:     push isr.h", "bad:    push x", "        push x\n        jmp hunt\nbyte:"])
+def test_every_push_of_the_frames_has_to_wait(push):
+    """The host stops in one byte after the other, so each push of the program finds the FIFO full in some run.  One that does not wait would tear a hole into the stream."""
+    assert adv.DO_GATE.count(push) == 1
+    source = adv.DO_GATE.replace(push, push.replace("push", "push.nb"))
+    where = [(begin + .5, heads) for begin in range(8) for heads in range(3)]
+    assert not any(parallel(stalled_fails, [(adv.DO_GATE, *w) for w in where]))
+    assert any(parallel(stalled_fails, [(source, *w) for w in where]))
+
+
+@pytest.mark.parametrize("name, old, new", [
+    ("no stop bit check", "check:  bpl RX, start", "check:  nop"),
+    ("starts at a level", "wait fall RX | thalf", "wait low RX | thalf"),
+    ("no glitch check", "bph RX, start", "nop"),
+])
+def test_a_break_and_a_glitch_are_no_bytes(name, old, new):
+    """Each of these receivers is right as long as the line is."""
+    with open(os.path.join(adv.asm_dir, "uart.s"), encoding="utf-8") as f:
+        text = f.read()
+    assert text.count(old) == 1
+    for seed in range(4):
+        s = adv.LineStorm(1_000_000, [], seed)
+        assert not fails(adv.LineStorm(1_000_000, [], seed))
+        words = adv.asm.assemble(text.replace(old, new), defines={"RATE": 1_000_000}).words
+        assert "after the storm" in why(s, words), name
+
+
+@pytest.mark.parametrize("half", [.7, 1.0, 1.7, 2.4])
+def test_a_manchester_signal_is_no_uart(half):
+    """1.0: its halves are as long as the bits that come later, so the wrong answer would do no harm, and only the flag can tell."""
+    s = adv.HostileLearner(14, [("manchester", 900, half)], 1)
+    assert s.no_uart and not fails(s)
+    with open(os.path.join(adv.asm_dir, "auto_uart.s"), encoding="utf-8") as f:
+        text = f.read()
+    assert text.count("0x10C") == 1
+    reason = why(adv.HostileLearner(14, [("manchester", 900, half)], 1), adv.asm.assemble(text.replace("0x10C", "0x100")).words)
+    assert "a Manchester signal is no UART" in reason, reason
+
+
+@pytest.mark.parametrize("left", ["z uio2", "z uio3", "z uio4", "clrf 0", "clrf 1", "clrf 2", "clrf 3"])
+def test_the_sweep_is_checked_itself(left):
+    """No protocol here would miss each of the flags.  So the harness looks at what is left behind DIRTY."""
+    sweep = adv.SWEEP.replace(f"{left} | ", "") if f"{left} | " in adv.SWEEP else adv.SWEEP.replace(f" | {left}", "").replace(left, "nop")
+    assert left in adv.SWEEP and left not in sweep
+    s = adv.draw("hot_shift", 0)
+    s.sweep = adv.asm.assemble(sweep).words[1]
+    assert "the sweep has left something" in why(s)
 
 
 @pytest.mark.parametrize("part", ["z uio2 | z uio3", "z uio4", "clrf 0 | clrf 1 | clrf 2 | clrf 3", "pull x"])

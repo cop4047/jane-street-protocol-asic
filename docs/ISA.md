@@ -345,6 +345,7 @@ It watches `ui0`–`ui3` after the synchroniser. Without knowing a protocol it s
 What it cannot do, found by simulation:
 
 * The symbol needs at least 4 clocks (15 Mbit/s), 3 for each half of a Manchester bit, 6 for USB, 8 for the shorter phase of an I2C clock. At exactly 4 clocks with jitter about one measurement in 4,000 misses the length by more than the tests allow.
+* It counts the symbols of each run as a whole number. A pause of *g* < ½ symbol behind every byte of a UART therefore makes the symbol about *g*/10 too long, and near half a symbol (1.5 stop bits) the error can reach 5 %. Pauses of whole symbols do no harm.
 * **A verdict is statistics, not proof.** A UART with exactly one pause within the measurement is taken for USB if the first byte after it is `0x15` or `0x95`, which look like a SYNC: 84 of 12,000 random ones (0.7 %). With no pause or with many
   it was 0 of 1,500 each. A program that relies on the line code should measure twice.
 * A signal that never has a single symbol between two edges, for example a UART that sends only `0xCC`, has no visible symbol length: the shortest run is reported.

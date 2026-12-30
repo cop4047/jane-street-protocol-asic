@@ -18,7 +18,8 @@ module timer_props #(
     input wire  [15:0] cfg,
     input wire         ticks, expire, phase, pll_tick, pll_load, pll_half,
     input wire [AW-1:0] pc, npc,
-    input wire         illegal
+    input wire         illegal,
+    input wire [2:0]   ones
 );
     logic started = 1'b0, run_was = 1'b0;
     always_ff @(posedge clk) begin
@@ -110,8 +111,16 @@ module timer_props #(
     `IF_THEN(a_wait, active && waits, done == met)
     `IF_THEN(a_stay, active && waits && !met, npc == pc)                                     // a thread that waits does not go on
     `IF_NEXT(a_pc, run_next && active, pc == $past(npc))
-    // and one whose wait is over does go on.  (With the codes MANCH and USB an instruction can run twice, so these are left out.)
-    wire       event_on = active && !instr[31] && met && !cfg[12];
+    // And one whose wait is over does go on.  With the codes MANCH and USB it may have to run twice: to send both halves of a bit, to send a 0 behind the sixth 1, or to drop one.
+    wire       sends  = instr[23:21] == 3'd4 || instr[23:21] == 3'd5 || instr[23:21] == 3'd7, takes_bit = instr[10];
+    wire       man_tx = cfg[12:11] == 2'd2 && !cfg[10], usb = cfg[12:11] == 2'd3;
+    wire       again  = (man_tx && sends && !phase) || (usb && phase && takes_bit && !sends);
+    wire       maybe  = usb && !phase && sends && ones == 3'd5;                              // if it sends the sixth 1
+    wire       event_did = active && !instr[31] && met;
+    wire       event_on  = event_did && !again && !maybe;
+    `IF_THEN(a_again, event_did && again, npc == pc)
+    `IF_NEXT(a_passes, run_next && event_did && man_tx && sends, phase == !$past(phase))     // twice, and not more
+    `IF_NEXT(a_dropped, run_next && event_did && usb && phase && (sends || takes_bit), !phase)
     `IF_THEN(a_go, (event_on && instr[9:8] == 2'd0) || (ctl && !instr[5]), npc == pc + 1'b1)
     `IF_THEN(a_jump, event_on && instr[9:8] == 2'd2, npc == instr[AW-1:0])
     `IF_THEN(a_jtick, event_on && instr[9:8] == 2'd3, npc == ((kind == 3'd7 && !w_edge) ? instr[AW-1:0] : pc + 1'b1))
@@ -130,6 +139,7 @@ module timer_props #(
     `IF_NEXT(a_frozen, run_next && !active, $stable(tcnt) && $stable(tacc) && $stable(tick) && $stable(phase) && $stable(overrun) && $stable(pc) && $stable(halted) && $stable(illegal))
     `IF_THEN(a_reset, !run_was, tcnt == '0 && tacc == '0 && !tick && !overrun && per == '0 && !had && !phase && !halted && !illegal)
 
+    `REACH(c_twice, $past(event_did && again && instr[9:8] == 2'd2) && event_on && instr[9:8] == 2'd2 && man_tx)
     `REACH(c_carry, run && had && expire && gap == {1'b0, per_was} + 17'd1 && per_was == 16'd2)
     `REACH(c_lost, run && overrun)
     `REACH(c_resync, active && resync && !start && per > 16'd3)

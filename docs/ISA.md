@@ -1,4 +1,4 @@
-# Pin-protocol processor: instruction set, version 2
+# Pin-protocol processor: instruction set, version 3
 
 Two independent threads each execute one 32-bit instruction per clock. An instruction waits for an event and then, in the
 clock in which the event is seen, does all of its work at once: drive up to two pins, shift a bit out, shift a bit in, update the
@@ -17,6 +17,7 @@ CRC, count a loop and branch. One protocol bit therefore costs one or two instru
 | CRC as a right-shifting LFSR with a programmable polynomial | One circuit for every CRC up to 32 bits, whatever its bit order | 32 flip-flops per thread more than a fixed polynomial |
 | Line codes work inside `out` and `in`, chosen by `cfg` | A 10BASE-T bit has 6 clocks: no time to compute half bits in software. The programs count bits and never see a stuffed one | 8 flip-flops per thread; an instruction can take a second pass, which is one more input of the next address |
 | Unknown signals are measured by circuits beside the threads, not by programs | All pins at once and every clock, while both threads go on with their work | About 580 flip-flops, 0.07 mm² (section 6) |
+| A thread that gets other rules starts again from the top | The hardware needs no list of what a program could be waiting for, and nothing old is left in a register | A program that races has to read its rules first (section 7) |
 | Pins named in the instruction, except the receive pin | Programs read like a waveform; two pins change in the same clock | 8 instruction bits for the output pins |
 
 State in flip-flops, counted from the definitions below (64 instructions per thread, FIFOs of 8 bytes). This is arithmetic, not a
@@ -32,9 +33,11 @@ synthesis result:
 | Rational time bases, 2 × (n 16, d 16, accumulator 16, tick 1) | 98 |
 | Learner 354, and its time base 17 | 371 |
 | CRC hunter 109, and its source 2 | 111 |
-| **Total** | **5488** |
+| Rule dictionary, 8 × 4 × 16 | 512 |
+| Race 50; data objects 422, of which 256 are the buffers of the two lanes | 472 |
+| **Total** | **6472** |
 
-The program store is 75 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
+The program store is 63 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
 grow to 256 instructions without a change to the encoding.
 
 ## 2. Programmer's view
@@ -220,7 +223,7 @@ ones over the width of the polynomial. If both of a pair are set, `thalf` and `c
 
 ### Signal units (31:28 = 1100)
 
-`sget rd, sig` and `sput sig, reg` or `sput sig, imm16`: section 6.
+`sget rd, sig` and `sput sig, reg` or `sput sig, imm16`: sections 6 and 7.
 
 31:28 = 1101 to 1111 are reserved. Bits shown as 0 are ignored by the hardware.
 
@@ -271,10 +274,10 @@ late:   halt
 * Event clauses: `wait …`, `lo` `hi` `z` `tgl` `out` `outod` `outdiff` with a pin, `in`, and one of `djnz L`, `jmp L`, `jtick L`. At most two pin operations; one of them must be
   `lo`, `hi` or `z`. `nop` does nothing for a clock.
 * Control clauses combine with each other and with a wait: `wait fall ui0 | thalf | crc1`.
-* `sget r, sig` and `sput sig, r` or `sput sig, expr`; the names of the signal registers and the constants `LEARN_…` and `HUNT_…` are in section 6.
+* `sget r, sig` and `sput sig, r` or `sput sig, expr`; the names of the signal registers and their constants are in sections 6 and 7.
 * `djnz L` counts `x` in an event instruction; `djnz r, L` is the branch instruction.
 * A subroutine is called with `mov y, back` and `jmp send`, and returns with `mov pc, y`.
-* `.equ NAME expr`, `.thread 0|1`, `.word expr`.
+* `.equ NAME expr`, `.thread 0|1`, `.thread both` (the same instructions for both threads), `.word expr`.
 * `.if expr` … `.else` … `.endif` assembles one part or the other. They can be nested; the condition can use constants, not labels.
 * Three forms take a level from a constant, for programs that serve either polarity: `drive p, v` is `hi p` or `lo p`, `wait level p, v` is `wait high p` or
   `wait low p`, and `bpin p, v, L` is `bph p, L` or `bpl p, L`.
@@ -288,9 +291,9 @@ late:   halt
 Four circuits that look at a line faster than a program could, for signals about which nobody has told the chip anything. Each thread has a second time base of its own; the learner and the CRC hunter exist once
 and belong to both threads. A program reads and writes them with
 
-| 31:28 | 27 | 26:25 | 24 | 23:20 | 19:16 | 15:0 |
+| 31:28 | 27 | 26 | 25, 19:16 | 24 | 23:20 | 15:0 |
 |---|---|---|---|---|---|---|
-| 1100 | 0 `sget rd, sig` / 1 `sput sig, b` | 0 | I | rd (0 for `sput`) | signal register | `sput`: immediate, or register number in 3:0 |
+| 1100 | 0 `sget rd, sig` / 1 `sput sig, b` | 0 | signal register, 5 bits | I | rd (0 for `sput`) | `sput`: immediate, or register number in 3:0 |
 
 | No. | Name | | Content |
 |---:|---|---|---|
@@ -304,7 +307,7 @@ and belong to both threads. A program reads and writes them with
 | | | read | 3:0 best hypothesis, 4 there is one, 5 it is the only one, 11:8 frames judged, up to 15 |
 | 8 | `crcs` | read | one bit per hypothesis that fits all frames so far |
 
-Other numbers read as 0, and a write to them or to a register that only reads does nothing. If both threads write `learn`, or `hunt`, in the same clock, thread 0 wins. The learner and the hunter are cleared
+Registers 9 to 11 and 16 to 26 are in section 7. Other numbers read as 0, and a write to them or to a register that only reads does nothing. If both threads write `learn`, or `hunt`, in the same clock, thread 0 wins. The learner and the hunter are cleared
 by `rst_n` only, a time base also while its thread is stopped.
 
 ### Rational time base
@@ -370,3 +373,70 @@ It takes in the decoded bits that `in` delivers in one thread, without stuffed b
 * `HUNT_END | HUNT_START` ends one frame and begins the next.
 * If several hypotheses are left, the best one is that with the highest number, which has the longest CRC. Messages of zeros only cannot tell the start values apart.
 * CRC-16 of USB data (`0xA001`) and CRC-32 are not among the four. They are only tested by a program that suspects them, with the CRC of its thread.
+
+## 7. Rules, race and data objects
+
+What a receiver has to know about a protocol fits into 64 bits. The chip keeps eight such **rules** in a dictionary. In a **race** both threads run the same receiver on the same pins, each with the rules
+of another slot, and say after every word whether it was good. The one that is clearly ahead leads, and what it receives leaves the chip on `uo6` as **data objects**, without a host. `examples/race.s` is
+the receiver and `examples/rules.s` fills the dictionary.
+
+| No. | Name | | Content |
+|---:|---|---|---|
+| 9 | `race` | write | bit 0 `RACE_GOOD` the bytes since the last report are good; 1 `RACE_PROOF` and their CRC fits; 2 `RACE_BAD` they are not, which counts more than 0 and 1; 3 `RACE_ON`; 4 `RACE_OFF`; 5 `RACE_SLOT` use slot 10:8, only outside of a race; 6 `RACE_AUTO`, together with `RACE_ON`: ask the learner, too |
+| | | read | 0 on, 1 there is a leader, 2 it is this thread, 6:4 slot, 11:8 score |
+| 10 | `do` | write | a byte that this thread has received, 7:0 |
+| 11 | `baud` | write | speed of the data objects, clocks per bit − 1; 19 after a reset, 3 Mbaud. Ignored during a race |
+| 16–19 | `rule_d`, `rule_n`, `rule_line`, `rule_frame` | read, write | the four words of the slot of this thread. Writes are ignored during a race |
+| 20 | `r_cfg` | read | what `cfg` has to be for these rules: `DPLL`; the line code, and `RESYNC` if there is one; `CRC_RX` if there is a CRC; `RXMSB`; data on `ui0`. Without `DPLL`: the rules are clocked |
+| 21–23 | `r_poly`, `r_init`, `r_left` | read | CRC: `polyl`, `crcl` before a frame and behind a good one |
+| 24, 25 | `r_len`, `r_shift` | read | bits per word; how far a word has to be shifted down in `isr` |
+| 26 | `r_n` | read | *n* alone, for `pll_n` |
+
+### Rules
+
+| Word | 15:12 | 11:8 | 7:0 |
+|---|---|---|---|
+| `rule_d` | *d*: a symbol lasts *d*/*n* clocks. 0: the slot is empty | | |
+| `rule_n` | DO_ID, the number of the data object (15:8) | | *n* |
+| `rule_line` | bits per word, 0 means 16 | 11:10 line code, 9:8 redundancy mode, both as in `learn` | role of each pin, as in `roles` |
+| `rule_frame` | 15 data inverted, 14 clock inverted, 13 highest bit first, 12 there is a CRC | 11:8 which one, as in `hunt` | sync header, for Manchester |
+
+`python3 toolchain/rules.py "slot=0 rate=115200 pins=data do=0x10"` calculates them. Reset clears the dictionary; stopping the threads does not. If both threads write a word in the same clock, thread 0 wins.
+
+**During a race the pins have the names of their roles**, for each thread those of its own slot: `ui0` is the first data pin, `ui1` the clock, `ui2` the frame signal, `ui3` the other data pin, with the inversions of the rule
+on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More pins of a role than that are joined by OR, and an edge of any of them counts; `rules.py` refuses them. So one program serves every pin assignment.
+
+### Race
+
+* It begins with `RACE_ON` and ends with `RACE_OFF` or when one of the threads is stopped. Start both threads with the same command of the host.
+* Lane 0 is thread 0 with the even slots, lane 1 thread 1 with the odd ones; empty slots are left out. **When the rules of a lane have failed, or the learner has found some for it, its thread starts again** at address 0 with all registers cleared, as after a stop, also if it has no other slot. (`RACE_ON` itself does not restart it.)
+  So a program needs no way out of its waits, and nothing of the old rules is left.
+* Score, 0 to 15: a good report is worth 1, or 4 if the CRC fits or the rules are clocked. It counts only if there are bytes, and `RACE_PROOF` only if there are more than those of the CRC, one for CRC-8 and two for CRC-16, which are taken off (one less if the end of the object was lost). A good report without that changes nothing: a lane that only finds empty frames keeps its slot. A bad report takes everything from a lane that does not lead, and 8 from the leader.
+* A lane wins with 8 points or more and 4 more than the other one; with 15 if only its rules are clocked or have a CRC; and, while nobody leads, with 15 in any case (lane 0 first). The race goes on behind the leader.
+* The leader loses the lead with a bad report at less than 8 points, after **64 edges** on `ui[3:0]` without a byte or a report that counts (here a good one also does if its bytes were lost for lack of space), or when the other lane wins. A line at rest is no reason. Its thread waits until its last frame is out and then
+  gets the next slot.
+* The other lane gets its next slot after 4 bad reports, or after 256 edges without a sign of life (64 with clocked rules). It cannot win after 63 silent ones. Edges in the same clock count as one.
+* Behind 14 bytes without a report, or behind one that found no space, more of them are no sign of life, and both patiences are 256 edges. So a frame may be some 25 bytes long, and one that never ends does not keep a lane.
+* With `RACE_AUTO`: when nobody leads and both lanes have tried all of their slots, the learner measures. Its verdict becomes **slot 7**, whose DO_ID stays, and lane 1 takes it at once. If all slots have failed once more, it measures again, and the data of every
+  second verdict since `RACE_ON` are inverted, but not if it is a clocked one. A clock never is: at the wrong edge the words are just as whole. Not taken: a verdict that is not credible, one with a line code, because nobody knows the sync header, and a clocked one without a frame signal.
+
+### Data objects
+
+`AA 55 | DO_ID | SLOT | FLAGS | TS low | TS high | LEN | payload, LEN bytes | CRC-8`, on `uo6` as long as the race is on, 8N1. The CRC (polynomial 0x07, begins with 0) covers everything from DO_ID. `toolchain/do_parser.py` reads it.
+
+| FLAGS | |
+|---|---|
+| 0 | the first frame since this slot has won |
+| 1 | the last one: the slot has lost the lead |
+| 2 | lane |
+| 3 | bytes were lost since the last frame, for lack of space |
+| 4 | it contains more than one object, that is, more than one good report |
+| 5 | there was a bad report since the last frame |
+| 7:6 | redundancy mode of the rules |
+
+* TS counts microseconds at 60 MHz, modulo 2^16: the time of the good report of the first object since the last frame; in a first or last frame, when the slot has won or lost (lost, if it is both).
+* Each lane collects its bytes in a ring of 16 while it does not lead. What it received before it won is sent, up to 14 bytes. Bytes that a report has called bad are never sent.
+* An object may have 14 bytes, with its CRC. If there are 14 in the ring already, a new one pushes out the oldest. From the SLOT byte of a frame to its end nothing is pushed out: then there is room for 16, and what does not fit is lost, together with the rest of
+  its object. Bit 3 tells of both.
+* A frame has 9 bytes besides its payload. Its contents are fixed when SLOT begins; objects that arrive later go together into the next one.
+* If the race ends, a frame that is being sent breaks off. The parser finds the next one.

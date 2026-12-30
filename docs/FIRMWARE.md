@@ -8,6 +8,8 @@ of each file says which bytes the host exchanges with it.
 | `uart.s` | 0 and 1 | 11 + 12 | TX `uo0`, RX `ui0` | 8N1 in both directions at once |
 | `auto_uart.s` | 0 and 1 | 19 + 28 | TX `uo0`, RX `ui0` | the same without a bit rate: it measures the one of the other side and follows it when it changes |
 | `learn.s` | 0 | 19 | `ui0`–`ui3`, listens only | tells the host what is on the pins: clock, data and frame, pairs, symbol length, line code (docs/ISA.md, section 6) |
+| `rules.s` | 0 | 22 | none | fills the rule dictionary with what the host sends (docs/ISA.md, section 7), and sets the speed of `uo6` |
+| `race.s` | 0 and 1 | 63, the same for both | `ui0`–`ui3` listens only, data objects on `uo6` | finds out which of eight rules a UART, a clocked link or Manchester bursts follow, and follows them when they change |
 | `spi_controller.s` | 0 | 23 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | modes 0–3, frames of 1–255 bytes |
 | `spi_target.s` | 1 | 25 (CPHA 0), 21 (CPHA 1) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | modes 0–3, MISO released while CS# is high |
 | `i2c_controller.s` | 0 | 33 | SDA `uio0`, SCL `uio1` | START, repeated START, STOP, ACK/NACK; waits for a target that stretches SCL |
@@ -29,6 +31,17 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | after a change of the rate it learns again when a stop bit is low | At a rate that happens to give correct stop bits, wrong bytes can arrive before that: up to 20 in the tests |
 | | the measured rate is right to 0.1 % if there are no pauses, or pauses of whole bits, between the bytes; a pause of *g* < ½ bit behind every byte makes the bit about *g*/10 too long, a longer one below 1 bit too short, up to 5 % | The learner rounds each run to whole bits, so the clocks of such a pause count and its bits do not. It still receives, but it sends with that rate |
 | | **1.5 stop bits, or pauses near half a bit behind every byte, are not supported:** it may learn again and again. 1 or 2 stop bits are | The same, at the edge of what a receiver stands: `tests/test_adversarial.py` |
+| Race, `race.s` | UART up to 5 Mbaud without pauses; clocked links up to 5 MHz with words of 8 bits, 4 MHz with 1 bit; Manchester up to 6 Mbit/s | Found: 11, 5.5, 7 and 5 clocks per bit, half period or half bit |
+| | clocked rules need a frame signal, low during the frame; Manchester needs a sync header and words of 8 bits | It has to know where a word begins |
+| | an unknown clocked link is taken at the rising edge of its clock | At the wrong edge the words are just as whole, so nothing here can tell. Say so in a rule if it is known |
+| | frames of up to 14 bytes arrive whole, or 13 and 12 besides a CRC-8 or CRC-16. Of longer ones a part arrives, and flag 3 is set; from some 25 bytes on they cost the lead | Size of the buffers; the watchdog |
+| | a CRC is checked for Manchester only | A rule for something else should not have one: it counts as proof in the race |
+| | the payload has to leave some room on `uo6`: 9 bytes are added to each frame | Else bytes are lost, and flag 3 says so |
+| | UART rules should be in one lane, all even or all odd slots, and rules with a clock or a CRC in the other one | A stop bit is weak evidence: the rules of another rate can look right for long. Two rules of one lane never run against each other |
+| | with other rules it needs up to 256 edges per slot that it has to try | On the random boards half of the UARTs lost 6 words or fewer after a change, 1 of 20 more than 60 (at most 91), the other kinds at most 19 frames. For two known UARTs in different lanes it was 0 or 1 byte |
+| | after a change, some words of the new signal can still come out under the old rules, up to 11 from a UART on the random boards | Until a bad one finds less than 8 points. A CRC does not let them through; clocked rules only look for whole words |
+| | `ui0`–`ui3` carry one link | Edges of an unrelated signal would run down the watchdog |
+| | with `RACE_AUTO` slot 7 belongs to the learner | Give it only a DO_ID, for signals that nobody has described |
 | SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
 | | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
 | SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |

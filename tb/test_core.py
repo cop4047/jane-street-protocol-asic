@@ -215,7 +215,8 @@ async def test_random_programs(dut):
             + [f"fifo push {p} nb {n} high {h}" for p in range(2) for n in range(2) for h in range(2)]
             + [f"control wait {i}" for i in range(8)] + [f"control bit {i}" for i in range(16) if i != 7]
             + [f"code {c} {way} phase 0" for c in range(4) for way in ("out", "in")] + [f"code {c} phase 1" for c in ("2 out", "3 out", "3 in")]
-            + [f"sget {i}" for i in range(9)] + [f"sput {i} imm {k}" for i in (0, 1, 2, 7) for k in range(2)] + ["tick of the rational time base", "window of the rational time base"]
+            + [f"sget {i}" for i in (*range(12), *range(16, 27))]
+            + [f"sput {i} imm {k}" for i in (0, 1, 2, 7, 10, 11, 16, 17, 18, 19) for k in range(2)] + ["tick of the rational time base", "window of the rational time base"]
             + ["sixth one", "window 0", "window 1", "stufferr"]
             + ["overrun", "rxovf", "halted", "illegal", "host full", "host empty", "reserved"])
     missing = [k for k in want if seen[k] < 3]

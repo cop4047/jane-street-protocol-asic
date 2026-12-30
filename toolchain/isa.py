@@ -29,9 +29,13 @@ CTL = {"tstart": 1 << 0, "thalf": 1 << 1, "crc0": 1 << 2, "crc1": 1 << 3, "clrer
 SETF_SHIFT, CLRF_SHIFT = 8, 12
 
 # registers of the signal units, for sget and sput
-SIGS = ["pll_n", "pll_d", "learn", "roles", "unit_n", "unit_d", "pairs", "hunt", "crcs"]
-SIG_WRITABLE = {"pll_n", "pll_d", "learn", "hunt"}
-SIG_BITS = {"LEARN_ARM": 1 << 0, "LEARN_STOP": 1 << 1, "HUNT_START": 1 << 0, "HUNT_END": 1 << 1, "HUNT_ARM": 1 << 2, "HUNT_T1": 1 << 3, "HUNT_ON": 1 << 4}
+SIGS = {name: i for i, name in enumerate(["pll_n", "pll_d", "learn", "roles", "unit_n", "unit_d", "pairs", "hunt", "crcs", "race", "do", "baud"])}
+SIGS.update({name: 16 + i for i, name in enumerate(["rule_d", "rule_n", "rule_line", "rule_frame", "r_cfg", "r_poly", "r_init", "r_left", "r_len", "r_shift", "r_n"])})
+SIG_NAME = {code: name for name, code in SIGS.items()}
+SIG_WRITABLE = {"pll_n", "pll_d", "learn", "hunt", "race", "do", "baud", "rule_d", "rule_n", "rule_line", "rule_frame"}
+SIG_WRITE_ONLY = {"do", "baud"}
+SIG_BITS = {"RACE_GOOD": 1 << 0, "RACE_PROOF": 1 << 1, "RACE_BAD": 1 << 2, "RACE_ON": 1 << 3, "RACE_OFF": 1 << 4, "RACE_SLOT": 1 << 5, "RACE_AUTO": 1 << 6,
+            "LEARN_ARM": 1 << 0, "LEARN_STOP": 1 << 1, "HUNT_START": 1 << 0, "HUNT_END": 1 << 1, "HUNT_ARM": 1 << 2, "HUNT_T1": 1 << 3, "HUNT_ON": 1 << 4}
 
 CFG = {"TXMSB": 1 << 4, "RXMSB": 1 << 5, "CRC_TX": 1 << 6, "CRC_RX": 2 << 6, "TXCRC": 1 << 8, "CRCINV": 1 << 9, "RESYNC": 1 << 10,
        "NRZI": 1 << 11, "MANCH": 2 << 11, "USB": 3 << 11, "DPLL": 1 << 13}
@@ -70,7 +74,7 @@ def enc_ctl(wait, wpin, bits):
 
 
 def enc_sig(put, reg, sig, b=0, is_imm=False):
-    return (_fmt(F_SIG) | _f(int(put), 1, "put") << 27 | _f(int(is_imm), 1, "I") << 24 | _f(reg, 4, "register") << 20 | _f(sig, 4, "signal register") << 16
+    return (_fmt(F_SIG) | _f(int(put), 1, "put") << 27 | _f(int(is_imm), 1, "I") << 24 | _f(reg, 4, "register") << 20 | (_f(sig, 5, "signal register") & 15) << 16 | sig >> 4 << 25
             | _f(b, 16, "immediate"))
 
 
@@ -160,12 +164,13 @@ def _disasm(w):
         parts += [f"clrf {i}" for i in range(4) if c >> (CLRF_SHIFT + i) & 1]
         return " | ".join(parts)
     if sub == F_SIG:
-        put, imm, rd, sig, b = bits(27, 27), bits(24, 24), bits(23, 20), bits(19, 16), bits(15, 0)
-        if bits(26, 25) or sig >= len(SIGS):
+        put, imm, rd, sig, b = bits(27, 27), bits(24, 24), bits(23, 20), bits(25, 25) << 4 | bits(19, 16), bits(15, 0)
+        if bits(26, 26) or sig not in SIG_NAME:
             return None
+        name = SIG_NAME[sig]
         if put:
-            if rd or SIGS[sig] not in SIG_WRITABLE or (b > 15 and not imm):
+            if rd or name not in SIG_WRITABLE or (b > 15 and not imm):
                 return None
-            return f"sput {SIGS[sig]}, {b if imm else REGS[b]}"
-        return None if imm or b or REGS[rd] in READ_ONLY else f"sget {REGS[rd]}, {SIGS[sig]}"
+            return f"sput {name}, {b if imm else REGS[b]}"
+        return None if imm or b or REGS[rd] in READ_ONLY or name in SIG_WRITE_ONLY else f"sget {REGS[rd]}, {name}"
     return None

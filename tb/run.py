@@ -13,7 +13,7 @@ from cocotb_tools.runner import get_runner
 
 TB = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TB)
-RTL = ["proto_sync2.sv", "proto_rst_sync.sv", "proto_fifo.sv", "proto_imem.sv", "proto_dpll.sv", "proto_learner.sv", "crc_hunter.sv", "proto_thread.sv", "proto_core.sv", "proto_host_spi.sv",
+RTL = ["proto_sync2.sv", "proto_rst_sync.sv", "proto_fifo.sv", "proto_imem.sv", "proto_dpll.sv", "proto_learner.sv", "crc_hunter.sv", "rule_dict.sv", "proto_race.sv", "do_stream.sv", "proto_thread.sv", "proto_core.sv", "proto_host_spi.sv",
        "tt_um_cop4047_proto_emu.v"]
 CHIP = "tt_um_cop4047_proto_emu"
 

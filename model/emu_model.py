@@ -18,7 +18,8 @@ A_NOP, A_LO, A_HI, A_TGL, A_OUT, A_OUTOD, A_Z, A_OUTDIFF = range(8)
 B_NOP, B_LO, B_HI, B_Z = range(4)
 LC_NONE, LC_NRZI, LC_MANCH, LC_USB = range(4)          # line codes, cfg bits 12:11
 # registers of sget and sput
-PLL_N, PLL_D, LEARN, ROLES, UNIT_N, UNIT_D, PAIRS, HUNT, CRCS = range(9)
+PLL_N, PLL_D, LEARN, ROLES, UNIT_N, UNIT_D, PAIRS, HUNT, CRCS, RACE, DO, BAUD = range(12)
+RULE_D, RULE_N, RULE_LINE, RULE_FRAME, R_CFG, R_POLY, R_INIT, R_LEFT, R_LEN, R_SHIFT, R_N = range(16, 27)      # the slot of the own lane
 SINGLE, CLOCKED, DIFFERENTIAL, REDUNDANT = range(4)    # redundancy mode of the learner
 QUIET, CLOCK, DATA, FRAME = range(4)                   # what it takes a pin for
 
@@ -237,12 +238,15 @@ class CrcHunter:
     def __init__(self):
         self.crc = [[0, width_mask(p)] for p in self.POLYS]
         self.alive, self.frames, self.seen, self.source, self.on = 0, 0, 0, 0, 0
-        self.magic = []                        # what is left if the CRC was sent inverted
-        for p in self.POLYS:
-            r = 0
-            for _ in range(p.bit_length()):
-                r = crc_step(r, p, 1)
-            self.magic.append(r)
+        self.magic = [self.left_over(p) for p in self.POLYS]
+
+    @staticmethod
+    def left_over(poly):
+        """What is in the register behind a message and its CRC if the CRC was sent inverted."""
+        r = 0
+        for _ in range(poly.bit_length()):
+            r = crc_step(r, poly, 1)
+        return r
 
     def read(self, r):
         if r == CRCS:
@@ -269,6 +273,311 @@ class CrcHunter:
         elif bit is not None:
             self.crc = [[crc_step(r, p, bit) for r in regs] for p, regs in zip(self.POLYS, self.crc)]
             self.seen = 1
+
+
+class Rules:
+    """The rule dictionary: eight slots of four words (docs/ISA.md, section 7)."""
+
+    def __init__(self):
+        self.slots = [[0] * 4 for _ in range(8)]
+
+    def valid(self, slot):
+        return self.slots[slot][0] != 0
+
+    def roles(self, slot):
+        return [self.slots[slot][2] >> 2 * p & 3 for p in range(4)]
+
+    def mode(self, slot):
+        return self.slots[slot][2] >> 8 & 3
+
+    def do_id(self, slot):
+        return self.slots[slot][1] >> 8
+
+    def crc(self, slot):
+        """(polynomial, starts with ones, sent inverted) or None"""
+        v = self.slots[slot][3] >> 8 & 31
+        return (CrcHunter.POLYS[v >> 2 & 3], v >> 1 & 1, v & 1) if v & 16 else None
+
+    def pins(self, slot, lvl, edges):
+        """Levels and edges of the pins as a program sees them during a race: ui0 is the first data pin, ui1 the clock, ui2 the frame signal, ui3 the other data
+        pins.  A role that no pin has reads as 0."""
+        role, frame = self.roles(slot), self.slots[slot][3]
+        data = [p for p in range(4) if role[p] == DATA]
+        groups = data[:1], [p for p in range(4) if role[p] == CLOCK], [p for p in range(4) if role[p] == FRAME], data[1:]
+        turned = frame >> 15 & 1, frame >> 14 & 1, 0, 0
+        level = sum((any(lvl >> p & 1 for p in g) ^ turned[i]) << i for i, g in enumerate(groups))
+        return lvl & ~15 | level, edges & ~15 | sum(any(edges >> p & 1 for p in g) << i for i, g in enumerate(groups))
+
+    def read(self, slot, r):
+        words, crc = self.slots[slot], self.crc(slot)
+        code, length, msb = words[2] >> 10 & 3, words[2] >> 12 or 16, words[3] >> 13 & 1
+        if r <= RULE_FRAME:
+            return words[r - RULE_D]
+        if r == R_CFG:                         # a clocked rule has no use for the time base
+            return (self.mode(slot) != CLOCKED) << 13 | code << 11 | (code != 0) << 10 | (crc is not None) << 7 | msb << 5
+        if r == R_LEN:
+            return length
+        if r == R_SHIFT:
+            return 0 if msb else 16 - length
+        if r == R_N:
+            return words[1] & 0xFF
+        if crc is None or r > R_N:
+            return 0
+        poly, ones, inverted = crc
+        if r == R_POLY:
+            return poly
+        if r == R_INIT:
+            return width_mask(poly) if ones else 0
+        return CrcHunter.left_over(poly) if inverted else 0
+
+
+class Lane:
+    """What one thread does in a race: its slot, how good its rules are, and the bytes that it has received with them."""
+
+    def __init__(self, slot):
+        self.slot, self.score, self.miss, self.idle, self.drain = slot, 0, 0, 0, 0
+        self.ts = 0                            # when the first object that waits was complete
+        self.empty()
+
+    def empty(self):
+        self.valid, self.new = [], []          # bytes that a good report has confirmed; bytes that nothing has been said about
+        self.wp = self.cp = self.rp = 0        # the pointers of the RTL, for the comparison only
+        self.want = self.first = self.lost = self.merged = self.errs = self.cut = 0
+
+
+class Race:
+    """Both threads receive the same signal, each with the rules of another slot; the one that is clearly ahead leads, and its bytes are sent as data objects."""
+    GOOD, PROOF, BAD, ON, OFF, SLOT, AUTO = (1 << i for i in range(7))
+    RING, KEEP, AHEAD, LEAD_BY, PATIENCE = 16, 14, 8, 4, (256, 64)       # patience: edges without a sign of life; the second one for a leader and for clocked rules
+    SYNC = (0xAA, 0x55)
+
+    def __init__(self, rules):
+        self.rules = rules
+        self.on = self.auto = self.leader = self.learning = self.flip = 0
+        self.tried = [False, False]            # the lane has tried all of its slots, and nobody leads
+        self.begun, self.first = [False, False], [0, 0]        # a lap through them has begun, with this one
+        self.locked = False
+        self.lane = [Lane(0), Lane(0)]
+        self.cycles = 0                        # since the reset
+        self.baud = 19
+        self.frame, self.src = None, 0         # bytes of the frame that are still to come, its last one is the CRC; its lane
+        self.head = {"idx": 0, "left": 0, "flags": 0, "stamp": 0, "crc": 0}
+        self.div = self.bits = 0
+        self.sh = 0x1FF
+
+    leads = property(lambda s: [bool(s.locked and s.leader == t) for t in range(2)])
+    now = property(lambda s: s.cycles // 60 & M16)
+    tx = property(lambda s: s.sh & 1)
+
+    def read(self, t):
+        return self.on | self.locked << 1 | self.leads[t] << 2 | self.lane[t].slot << 4 | self.lane[t].score << 8
+
+    def _next(self, t, after):
+        """The next slot of this lane that is not empty."""
+        for i in range(1, 4):
+            n = (after + i) % 4
+            if self.rules.valid(2 * n + t):
+                return 2 * n + t
+        return 2 * after + t
+
+    def step(self, run, edge, commands, pushes, baud, learner):
+        """One clock.  commands, pushes: what the threads write to `race` and `do`, or None.  Returns which threads start again, whether the learner
+        has to begin, and whether its verdict is taken over."""
+        cmd = [c or 0 for c in commands]
+        off = any(c & self.OFF for c in cmd) or not all(run)
+        baud_now, self.baud = self.baud, self.baud if baud is None else baud
+        now = self.now
+        self.cycles += 1
+        if not self.on or off:
+            slots = [n.slot for n in self.lane]
+            if not self.on:
+                self.begun, self.first = [True, True], [self._next(t, 3) >> 1 for t in range(2)]
+                if any(c & self.ON for c in cmd) and not off:
+                    slots = [self._next(t, 3) for t in range(2)]
+                else:
+                    slots = [c >> 8 & 7 if c & self.SLOT else s for c, s in zip(cmd, slots)]
+            old = self.lane
+            self.lane = [Lane(s) for s in slots]
+            for n, o in zip(self.lane, old):
+                n.ts = o.ts
+            self.on = int(any(c & self.ON for c in cmd) and not off)
+            self.auto = int(any(c & self.ON and c & self.AUTO for c in cmd) and not off)
+            self.leader = self.learning = self.flip = 0
+            self.tried = [False, False]
+            self.locked, self.frame, self.sh = False, None, 0x1FF
+            return [False] * 2, False, False
+
+        leads = self.leads
+        works, win, out, trip = self._decide(cmd, pushes, edge)
+        # a frame that has ended, or the next byte of one
+        drained, popped = [False, False], None
+        start = fix = None
+        self.keeps = [self.frame is not None and self.src == t and (self.head["idx"] >= 4 or (self.head["idx"] == 3 and not self.div and not self.bits)) for t in range(2)]
+        if self.frame is None:
+            other = 1 - self.leader
+            pick = other if self.lane[other].drain else self.leader
+            if self.lane[pick].drain or (leads[pick] and self.lane[pick].want):
+                start = pick
+        elif self.div:
+            self.div -= 1
+        else:
+            self.div = baud_now
+            if self.bits:
+                self.sh, self.bits = self.sh >> 1 | 0x100, self.bits - 1
+            elif self.head["idx"] == 9:
+                self.frame = None
+                drained[self.src] = bool(self.head["flags"] & 2)
+            else:
+                fix = self.src if self.head["idx"] == 3 else None
+                popped = self._next_byte()
+
+        # Without its sync header nobody can receive a burst, and without a frame signal nobody knows where the words of a clocked link begin.
+        usable = learner.ok and learner.code == LC_NONE and (learner.mode != CLOCKED or FRAME in learner.role)
+        learned = self.learning and learner.done and usable and not self.locked and not any(win) and not self.lane[1].drain
+        tried, begun, first = list(self.tried), list(self.begun), list(self.first)
+        kill = [bool(out[t] or trip[t] or self.lane[t].drain or (learned and t == 1)) for t in range(2)]
+        snapshot = [(len(n.valid), n.ts, n.errs << 5 | n.merged << 4 | n.lost << 3 | t << 2 | n.drain << 1 | n.first) for t, n in enumerate(self.lane)]
+        slots = [n.slot for n in self.lane]
+        for t, n in enumerate(self.lane):
+            if popped == t:
+                n.valid.pop(0)
+                n.rp = n.rp + 1 & 31
+            if fix == t:
+                n.want = n.first = n.lost = n.merged = n.errs = 0
+            if out[t] or drained[t] or (learned and t == 1):
+                slot = self._next(t, slots[t] // 2)
+                if out[t]:
+                    tried[t] |= begun[t] and slot >> 1 == first[t]
+                    begun[t], first[t] = True, first[t] if begun[t] else slot >> 1
+                elif drained[t]:
+                    begun[t], first[t] = True, slot >> 1
+                ts = n.ts
+                self.lane[t] = Lane(7 if learned and t == 1 else slot)
+                self.lane[t].ts = ts
+                continue
+            self._report(n, cmd[t], None if trip[t] else pushes[t], leads[t], works[t], now)
+            if win[t]:
+                n.want = n.first = 1
+                n.ts, n.miss = now, 0
+            if trip[t]:
+                n.wp, n.new = n.cp, []
+                n.score = n.miss = n.idle = 0
+                n.ts, n.drain = now, 1
+            elif n.drain:
+                n.idle = 0
+            elif self.alive[t]:
+                n.idle = 0
+            else:
+                n.idle += edge
+        if fix is not None:
+            self.head["left"], self.head["stamp"], self.head["flags"] = snapshot[fix]
+        if start is not None:
+            self.src, self.frame = start, True
+            self.head |= {"idx": 0, "crc": 0}
+            self.div = self.bits = 0
+        empty = [not any(self.rules.valid(2 * n + t) for n in range(4)) for t in range(2)]
+        arm = bool(self.auto and not self.learning and not self.locked and not any(win) and all(a or b for a, b in zip(tried, empty)))
+        self.learning = int(arm or (self.learning and not self.locked and not any(win) and not learned and not (learner.done and not usable)))
+        restart = arm or learned or self.locked or any(win)    # what a slot was in the middle of does not count as a try: the lap begins with the next one
+        self.tried = [False, False] if restart else tried
+        self.begun, self.first = [False, bool(learned)] if restart else begun, [self.first[0] if restart else first[0], 3 if learned else self.first[1] if restart else first[1]]
+        if learned:
+            self._install(learner)
+        if any(win):
+            self.locked, self.leader = True, int(win[1])
+        elif any(trip):
+            self.locked = False
+        return kill, arm, learned
+
+    def _strip(self, t, c):
+        """How many bytes at the end are the CRC, if it has whole bytes.  If the end of the object was lost, the first half of the CRC may still be there."""
+        crc = self.rules.crc(self.lane[t].slot)
+        return max({0xE0: 1, 0x8408: 2}.get(crc[0], 0) - self.lane[t].cut, 0) if crc and c & self.PROOF else 0
+
+    def _decide(self, cmd, pushes, edge):
+        """(the good report counts, the lane wins, its rules have failed, it loses the lead), one of each per lane"""
+        leads = self.leads
+        self.fresh = [len(n.new) for n in self.lane]
+        self.full = [len(n.new) >= self.KEEP or bool(n.cut) for n in self.lane]      # a frame that is longer than the buffer, or one that never ends
+        self.held = [len(n.valid) + len(n.new) for n in self.lane]
+        bad = [c & self.BAD for c in cmd]
+        works = [bool(c & (self.GOOD | self.PROOF) and not b and self.fresh[t] > self._strip(t, c)) for t, (c, b) in enumerate(zip(cmd, bad))]
+        self.alive = [bool(works[t] or bad[t] or (cmd[t] & (self.GOOD | self.PROOF) and n.cut) or (pushes[t] is not None and not self.full[t])) for t, n in enumerate(self.lane)]      # the words of a lost object were good, too
+        silent = [edge and n.idle >= self.PATIENCE[(leads[t] or self.rules.mode(n.slot) == CLOCKED) and not self.full[t]] - 1 and not self.alive[t]
+                  for t, n in enumerate(self.lane)]
+        out = [not leads[t] and not n.drain and bool((bad[t] and n.miss == 3) or silent[t]) for t, n in enumerate(self.lane)]
+        # Ahead, or as good as it can be with better proof than the other one.  If both are as good while nobody leads, there must be a decision, too: lane 0.
+        a, b = self.lane
+        strong = [self.rules.mode(n.slot) == CLOCKED or self.rules.crc(n.slot) is not None for n in self.lane]
+        ahead = [x.score >= self.AHEAD and x.score >= y.score + self.LEAD_BY or x.score == 15 and strong[t] and not strong[1 - t] for t, (x, y) in enumerate(((a, b), (b, a)))]
+        may = [not leads[t] and not bad[t] and n.idle < self.PATIENCE[1] - 1 for t, n in enumerate(self.lane)]
+        win = [may[0] and (ahead[0] or (not self.locked and a.score == 15 and not ahead[1])), False]
+        win[1] = may[1] and (ahead[1] or (not self.locked and b.score == 15 and not win[0]))
+        trip = [leads[t] and bool((bad[t] and n.score < self.AHEAD) or silent[t] or win[1 - t]) for t, n in enumerate(self.lane)]
+        return works, win, out, trip
+
+    def _report(self, n, c, byte, leads, works, now):
+        """A byte that the thread has received, or what it says about the bytes since its last report."""
+        t = self.lane.index(n)
+        if byte is not None:
+            held = self.held[t]                # before a byte of the payload is taken in this clock
+            if n.cut or (self.keeps[t] and held == self.RING):
+                n.lost = n.cut = 1             # what is being sent stays; and without this byte the CRC of its object would pass for data
+            else:
+                if not self.keeps[t] and held >= self.KEEP:
+                    n.lost = 1
+                    if n.cp == n.rp:
+                        n.new.pop(0)
+                        n.cp = n.cp + 1 & 31
+                    else:
+                        n.valid.pop(0)
+                    n.rp = n.rp + 1 & 31
+                n.new.append(byte & 0xFF)
+                n.wp = n.wp + 1 & 31
+        if c & self.BAD:
+            if leads:
+                n.wp, n.new, n.cut, n.errs = n.cp, [], 0, 1
+                n.score = max(n.score - self.AHEAD, 0)
+            else:
+                n.empty()
+                n.score, n.miss = 0, n.miss + 1
+        elif c & (self.GOOD | self.PROOF):
+            if works:
+                n.valid += n.new[:len(n.new) - self._strip(t, c)]
+                n.cp = n.wp - self._strip(t, c) & 31
+                n.score = min(n.score + (4 if c & self.PROOF and self.rules.crc(n.slot) or self.rules.mode(n.slot) == CLOCKED else 1), 15)
+                if n.want:
+                    n.merged = 1
+                else:
+                    n.want, n.ts = 1, now
+            n.wp, n.new, n.cut = n.cp, [], 0
+
+    def _next_byte(self):
+        """The next byte of the frame goes into the shift register.  Returns the lane if it is one of the payload."""
+        h, lane, popped = self.head, self.lane[self.src], None
+        i = h["idx"]
+        if i == 8 and h["left"]:
+            b, popped = lane.valid[0], self.src
+            h["left"] -= 1
+        else:
+            b = (*self.SYNC, self.rules.do_id(lane.slot), lane.slot, self.rules.mode(lane.slot) << 6 | h["flags"], h["stamp"] & 0xFF, h["stamp"] >> 8,
+                 h["left"], h["crc"])[i]
+            h["idx"] += 1
+        if i >= 2:
+            c = h["crc"] ^ b
+            for _ in range(8):
+                c = c << 1 & 0xFF ^ (7 if c & 0x80 else 0)
+            h["crc"] = c
+        self.sh, self.bits = b << 1, 9
+        return popped
+
+    def _install(self, learner):
+        """The verdict of the learner becomes slot 7.  Its DO_ID stays."""
+        clocked, s = learner.mode == CLOCKED, self.rules.slots[7]
+        s[0], s[1] = learner.d, s[1] & 0xFF00 | learner.n
+        s[2] = 8 << 12 | learner.code << 10 | learner.mode << 8 | learner.read(ROLES)
+        s[3] = (self.flip and not clocked) << 15 | clocked << 13      # at the wrong edge of a clock the words are as whole: no use trying it
+        self.flip ^= 1
 
 
 class Fifo:
@@ -321,6 +630,8 @@ class Emu:
         self.oe = 0                            # uio only
         self.flags = 0
         self.learner, self.hunter = Learner(), CrcHunter()
+        self.rules = Rules()
+        self.race = Race(self.rules)
         self.s1 = self.s2 = self.s3 = 0        # synchroniser (s1, s2) and the previous value of s2
         self.cycle = 0
 
@@ -350,7 +661,7 @@ class Emu:
         f = self.rx[thread]
         return None if f.empty else f.q.popleft()
 
-    uo_out = property(lambda s: s.out & 0xFF)
+    uo_out = property(lambda s: s.out & 0xBF | s.race.tx << 6 if s.race.on else s.out & 0xFF)      # the data objects take uo6 during a race
     uio_out = property(lambda s: s.out >> 8)
     uio_oe = property(lambda s: s.oe)
 
@@ -363,8 +674,12 @@ class Emu:
         pin_writes = [None] * N_THREADS
         setf = clrf = 0
         self.bits, self.commands = [None] * N_THREADS, {}      # what `in` delivers to the CRC hunter, and what `sput` writes to the shared units
+        self.said, self.dos, self.bauds, self.rule = [None] * N_THREADS, [None] * N_THREADS, [], []
         for t in range(N_THREADS):
-            if self.run[t]:
+            if self.run[t] and not self.race.lane[t].drain:
+                self.pins = self.s2, self.s2 ^ self.s3
+                if self.race.on:
+                    self.pins = self.rules.pins(self.race.lane[t].slot, *self.pins)
                 pin_writes[t], s, c = self._thread(t)
                 setf |= s
                 clrf |= c
@@ -376,7 +691,17 @@ class Emu:
                 if pin >= 8 and oe is not None:
                     self.oe = self.oe & ~(1 << (pin - 8)) | oe << (pin - 8)
         self.flags = self.flags & ~clrf | setf
-        self.learner.step(self.s2 & 15, (self.s2 ^ self.s3) & 15, self.commands.get(LEARN))
+        slots = [n.slot for n in self.race.lane]
+        racing = self.race.on                  # then nobody changes the rules or the speed but the learner
+        kill, arm, learned = self.race.step(self.run, int((self.s2 ^ self.s3) & 15 != 0), self.said, self.dos, self.bauds[0] & 0xFF if self.bauds and not racing else None,
+                                            self.learner)
+        for t, r, v in self.rule[:1]:          # thread 0 comes first, so it wins
+            if not racing:
+                self.rules.slots[slots[t]][r - RULE_D] = v
+        for t in range(N_THREADS):
+            if self.run[t] and kill[t]:
+                self.th[t] = Thread()
+        self.learner.step(self.s2 & 15, (self.s2 ^ self.s3) & 15, 1 if arm else self.commands.get(LEARN))
         self.hunter.step(self.bits, self.commands.get(HUNT))
         self.s1, self.s2, self.s3 = (uio_in & 0xFF) << 8 | ui_in & 0xFF, self.s1, self.s2
         self.cycle += 1
@@ -384,7 +709,7 @@ class Emu:
     def _read(self, th, r):
         return {X: th.x, Y: th.y, Z: th.z, OSR: th.osr, ISR: th.isr, PER: th.per, FRAC: th.frac, CFG: th.cfg,
                 CRCL: th.crc & M16, CRCH: th.crc >> 16, POLYL: th.poly & M16, POLYH: th.poly >> 16,
-                PC: th.pc, PINS: self.s2, UO: self.uo_out, UIO: self.oe << 8 | self.uio_out}[r]
+                PC: th.pc, PINS: self.pins[0], UO: self.out & 0xFF, UIO: self.oe << 8 | self.uio_out}[r]
 
     def _write(self, th, r, v, pins):
         if r == X:
@@ -417,6 +742,11 @@ class Emu:
         # PC is handled by the caller, PINS ignores writes
 
     def _sig_read(self, th, r):
+        t = self.th.index(th)
+        if r == RACE:
+            return self.race.read(t)
+        if r >= RULE_D:
+            return self.rules.read(self.race.lane[t].slot, r)
         if r in (PLL_N, PLL_D):
             return th.pll_n if r == PLL_N else th.pll_d
         if r in (HUNT, CRCS):
@@ -434,14 +764,14 @@ class Emu:
             return w >> lo & ((1 << (hi - lo + 1)) - 1)
 
         def level(pin):
-            return self.s2 >> pin & 1
+            return self.pins[0] >> pin & 1
 
         code = th.cfg >> 11 & 3
         manch_rx = code == LC_MANCH and bool(th.cfg >> 10 & 1)
         shut = manch_rx and not th.phase       # edges do not count, and the next expiry only opens the window
 
         def edge(pin):
-            return 0 if shut else (self.s2 ^ self.s3) >> pin & 1
+            return 0 if shut else self.pins[1] >> pin & 1
 
         # the timer as it is during this clock
         per, frac = th.per, th.frac            # a new period counts from the next clock on
@@ -598,7 +928,7 @@ class Emu:
                     nxt = pc
 
         elif fmt == 4:                         # ---- signal units
-            put, imm, rd, r, b = f(27, 27), f(24, 24), f(23, 20), f(19, 16), f(15, 0)
+            put, imm, rd, r, b = f(27, 27), f(24, 24), f(23, 20), f(25, 25) << 4 | f(19, 16), f(15, 0)
             if put:
                 v = b if imm else self._read(th, b & 15)
                 if r == PLL_N:
@@ -607,6 +937,14 @@ class Emu:
                     th.pll_d = v
                 elif r in (LEARN, HUNT):
                     self.commands.setdefault(r, v)     # thread 0 comes first, so it wins
+                elif r == RACE:
+                    self.said[t] = v
+                elif r == DO:
+                    self.dos[t] = v
+                elif r == BAUD:
+                    self.bauds.append(v)
+                elif RULE_D <= r <= RULE_FRAME:
+                    self.rule.append((t, r, v))
             elif rd == PC:
                 nxt = self._sig_read(th, r) % self.depth
             else:

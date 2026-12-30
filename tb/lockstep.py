@@ -29,7 +29,22 @@ def pack_units(e):
         v = v << width | int(getattr(ln, name))
     counts = sum(ln.m[i][j] << 8 * (4 * i + j) for i in range(4) for j in range(4)) << 48 | sum(n << 8 * i for i, n in enumerate(ln.q))
     counts = counts << 24 | ln.read(ROLES) << 16 | sum(b << i for i, b in enumerate(ln.diff)) << 10 | sum(b << i for i, b in enumerate(ln.same)) << 4
-    return [t.pll_n << 33 | t.pll_d << 17 | t.pll_acc << 1 | t.pll_tick for t in th] + [v, counts, e.hunter.read(CRCS), e.hunter.read(HUNT)]
+    race = 0
+    for value, width in ((e.race.on, 1), (e.race.auto, 1), (e.race.locked, 1), (e.race.leader, 1), (e.race.learning, 1), (e.race.flip, 1), (e.race.tried[1], 1), (e.race.tried[0], 1),
+                     *((getattr(e.race.lane[t], name), width) for name, width in (("slot", 3), ("score", 4), ("miss", 2), ("idle", 8), ("drain", 1)) for t in (1, 0))):
+        race = race << width | int(value)
+    race = race << 6 | e.race.begun[1] << 5 | e.race.begun[0] << 4 | e.race.first[1] << 2 | e.race.first[0]
+    r, h, stream, rings = e.race, e.race.head, 0, 0
+    for value, width in ((r.now, 16), (r.cycles % 60, 6), (r.frame is not None, 1), (r.src, 1), (h["idx"], 4), (h["left"], 5), (h["flags"], 6), (h["stamp"], 16), (h["crc"], 8),
+                     (r.baud, 8), (r.div, 8), (r.bits, 4), (r.sh, 9)):
+        stream = stream << width | int(value)
+    for t in (1, 0):
+        n = r.lane[t]
+        assert len(n.valid) == n.cp - n.rp & 31 and len(n.new) == n.wp - n.cp & 31
+        for name, width in (("wp", 5), ("cp", 5), ("rp", 5), ("ts", 16), ("want", 1), ("first", 1), ("lost", 1), ("merged", 1), ("errs", 1), ("cut", 1)):
+            rings = rings << width | int(getattr(n, name))
+    words = sum(w << 16 * (4 * s + i) for s, slot in enumerate(e.rules.slots) for i, w in enumerate(slot))
+    return [t.pll_n << 33 | t.pll_d << 17 | t.pll_acc << 1 | t.pll_tick for t in th] + [v, counts, e.hunter.read(CRCS), e.hunter.read(HUNT), race, stream, rings, words]
 
 
 def unpack(v, fields=FIELDS):
@@ -44,7 +59,8 @@ class Lockstep:
         self.dut = dut
         self.emu = Emu()
         self.dbg = [dut.g_thr[t].u_thread.dbg for t in range(N_THREADS)]
-        self.units = [dut.g_thr[t].dbg for t in range(N_THREADS)] + [dut.u_learner.dbg, dut.u_learner.dbg_counts, dut.crcs, dut.hunt_q]
+        self.units = [dut.g_thr[t].dbg for t in range(N_THREADS)] + [dut.u_learner.dbg, dut.u_learner.dbg_counts, dut.crcs, dut.hunt_q, dut.u_race.dbg,
+                                                                    dut.u_stream.dbg, dut.u_stream.dbg_rings, dut.u_dict.mem]
         self.ui = self.uio = 0
         self.compared = 0
         self._idle()
@@ -91,7 +107,7 @@ class Lockstep:
         want = pack_units(e)
         got = [int(s.value) for s in self.units]
         if got != want:
-            names = ("time base 0", "time base 1", "learner", "matrix", "CRC hypotheses", "hunt")
+            names = ("time base 0", "time base 1", "learner", "matrix", "CRC hypotheses", "hunt", "race", "data objects", "rings", "rules")
             diff = {n: f"rtl {g:#x}, model {w:#x}" for n, g, w in zip(names, got, want) if g != w}
             if got[2] != want[2]:
                 g, w = (unpack(v[2], Learner.FIELDS) for v in (got, want))
@@ -157,6 +173,10 @@ def program(rng, depth):
     if rng.random() < 0.4:                                    # the rational time base instead of the timer
         a = rng.randrange(3, depth - 8)
         words[a:a + 3] = [0xC9000000 | rng.randrange(1, 9), 0xC9010000 | rng.randrange(1, 90), 0x81700000 | 1 << 13 | rng.getrandbits(13)]
+    for a in rng.sample(range(2, 14), 3):                     # each signal register now and then, early enough to be reached
+        put = rng.random() < .4
+        number = rng.choice((1, 2, 7, 10, 11, 16, 17, 18, 19) if put else (*range(12), *range(16, 27)))
+        words[a] = 0xC0000000 | put << 27 | (number >> 4) << 25 | (rng.getrandbits(1) << 24 if put else rng.randrange(5) << 20) | (number & 15) << 16 | rng.getrandbits(16)
     if rng.random() < 0.5:                                    # a CRC register that is not 0
         words[1] = 0x81800000 | rng.getrandbits(16)
     return words
@@ -166,12 +186,12 @@ def word(rng):
     """A random instruction.  Every bit can be anything, but the mix keeps the threads running and the timer busy."""
     r = rng.random()
     w = rng.getrandbits(32)
-    if r < 0.46:                                              # event
+    if r < 0.42:                                              # event
         w &= 0x7FFFFFFF
         if rng.random() < 0.6:
             w &= ~(7 << 28)                                   # no wait
         return w
-    if r < 0.70:                                              # ALU
+    if r < 0.66:                                              # ALU
         w = 1 << 31 | w & 0x0FFFFFFF
         k = rng.random()
         if k < 0.35:                                          # mov or add of a small constant
@@ -184,7 +204,7 @@ def word(rng):
         elif rng.random() < 0.6 and w >> 20 & 15 == 12:
             w ^= 8 << 20                                      # fewer jumps to anywhere
         return w
-    if r < 0.84:                                              # branch
+    if r < 0.80:                                              # branch
         w = 0x90000000 | w & 0x0FFFFFFF
         if rng.random() < 0.5:
             w = w & ~(0xFFF << 8) | rng.randrange(4) << 8
@@ -196,8 +216,11 @@ def word(rng):
     if r < 0.88:                                              # signal units: mostly their registers, and fractions that give many ticks
         w = 0xC0000000 | w & 0x0FFFFFFF
         if rng.random() < 0.9:
-            w = w & ~(15 << 16) | (rng.choice((0, 1, 2, 7)) if w >> 27 & 1 else rng.randrange(9)) << 16
-        if rng.random() < 0.7 and w >> 16 & 15 < 2:
+            put, number = w >> 27 & 1, rng.randrange(12) if rng.random() < 0.7 else rng.randrange(16, 27)
+            if put:
+                number = rng.choice((0, 1, 2, 7, 10, 11, 16, 17, 18, 19) if rng.random() < 0.97 else (9,))      # a race starts the threads again and again
+            w = w & ~(1 << 25 | 15 << 16) | (number & 15) << 16 | (number >> 4) << 25
+        if rng.random() < 0.7 and w >> 16 & 15 < 2 and not w >> 25 & 1:
             w = w & ~0xFFFF | rng.randrange(1, 40)
         if w >> 27 & 1 == 0 and w >> 20 & 15 == 12 and rng.random() < 0.8:
             w ^= 8 << 20
@@ -233,7 +256,8 @@ def describe(w):
     if fmt == 3:
         return [f"control wait {w >> 21 & 7}"] + [f"control bit {i}" for i in range(16) if w >> i & 1 and i != 7]
     if fmt == 4:
-        return [f"sput {w >> 16 & 15} imm {w >> 24 & 1}" if w >> 27 & 1 else f"sget {w >> 16 & 15}"]
+        n = w >> 16 & 15 | (w >> 25 & 1) << 4
+        return [f"sput {n} imm {w >> 24 & 1}" if w >> 27 & 1 else f"sget {n}"]
     return ["reserved"]
 
 

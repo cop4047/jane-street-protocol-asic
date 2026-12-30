@@ -23,7 +23,7 @@ BLOCK = 1724.16 * 710.64                       # um^2
 ROWS = 186 * 3580 * 0.48 * 3.78                # rows, sites per row, um
 
 # limits
-MAX_CELLS = 26_000                             # J2 had 20,000, before the signal units; the block is taken to have room for about 32,000
+MAX_CELLS = 31_000                             # J6 had 24,000, before the rules, the race and the data objects; the share of the rows below is what really counts
 MAX_UTILISATION = 0.60                         # of the rows: the rest is for the clock tree, hold buffers, resizing and wires
 MAX_DELAY_NS = 1000 / 60 * 0.75                # a quarter of the clock period is left for wires, setup and clock-to-output
 
@@ -31,12 +31,17 @@ AW, FAW = 6, 3                                 # as in the top level
 THREAD = {"x y z osr isr per": 96, "frac": 8, "cfg": 14, "crc, poly": 64, "pc": AW, "timer": 25, "line code": 5, "error flags": 4, "halted": 1}
 LEARNER = {"state, done": 4, "mask, levels, edges, busiest pin": 15, "matrix": 16 * 8, "equal levels": 6 * 8, "runs": 16 + 16 + 6 + 4, "kinds of runs": 4 * 8,
            "SYNC": 6, "sums": 8 + 16, "step": 4, "verdict": 2 + 2 + 2 + 1 + 6 + 6 + 8, "symbol": 8 + 16}
+RACE = {"on, learner, leader": 1 + 1 + 1 + 1 + 1 + 1 + 2, "laps": 2 * (1 + 2), "lanes: slot, score, bad words, edges, waits": 2 * (3 + 4 + 2 + 8 + 1)}
+STREAM = {"microseconds": 16 + 6, "rings": 2 * 16 * 8, "pointers": 2 * 3 * 5, "time stamps": 2 * 16, "marks": 2 * 6, "frame": 1 + 4 + 5 + 6 + 16 + 8 + 1, "UART": 8 + 8 + 4 + 9}
 FLIP_FLOPS = {                                 # module: (instances, flip-flops in each)
     "proto_imem": (2, (32 << AW) + 32),        # the words and the registered output
     "proto_thread": (2, sum(THREAD.values())),
     "proto_dpll": (3, 16 + 1),                 # one per thread, one in the learner
     "proto_learner": (1, sum(LEARNER.values())),
     "crc_hunter": (1, 2 * (5 + 8 + 15 + 16) + 16 + 4 + 1),      # two registers per polynomial, hypotheses, frames, not empty
+    "rule_dict": (1, 8 * 4 * 16),
+    "proto_race": (1, sum(RACE.values())),
+    "do_stream": (1, sum(STREAM.values())),
     "proto_fifo": (4, (8 << FAW) + 2 * (FAW + 1)),
     "proto_sync2": (1, 32),
     "proto_core": (1, 16 + 2 + 16 + 8 + 4 + 64 + 2),       # edge detector, run bits, output pins, output enables, shared flags, n and d, source of the hunter
@@ -56,7 +61,7 @@ def synthesise():
 def by_name(stat):
     """The modules without what Yosys adds to their names for the parameters."""
     def plain(name):
-        found = re.search(rf"{TOP}|proto_\w+|crc_hunter", name)
+        found = re.search(rf"{TOP}|proto_\w+|crc_hunter|rule_dict|do_stream", name)
         return found[0] if found else name
     return {plain(k): {**v, "num_cells_by_type": {plain(c): n for c, n in v["num_cells_by_type"].items()}} for k, v in stat["modules"].items()}
 

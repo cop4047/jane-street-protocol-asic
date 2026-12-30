@@ -50,7 +50,9 @@ def mutants(w):
 # One program each.  CPOL only changes operands, CPHA selects different instructions of the target.
 PROGRAMS = {"uart": ["uart"], "auto_uart": ["auto_uart"], "learn": ["learn"], "ethernet": ["ethernet"], "usb_ls": ["usb_ls"], "i2c_controller": ["i2c_controller"], "i2c_target": ["i2c_target"],
             "spi_controller": [f"spi_controller mode {m}" for m in range(4)],
-            "spi_target CPHA 0": ["spi_target mode 0", "spi_target mode 2"], "spi_target CPHA 1": ["spi_target mode 1", "spi_target mode 3"]}
+            "spi_target CPHA 0": ["spi_target mode 0", "spi_target mode 2"], "spi_target CPHA 1": ["spi_target mode 1", "spi_target mode 3"],
+            "race": ["race faults", "race hot", "race unknown", "race in turn"], "rules": ["rules"]}
+SAME = {"race"}                                # both threads run the same program: a change is made in both, or the other lane would hide it
 
 # (program, thread, address, change): why it makes no difference
 MARGIN = "a constant with some margin"
@@ -114,6 +116,15 @@ EQUIVALENT = {
     ("usb_ls", 1, 30, "blocking or not"): ROOM,
     ("usb_ls", 1, 32, "blocking or not"): ROOM,
     ("usb_ls", 1, 53, "blocking or not"): ROOM,
+    ("race", 0, 9, "immediate +1"): "5/4 of a symbol instead of 3/2: less room for jitter, but enough for that of the scenarios",
+    ("race", 0, 14, "nop"): "one bad report before anything has come: three more are needed until the rules have failed",
+    ("race", 0, 14, "without branch"): "one bad report before anything has come: three more are needed until the rules have failed",
+    ("race", 0, 16, "immediate +1"): "one bit and then the level at rest: only a header of a few ones and then zeros looks like that, and the next preamble pushes it out",
+    ("race", 0, 16, "immediate -1"): "ones and then the level at rest: only a header of ones and then zeros looks like that, and the next preamble pushes it out",
+    ("race", 0, 20, "immediate -1"): "the oldest bit of the sync header comes from the preamble in any case",
+    ("race", 0, 47, "nop"): "it runs through empty frames instead of waiting, and a good report without a word counts for nothing",
+    ("race", 0, 47, "no wait"): "it runs through empty frames instead of waiting, and a good report without a word counts for nothing",
+    ("rules", 0, 3, "immediate +1"): "a good report counts for nothing outside of a race",
     ("spi_controller", 0, 3, "immediate +1"): "1/256 clock",
     ("spi_controller", 0, 4, "blocking or not"): "n stays 0, and the program asks again",
 }
@@ -123,7 +134,7 @@ def survives(job):
     program, t, a, what = job
     for group in PROGRAMS[program]:
         for make in SCENARIOS[group].values():
-            for seed in range(2):
+            for seed in range(1 if program in SAME else 2):
                 s = make(seed)
                 if not s.words[t]:
                     continue
@@ -132,6 +143,8 @@ def survives(job):
                     continue
                 words = [list(w) for w in s.words]
                 words[t][a] = word
+                if program in SAME:
+                    words[1 - t][a] = word
                 try:
                     run_on_model(s, words)
                 except AssertionError:
@@ -145,7 +158,7 @@ def main(only=""):
         if only not in program:
             continue
         jobs += [(program, t, 0, "original") for t in range(2)]        # the control: this one has to survive
-        for t, words in enumerate(next(iter(SCENARIOS[groups[0]].values()))(0).words):
+        for t, words in enumerate(next(iter(SCENARIOS[groups[0]].values()))(0).words[:1 if program in SAME else 2]):
             for a, w in enumerate(words):
                 text[program, t, a] = isa.disasm(w)
                 jobs += [(program, t, a, what) for what, m in mutants(w) if m != w]

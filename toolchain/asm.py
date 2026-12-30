@@ -180,12 +180,14 @@ def encode(stmt, names, depth):
         if sig not in isa.SIGS:
             raise AsmError(f"'{sig}' is not a signal register")
         if mnem == "sget":
-            return isa.enc_sig(False, _reg(a, True), isa.SIGS.index(sig))
+            if sig in isa.SIG_WRITE_ONLY:
+                raise AsmError(f"signal register '{sig}' cannot be read")
+            return isa.enc_sig(False, _reg(a, True), isa.SIGS[sig])
         if sig not in isa.SIG_WRITABLE:
             raise AsmError(f"signal register '{sig}' is read-only")
         if b.lower() in isa.REGS:
-            return isa.enc_sig(True, 0, isa.SIGS.index(sig), _reg(b))
-        return isa.enc_sig(True, 0, isa.SIGS.index(sig), _int(b, names, -0x8000, 0xFFFF, "immediate") & 0xFFFF, True)
+            return isa.enc_sig(True, 0, isa.SIGS[sig], _reg(b))
+        return isa.enc_sig(True, 0, isa.SIGS[sig], _int(b, names, -0x8000, 0xFFFF, "immediate") & 0xFFFF, True)
     if mnem == "bpin":                 # bph or bpl, chosen by a constant
         p, level, target = _args(rest, 3, mnem)
         mnem, rest = "bph" if _int(level, names, 0, 1, "level") else "bpl", f"{p}, {target}"
@@ -287,7 +289,7 @@ def assemble(source, depth=DEFAULT_DEPTH, defines=None):
     """`defines` replaces the values of .equ constants: {name: number or expression}."""
     if not 1 <= depth <= MAX_DEPTH:
         raise AsmError(f"depth must be 1..{MAX_DEPTH}")
-    prog, consts, todo, thread = Program(), {**isa.CFG, **isa.SIG_BITS}, [], 0
+    prog, consts, todo, thread = Program(), {**isa.CFG, **isa.SIG_BITS}, [], [0]        # thread: those that the next instructions are for
     defines, used = {k: str(v) for k, v in (defines or {}).items()}, set()
     blocks = []                                   # open .if: [line number, this part is assembled, .else seen, enclosing part is]
 
@@ -319,7 +321,8 @@ def assemble(source, depth=DEFAULT_DEPTH, defines=None):
                 continue
             m = re.match(rf"({IDENT})\s*:", line)
             if m:
-                define(prog.labels[thread], m[1], len(prog.words[thread]))
+                for t in thread:
+                    define(prog.labels[t], m[1], len(prog.words[t]))
                 line = line[m.end():].strip()
             if not line:
                 continue
@@ -333,18 +336,19 @@ def assemble(source, depth=DEFAULT_DEPTH, defines=None):
                 define(consts, m[1], evaluate(defines.get(m[1], m[2]), consts))
                 used.add(m[1])
             elif line.startswith(".thread"):
-                m = re.fullmatch(r"\.thread ([0-9]+)", line)
-                if not m or int(m[1]) >= N_THREADS:
-                    raise AsmError(f"use: .thread 0..{N_THREADS - 1}")
-                thread = int(m[1])
+                m = re.fullmatch(r"\.thread ([0-9]+|both)", line)
+                if not m or (m[1] != "both" and int(m[1]) >= N_THREADS):
+                    raise AsmError(f"use: .thread 0..{N_THREADS - 1} or .thread both")
+                thread = list(range(N_THREADS)) if m[1] == "both" else [int(m[1])]
             elif line.startswith(".") and not line.startswith(".word "):
                 raise AsmError(f"unknown directive '{line.split()[0]}'")
             else:
-                if len(prog.words[thread]) >= depth:
-                    raise AsmError(f"thread {thread} is longer than {depth} instructions")
-                todo.append((no, thread, len(prog.words[thread]), line))
-                prog.words[thread].append(0)
-                prog.lines[thread].append(no)
+                for t in thread:
+                    if len(prog.words[t]) >= depth:
+                        raise AsmError(f"thread {t} is longer than {depth} instructions")
+                    todo.append((no, t, len(prog.words[t]), line))
+                    prog.words[t].append(0)
+                    prog.lines[t].append(no)
         except AsmError as e:
             raise AsmError(f"line {no}: {e}") from None
     if blocks:

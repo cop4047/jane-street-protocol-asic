@@ -13,8 +13,8 @@ import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
-from board import (ACK, CLK, DATA0, DATA1, IN, NAK, OUT, SETUP, Ethernet, I2cController, I2cTarget, Scenario, SpiController, SpiLoop, SpiTarget, Uart,
-                   Usb, run_on_model)
+from board import (ACK, CLK, DATA0, DATA1, IN, NAK, OUT, SETUP, Ethernet, I2cController, I2cTarget, Race, Rule, Scenario, SpiController, SpiLoop, SpiTarget,
+                   Uart, Usb, run_on_model)
 
 I2C_RISE = {400_000: 18, 1_000_000: 7}         # clocks: the longest rise times of the specification, 300 ns and 120 ns
 
@@ -43,6 +43,9 @@ class Board(Scenario):
 
     def before(self):
         return self.parts[0][0].before() if len(self.parts) == 1 else super().before()
+
+    def start_up(self):
+        return self.parts[0][0].start_up() if len(self.parts) == 1 else super().start_up()
 
     def _inputs(self, levels):
         ui, uio = self.noise[0] & ~self.own[1], self.noise[1] & ~self.own[2]
@@ -169,10 +172,39 @@ def i2c_target(rng):
                            on_demand=rng.random() < .3, **pauses(rng, .01, .01))
 
 
-THREADS = {uart: (0, 1), ethernet: (0, 1), usb: (0, 1), spi_loop: (0, 1), i2c_loop: (0, 1), spi_controller: (0,), i2c_controller: (0,), spi_target: (1,), i2c_target: (1,)}
+def race(rng):
+    """A dictionary with up to six rules on pins of their own choice, and two devices one after the other."""
+    pins = rng.sample(range(4), 3)
+
+    def at(*roles):
+        return tuple(roles[pins.index(p)] if p in pins[:len(roles)] else "-" for p in range(4))
+    bit = rng.uniform(16, 40)
+    uarts = [Rule(bit, at("data"), 1), Rule(bit * rng.uniform(1.5, 3), at("data"), 2, bits=rng.choice((7, 8))), Rule(bit * rng.uniform(3.3, 4), at("data"), 3)]
+    others = [Rule(rng.uniform(8, 30), at("clock", "data", "frame"), 4, "clocked", msb=True, clkinv=rng.random() < .3),
+              Rule(rng.uniform(8, 30), at("data", "clock", "frame"), 5, "clocked", bits=rng.choice((4, 8)), datainv=rng.random() < .3),
+              Rule(rng.uniform(6, 20), at("data"), 6, code="manchester", sync=0xD5, crc="crc16+ones+inv"),
+              Rule(rng.uniform(6, 20), at("data"), 7, code="manchester", sync=0x3A, crc="crc8", msb=True)]
+    rules, lane = {}, rng.getrandbits(1)                       # the UART rules in one lane, those that say more in the other one
+    for kind, first in (uarts, lane), (others, 1 - lane):
+        rules.update(zip(rng.sample([s for s in range(first, 8, 2) if s != 7], 3), rng.sample(kind, rng.randrange(1, 4))))
+    talks, most = [], 7
+    for slot in rng.sample(sorted(rules), 2):
+        r = rules[slot]
+        single = r.mode == "single" and not r.crc
+        n, size = (140, 1) if single else (36, rng.randrange(2, 8))
+        talks.append((slot, dict(objects=[[rng.getrandbits(r.bits) for _ in range(size)] for _ in range(n)], error=rng.uniform(-.01, .01), jitter=.3, pause=rng.choice((0, 500, 4000)),
+                                 cpol=rng.getrandbits(1))))
+        # uo6 has to be fast enough: 9 bytes more in every frame, with as many objects in it as 8 bytes have room for
+        clocks = r.clocks * (r.bits + 2 if single else 2 * r.bits * size + 12 if r.mode == "clocked" else 2 * (20 + 8 * size) + 35)
+        together = max(8 // size, 1)
+        most = min(most, int(together * clocks / (10 * (9 + together * size))))
+    return Race, dict(rules=rules, talks=talks, auto=rng.getrandbits(1), bit=min(rng.randrange(2, 8), max(most, 2)))
+
+
+THREADS = {uart: (0, 1), ethernet: (0, 1), usb: (0, 1), spi_loop: (0, 1), i2c_loop: (0, 1), spi_controller: (0,), i2c_controller: (0,), spi_target: (1,), i2c_target: (1,), race: (0, 1)}
 PINS = {ethernet: (7, 1, 0), usb: (0, 0, 3), spi_loop: (7, 15, 16), i2c_loop: (0, 0, 15), spi_controller: (7, 1, 0), i2c_controller: (0, 0, 3),
-        spi_target: (0, 14, 16), i2c_target: (0, 0, 12)}
-BOTH = [f for f, t in THREADS.items() if len(t) == 2]
+        spi_target: (0, 14, 16), i2c_target: (0, 0, 12), race: (64, 15, 0)}
+BOTH = [f for f, t in THREADS.items() if len(t) == 2 and f is not race]
 SINGLE = [[f for f, t in THREADS.items() if t == (i,)] for i in range(2)]
 
 
@@ -180,6 +212,8 @@ def draw(seed):
     """(names of the devices, text that says all about them, Board)"""
     rng = random.Random(f"board-{seed}")
     makers = [rng.choice(BOTH)] if rng.random() < .5 else [rng.choice(s) for s in SINGLE]
+    if random.Random(f"race-{seed}").random() < .04:          # a long one, so not too often
+        makers = [race]
     parts, text = [], []
     for f in makers:
         cls, d = f(rng)

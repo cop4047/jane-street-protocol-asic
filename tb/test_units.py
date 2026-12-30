@@ -1,4 +1,4 @@
-"""The signal units on proto_core: rational time base, learner and CRC hunter, all registers compared with model/emu_model.py in every clock.
+"""The signal units on proto_core: rational time base, learner, CRC hunter, race and data objects, all registers compared with model/emu_model.py in every clock.
 
 What the units have to find out is known here from signals.py and from the definitions of the CRCs, not from the model.
 """
@@ -390,3 +390,261 @@ m:      btxe l
             seen["15 frames"] += ls.emu.hunter.read(HUNT) >> 8 == 15
     dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
     assert seen["left 0"] and seen["left 3"]
+
+
+# ------------------------------------------------------------------ race and data objects
+def puppet(rng, on="RACE_ON | RACE_AUTO"):
+    """A thread that says what the test tells it to, whatever is on the pins.  A byte from the host: with bit 7 a report, without it so many bytes of data."""
+    reads = ("race", "r_cfg", "r_poly", "r_init", "r_left", "r_len", "r_shift", "r_n", "rule_d", "rule_n", "rule_line", "rule_frame")
+    return f"""
+        sput race, {on}
+        mov cfg, inpin(ui{rng.randrange(4)})
+next:   in
+        sget y, {rng.choice(reads)}
+        pull x
+        bbs x, 7, report
+data:   sput do, isr
+        add isr, isr, 0x4D
+        djnz x, data
+        jmp next
+report: sput race, x
+        jmp next"""
+
+
+# how the rules of a lane do: how often a report is good, how often the thread says anything in a clock, and the most bytes in front of a report
+TEMPERS = {"good": (1, .1, 4), "slow": (1, .015, 3), "shaky": (.85, .08, 4), "bad": (0, .15, 3), "mute": (1, 0, 0), "long": (.95, .1, 24), "hurry": (1, .5, 2), "even": (1, .1, 1)}
+
+
+def say(rng, temper):
+    """One object for the puppet, as bytes from the host."""
+    if temper == "even":
+        return [1, 0x81]
+    good, _, most = TEMPERS[temper]
+    if rng.random() < .001:
+        return [0x80 | rng.getrandbits(7)]                     # any command, also one that ends the race
+    data = [rng.randrange(1, most + 1)] if most and rng.random() < .95 else []
+    report = 0x80 | (rng.choice((1, 1, 2, 2, 3)) if rng.random() < good else rng.choice((4, 4, 5)))
+    return data + [report]
+
+
+def dictionary(rng, plain=False, valid=range(8)):
+    """Both threads write rules, sometimes the same word in the same clock.  valid: the other slots are empty."""
+    src = [f"sput baud, {rng.choice((0, 1, 1, 2, 7))}"]
+    for slot in rng.sample(range(8), 8):
+        words = [rng.choice((0, 300, rng.getrandbits(16))) * (slot in valid), rng.getrandbits(16), rng.getrandbits(16), rng.getrandbits(16)]
+        words[2] = words[2] & ~0x300 | (0 if plain else rng.choice((0, 0, 1, 2, 3))) << 8
+        words[3] = words[3] & ~0x1000 if plain else words[3] | rng.choice((0, 0x1000))
+        src += [f"sput race, RACE_SLOT | {slot} << 8"] + [f"sput {n}, {w}" for n, w in rng.sample(list(zip(("rule_d", "rule_n", "rule_line", "rule_frame"), words)), 4)]
+    return "\n".join(src + ["halt"])
+
+
+class Watch:
+    """Counts what happens in the race of the model."""
+
+    def __init__(self, race):
+        self.race, self.seen = race, Counter()
+        self.decide, self.step = race._decide, race.step
+        race._decide, race.step = self._decide, self._step
+
+    def _decide(self, cmd, pushes, edge):
+        r, seen = self.race, self.seen
+        works, win, out, trip = got = self.decide(cmd, pushes, edge)
+        for t, n in enumerate(r.lane):
+            bad = bool(cmd[t] & r.BAD)
+            seen[f"lane {t} wins{' while the other one leads' if r.locked else ''}"] += win[t]
+            seen[f"lane {t} loses the lead: {'bad words' if bad else 'the other one is better' if win[1 - t] else 'silence'}"] += trip[t]
+            seen[f"lane {t} out: {'bad words' if bad else 'silence'}"] += out[t]
+            seen["too silent to win"] += not r.locked and n.idle >= 63 and n.score >= 8 and n.score >= r.lane[1 - t].score + 4
+            seen[f"both good, lane {t} wins with 15"] += win[t] and r.lane[1 - t].score >= 12
+            other = r.lane[1 - t]
+            seen[f"lane {t} says after 64 edges that lost bytes were good"] += r.leads[t] and n.cut and not n.new and n.idle >= 64 and cmd[t] & 7 in (1, 2, 3)
+            seen[f"lane {t}: a bad word instead of the win"] += bad and not r.leads[t] and n.score >= 8 and n.score >= other.score + 4
+            seen["lane 1 wins with 15 against 15, by its proof"] += t == 1 and win[t] and n.score == other.score == 15
+            held = len(n.valid) + len(n.new)
+            if works[t]:
+                seen[f"strip {r._strip(t, cmd[t])}"] += 1
+                seen["merged"] += n.want
+                seen["CRC not stripped, bytes are missing"] += n.cut and bool(cmd[t] & r.PROOF)
+            if pushes[t] is not None and not n.drain:
+                seen["a byte is lost during a frame"] += r.keeps[t] and held == 16
+                seen["the oldest byte is dropped" + ("" if n.valid else ", nothing was confirmed") + (" by a leader" if r.leads[t] else "")] += not r.keeps[t] and held >= 14
+        seen["both lose or have lost"] += all(n.drain for n in r.lane)
+        seen["waits for the frame of the other lane"] += any(win) and any(n.drain for n in r.lane)
+        return got
+
+    def _step(self, run, edge, commands, pushes, baud, learner):
+        r, on, sending = self.race, self.race.on, self.race.frame is not None
+        asked = r.learning and learner.done
+        for t, n in enumerate(r.lane):
+            self.seen[f"a verdict while lane {t} waits"] += asked and n.drain
+        kill, arm, learned = self.step(run, edge, commands, pushes, baud, learner)
+        self.seen["on"] += r.on and not on
+        self.seen["off" + (" during a frame" if sending else "") + ("" if all(run) else ", a thread was stopped")] += on and not r.on
+        self.seen["learner armed"] += arm
+        self.seen["a verdict is refused"] += asked and r.on and not r.learning and not r.locked and not learned
+        self.seen["learned: " + ("clocked" if learner.mode == 1 else "not clocked") + (", second try" if not r.flip else "")] += learned
+        return kill, arm, learned
+
+
+@cocotb.test()
+async def test_race_soak(dut):
+    """Both threads say anything about anything: every way through the race, and frames that begin and end at any time."""
+    rng = random.Random(f"race-{SHARD}")
+    seen = Counter()
+    want = [f"lane {t} {what}" for t in range(2) for what in ("wins", "wins while the other one leads", "loses the lead: bad words", "loses the lead: the other one is better",
+                                                             "loses the lead: silence", "out: bad words", "out: silence")]
+    want += [f"strip {i}" for i in range(3)] + ["too silent to win", "both good, lane 0 wins with 15", "merged", "CRC not stripped, bytes are missing", "a byte is lost during a frame", "the oldest byte is dropped", "the oldest byte is dropped by a leader",
+             "the oldest byte is dropped, nothing was confirmed", "waits for the frame of the other lane", "off during a frame", "off", "learner armed", "learned: clocked", "learned: not clocked",
+             "learned: not clocked, second try", "learned: clocked, second try"]
+    ls = await begin(dut)
+    watch = Watch(ls.emu.race)
+    while ls.compared < CLOCKS or (ls.compared < 10 * CLOCKS and not all(watch.seen[k] for k in want)):
+        goal = rng.choice([k for k in want if not watch.seen[k]] or want)      # what this round shall bring
+        lost = "learn" in goal                                   # nothing fits, so the learner is asked
+        mute = int(goal[5]) if "silence" in goal else None       # this lane falls silent in the middle
+        both = goal.startswith("both")                           # no lane is ever better than the other one
+        await ls.clock(run=0)
+        for t in range(2):
+            await ls.load(t, asm.assemble(dictionary(rng, both)).words[0])
+        await ls.clock(run=rng.choice((1, 3)))
+        while not all(ls.emu.th[t].halted for t in range(2) if ls.emu.run[t]):
+            await ls.clock()
+        await ls.clock(run=0)
+        src = [puppet(rng, "RACE_ON | RACE_AUTO" if lost else rng.choice(("RACE_ON | RACE_AUTO", "RACE_ON", "0"))) for _ in range(2)]
+        for t in range(2):
+            await ls.load(t, asm.assemble(src[t]).words[0])
+        await ls.clock(run=3)
+        kinds = ("spi",) if ": clocked" in goal else ("uart", "rs485", "redundant")
+        wave = Board(rng.choice(kinds) if lost else rng.choice(list(KINDS)), rng.uniform(4, 6), rng.random(), .3).waveform()
+        a, queue, temper = rng.randrange(len(wave) // 3), [[], []], ["bad"] * 2 if lost else [rng.choice(("good", "hurry", "shaky"))] * 2
+        if "out: silence" in goal:
+            temper[mute] = "mute"
+        for c, level in enumerate((wave[a:] + wave * 4)[:9000 if lost else 4000]):
+            for t in range(2):
+                if goal == "too silent to win":
+                    if c == 1000:
+                        mute = 1 - ls.emu.race.leader
+                    temper[t] = "even" if c < 1000 else "mute" if t == mute else "even" if c < 2000 else "bad"
+                elif "silence" in goal and c > 1000:
+                    temper[t] = "mute" if t == mute else "bad"
+                elif both:
+                    temper[t] = "even"
+                elif rng.random() < (.0005 if temper[t] == "mute" else .002):
+                    temper[t] = "bad" if lost else rng.choice(list(TEMPERS))
+                if len(queue[t]) < 4 and rng.random() < TEMPERS[temper[t]][1]:
+                    queue[t] += say(rng, temper[t])
+            t = rng.getrandbits(1)
+            h = {"thr": t, "push": queue[t].pop(0)} if queue[t] and not ls.emu.tx[t].full else {}
+            if rng.random() < .0002:
+                h["run"] = rng.choice((0, 1, 2, 3))
+            await ls.clock(ui=level | rng.getrandbits(4) << 4, **h)
+            if ls.emu.run != [True, True]:
+                break
+        if rng.random() < .8:                                    # a program ends the race
+            t = rng.getrandbits(1)
+            while ls.emu.tx[t].full and ls.emu.run[t]:
+                await ls.clock()
+            await ls.clock(thr=t, push=0x90)
+            for _ in range(200):
+                await ls.clock()
+    seen = watch.seen
+    dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(seen.items()))}")
+    missing = [k for k in want if not seen[k]]
+    assert not missing, f"not exercised: {missing}"
+
+
+@cocotb.test()
+async def test_race_corners(dut):
+    """What the soak meets too rarely: reports in every clock and in the same clock from both lanes, lanes with one slot or none, commands that begin a race
+    with only half of what the other thread says, and verdicts that are refused or have to wait."""
+    rng = random.Random(f"corners-{SHARD}")
+    ls = await begin(dut)
+    watch = Watch(ls.emu.race)
+    want = [f"lane {t}: a bad word instead of the win" for t in range(2)] + ["lane 1 wins with 15 against 15, by its proof", "both good, lane 0 wins with 15",
+                                                                             *(f"a verdict while lane {t} waits" for t in range(2)), "a verdict is refused",
+                                                                             *(f"lane {t} says after 64 edges that lost bytes were good" for t in range(2)), "learned: not clocked"]
+
+    async def rules(valid, slots, plain=False, more=""):
+        """Fills the dictionary, and says which slots the lanes have before the race."""
+        await ls.clock(run=0)
+        for t in range(2):
+            await ls.load(t, asm.assemble(dictionary(rng, plain, valid)[:-4] + more + "halt" if t == 0 else "halt").words[0])
+        await ls.clock(run=3)
+        while not ls.emu.th[0].halted:
+            await ls.clock()
+        await ls.clock(run=0)
+        return [f"sput race, RACE_SLOT | {s} << 8" for s in slots]
+
+    def objects(what):
+        """Data and reports, one instruction each."""
+        lines = {"good": ("sput do, x", "sput race, RACE_GOOD"), "proof": ("sput do, x", "sput do, y", "sput race, RACE_PROOF"), "bad": ("sput race, RACE_BAD",), "nop": ("nop",)}
+        return [line for w in what for line in lines[w]]
+
+    single = [((2 * n + t,), True) for n in range(4) for t in range(2)]
+    for k in range(40):
+        valid, auto = single[k] if k < len(single) else (rng.sample(range(8), rng.randrange(1, 9)), rng.random() < .5)
+        even = k >= 24                                           # nobody is better for long
+        proof = even and k % 4 == 3                              # only lane 1 has rules with a CRC
+        first = await rules(range(8) if proof else valid, (2 * rng.randrange(4), 2 * rng.randrange(4) + 1), even and k & 1,
+                            "sput race, RACE_SLOT | 1 << 8\nsput rule_d, 300\nsput rule_frame, 0x1000\n" if proof else "")
+        what = ["good"] * 28 if even else rng.choices(("good", "proof", "bad", "nop"), (12, 3, 1, 1), k=18)
+        for t in range(2):
+            mine = list(what)
+            if not even:
+                mine[8:9] = ["bad"] * rng.getrandbits(1)
+                mine[rng.randrange(17)] = rng.choice(("bad", "nop"))
+            if k in range(8, 12):                                # the word behind the one that is enough, 2 or 8, is bad
+                mine = ["good"] * 2 + ["bad"] + ["good"] * 8 + ["bad"] if t == k & 1 else ["nop", "bad"] * 3
+            on = "sput race, RACE_ON | RACE_AUTO" if auto and k < len(single) or even else f"sput race, {rng.choice(('RACE_ON', 'RACE_ON | RACE_AUTO', 'RACE_AUTO', '0'))}"
+            src = first[t:t + 1] + ["nop"] * (0 if even else rng.randrange(2)) + [on] + ["nop"] * 2 + objects(mine)
+            await ls.load(t, asm.assemble("\n".join(src[:62] + ["sput race, RACE_ON", "l: jmp 2"])).words[0])
+        await ls.clock(run=3)
+        for c in range(260):
+            await ls.clock(ui=(c // 5 & 1) * rng.randrange(16))
+    # The learner answers while the last frame of a lane is still on the line, or nobody can use the answer.  Last: a leader for whose bytes there is no space.
+    for lane, kind in [(0, "uart"), (1, "uart"), (None, "usb"), (1, "usb"), (None, "uart"), (0, "no space"), (1, "no space")]:
+        await rules((), (0, 1))
+        await ls.load(0, asm.assemble("sput baud, 24\nhalt").words[0])
+        await ls.clock(run=3)
+        for _ in range(9):
+            await ls.clock()
+        await ls.clock(run=0)
+        for t in range(2):
+            await ls.load(t, asm.assemble(puppet(rng)).words[0])
+        await ls.clock(run=3)
+        if kind == "no space":
+            say = {**{20 * i + j: b for i in range(8) for j, b in ((0, 1), (9, 0x81))}, **{1200 + 20 * i + j: b for i in range(12) for j, b in ((0, 1), (9, 0x81))}, 1500: 1, 1900: 0x81}
+            for c in range(2100):
+                await ls.clock(ui=(c > 1500 and c // 5 & 1) << lane, **({"thr": lane, "push": say[c]} if c in say else {}))
+            assert ls.emu.race.leads[lane], "it has only lost some bytes"
+            continue
+        queue = [] if lane is None else [1, 0x81] * 13 + [0x84] * 2
+        wave = Board(kind, 6 if kind == "usb" else 4.4, rng.random(), .3).waveform()
+        for level in (wave * 3)[:7500]:
+            h = {"thr": lane, "push": queue.pop(0)} if queue and not ls.emu.tx[lane].full else {}
+            await ls.clock(ui=level | rng.getrandbits(4) << 4, **h)
+    dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(watch.seen.items()))}")
+    missing = [k for k in want if not watch.seen[k]]
+    assert not missing, f"not exercised: {missing}"
+
+
+@cocotb.test()
+async def test_a_reset_in_the_middle_of_a_race(dut):
+    """A reset during a frame leaves nothing behind: the dictionary is empty, the line is at rest."""
+    rng = random.Random(f"race-reset-{SHARD}")
+    for _ in range(6):
+        ls = await begin(dut, dictionary(rng), dictionary(rng))
+        await ls.clock(run=3)
+        for _ in range(60):
+            await ls.clock()
+        await ls.clock(run=0)
+        for t in range(2):
+            await ls.load(t, asm.assemble(puppet(rng)).words[0])
+        await ls.clock(run=3)
+        for c in range(rng.randrange(200, 900)):
+            await ls.clock(ui=c // 3 & 1 | (c // 6 & 1) << 1, thr=c >> 2 & 1, push=0x83 if c & 8 else 2)
+        assert ls.emu.race.on
+        ls = await begin(dut)
+        assert not int(dut.u_dict.mem.value) and not int(dut.uo_out.value)
+        for _ in range(30):
+            await ls.clock()

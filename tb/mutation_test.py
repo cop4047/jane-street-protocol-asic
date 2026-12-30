@@ -36,13 +36,18 @@ def units(*names):
 
 LEARNER, HUNTER = units("corner_values", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
 DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once")
+RACE = units("race_soak", "race_corners", "a_reset_in_the_middle_of_a_race")
+TALKS = [("protocols", f"test_race_{t}", "1") for t in ("faults_1", "unknown_2", "hot_1")]
 PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
 TESTS = {
     "proto_thread.sv": CORE,
     "proto_learner.sv": LEARNER + SHARED,
     "crc_hunter.sv": HUNTER + SHARED,
+    "rule_dict.sv": RACE + TALKS + CORE,
+    "proto_race.sv": RACE + TALKS,
+    "do_stream.sv": RACE + TALKS,
     "proto_dpll.sv": DPLL + LEARNER + CORE,
-    "proto_core.sv": CORE + SHARED + HUNTER + LEARNER + DPLL + PINS,
+    "proto_core.sv": CORE + RACE + TALKS + SHARED + HUNTER + LEARNER + DPLL + PINS,
     "proto_fifo.sv": CORE + PINS,
     "proto_imem.sv": CORE + PINS,
     "proto_sync2.sv": CORE + PINS,
@@ -60,7 +65,18 @@ COPY = "it copies the pins in every clock, also while nobody has begun to measur
 IDLE = "the learner is idle after a reset, which sets this to 0 in the next clock"
 NO_HYPOTHESIS = "after a reset no hypothesis is left, and the command that brings them back sets the registers"
 CLEARED = "its user holds it at 0 with `clr` after a reset: the thread is stopped, the learner is idle"
+NO_RACE = "as long as no race is on, every clock sets it, and nobody looks at it"
+MODULO = "the same number modulo its width"
 EQUIVALENT = {
+    ("proto_race.sv", "{score[l], miss[l], idle[l], drain[l]} <= ['0"): NO_RACE,
+    ("proto_race.sv", "[{score[l], miss[l], idle[l], drain[l]} <= '0"): NO_RACE,
+    ("proto_race.sv", "{begun[l], first[l]} <= ['0"): NO_RACE,
+    ("proto_race.sv", "[{begun[l], first[l]} <= '0"): NO_RACE,
+    ("proto_race.sv", "n2 = cur[+ -> -]2'd2"): MODULO,
+    ("proto_race.sv", "score[l][- -> +]AHEAD"): MODULO,
+    ("do_stream.sv", "errs[l], cut[l]} <= ['0 -> '1]; (1 of 2)"): NO_RACE,
+    ("do_stream.sv", "errs[l], cut[l]} <= '0; -> ;] (1 of 2)"): NO_RACE,
+    ("do_stream.sv", "[sh <= '1; -> ;] (1 of 2)"): NO_RACE,
     ("proto_learner.sv", "if (!rst_n) f <= ["): COPY,
     ("proto_learner.sv", "if (!rst_n) [f <="): COPY,
     ("proto_learner.sv", "u <= ['0"): IDLE,

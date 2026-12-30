@@ -1,6 +1,7 @@
 # cocotb testbenches (Icarus Verilog), run under Linux or WSL2 from this directory:
 #   make                 every RTL test; `make -j8` runs the parts side by side
 #   make core            proto_core against model/emu_model.py, every register in every clock
+#   make units           the signal units: time base, learner and CRC hunter, compared in the same way
 #   make protocols       the programs of examples/ with devices on the pins, the RTL compared with the model in every clock
 #   make mutate          changes every instruction of examples/ and expects a failure (model only)
 #   make top             the Tiny Tapeout top level through its pins only
@@ -16,19 +17,24 @@ SHELL       := /bin/bash
 ROOT        := $(abspath $(CURDIR)/..)
 CORE_SHARDS ?= 8
 CORE_PROGRAMS ?= 120
-RTL := $(addprefix $(ROOT)/src/,proto_sync2.sv proto_rst_sync.sv proto_fifo.sv proto_imem.sv proto_thread.sv proto_core.sv \
-         proto_host_spi.sv tt_um_cop4047_proto_emu.v)
+RTL := $(addprefix $(ROOT)/src/,proto_sync2.sv proto_rst_sync.sv proto_fifo.sv proto_imem.sv proto_dpll.sv proto_learner.sv crc_hunter.sv \
+         proto_thread.sv proto_core.sv proto_host_spi.sv tt_um_cop4047_proto_emu.v)
 SHARDS := $(addprefix core-,$(shell seq 1 $(CORE_SHARDS)))
 RUN     = cd $(ROOT)/tb && python3 run.py
 export CORE_PROGRAMS
 
-.PHONY: all core protocols random fuzz mutate mutate-rtl area top gates lint directed $(SHARDS)
-all: lint core protocols random top
+.PHONY: all core units protocols random fuzz mutate mutate-rtl area top gates lint directed $(SHARDS)
+all: lint core units protocols random top
 core: directed $(SHARDS)
 directed:
 	$(RUN) core 'directed.*' 0
 $(SHARDS): core-%:
 	$(RUN) core random_programs $*
+UNIT_SHARDS ?= 2
+UNIT_TESTS  := $(shell sed -n 's/^async def test_\(.*\)(dut):/\1/p' $(ROOT)/tb/test_units.py)
+units: $(foreach s,$(shell seq 1 $(UNIT_SHARDS)),$(addsuffix .$(s),$(addprefix units-,$(UNIT_TESTS))))
+units-%:
+	$(RUN) units test_$(basename $*) $(subst .,,$(suffix $*))
 # PROTOCOL_SEEDS="0 1 2"   the scenarios have random data, pauses and delays
 PROTOCOL_SEEDS ?= 0
 PROTOCOLS := $(shell cd $(ROOT)/tb && python3 board.py)

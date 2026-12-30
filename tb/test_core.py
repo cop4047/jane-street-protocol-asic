@@ -8,7 +8,7 @@ from lockstep import Lockstep, describe, new_rng, program
 import asm
 
 SHARD = int(os.environ.get("SHARD", "0"))
-PROGRAMS = int(os.environ.get("CORE_PROGRAMS", "80"))
+PROGRAMS = int(os.environ.get("CORE_PROGRAMS", "120"))
 
 UART_LOOP = """
         .thread 0
@@ -195,7 +195,9 @@ async def test_random_programs(dut):
                     seen[f"code {code} {'out' if sends else 'in'} phase {int(th.phase)}"] += 1
                     seen["sixth one"] += code == 3 and th.ones == 5
                 seen[f"window {int(th.phase)}"] += code == 2 and resync
+                seen["window of the rational time base"] += code == 2 and resync and th.cfg >> 13 & 1 and th.pll_tick
                 seen["stufferr"] += th.stufferr
+                seen["tick of the rational time base"] += th.pll_tick and th.cfg >> 13 & 1 and not th.halted
             seen["host full"] += "push" in h and ls.emu.tx[h["thr"]].full
             seen["host empty"] += "pop" in h and ls.emu.rx[h["thr"]].empty
             await ls.clock(ui=ui, uio=uio, **h)
@@ -213,6 +215,7 @@ async def test_random_programs(dut):
             + [f"fifo push {p} nb {n} high {h}" for p in range(2) for n in range(2) for h in range(2)]
             + [f"control wait {i}" for i in range(8)] + [f"control bit {i}" for i in range(16) if i != 7]
             + [f"code {c} {way} phase 0" for c in range(4) for way in ("out", "in")] + [f"code {c} phase 1" for c in ("2 out", "3 out", "3 in")]
+            + [f"sget {i}" for i in range(9)] + [f"sput {i} imm {k}" for i in (0, 1, 2, 7) for k in range(2)] + ["tick of the rational time base", "window of the rational time base"]
             + ["sixth one", "window 0", "window 1", "stufferr"]
             + ["overrun", "rxovf", "halted", "illegal", "host full", "host empty", "reserved"])
     missing = [k for k in want if seen[k] < 3]

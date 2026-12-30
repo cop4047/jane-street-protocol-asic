@@ -156,8 +156,9 @@ def uart_wave(frames, bit, start):
     return ev, t
 
 
-def uart_decode(line, bit):
-    """Bytes and start times of a recorded line.  Every edge has to be within one clock of its place, counted from the start bit."""
+def uart_decode(line, bit, drift=0.0):
+    """Bytes and start times of a recorded line.  Every edge has to be within one clock of its place, counted from the start bit, and a little more
+    if the rate may be off by `drift`."""
     got, starts, t = [], [], 0
     changes = [i for i in range(1, len(line)) if line[i] != line[i - 1]]
     while 0 in line[t:]:
@@ -167,7 +168,7 @@ def uart_decode(line, bit):
         for c in changes:
             if t <= c < t + 9.5 * bit:
                 k = round((c - t) / bit)
-                assert abs(c - t - k * bit) <= 1, f"edge {c - t} clocks after the start bit, bit time {bit}"
+                assert abs(c - t - k * bit) <= 1 + drift * k * bit, f"edge {c - t} clocks after the start bit, bit time {bit}"
         s = [line[int(t + (i + .5) * bit)] for i in range(10)]
         assert s[9] == 1, "stop bit"
         got.append(sum(b << i for i, b in enumerate(s[1:9])))
@@ -234,6 +235,197 @@ class Uart(Scenario):
         want = self.expected[:8] if self.overflow else self.expected
         assert self.from_chip[1] == want, (self.from_chip[1], want)
         assert e.th[1].rxovf == (len(want) < len(self.expected))
+
+
+class AutoUart(Scenario):
+    """examples/auto_uart.s: the other side sends with one rate after the other and never says which.  Every part has bytes to learn from, a pause, a
+    glitch, and bytes that have to arrive; then the chip sends, and its bits have to last as long as those of the other side.
+    junk: at first there is a Manchester signal on the line.  deaf: the host does not listen until the FIFO has overflowed."""
+    limit = 400_000
+    LISTEN = 10                                # bytes at the end of a part
+
+    def __init__(self, bits, seed=0, n=75, dense=False, junk=False, deaf=False, **kw):
+        super().__init__([("auto_uart.s", {})], seed, **kw)
+        rng, t = self.rng, 40.0
+        self.parts, wave, level = [], [], 1
+        for _ in range(500 * junk):            # half bits of 14 clocks
+            level ^= 1
+            wave.append((t, level))
+            t += 14 * rng.choice((1, 2)) if level else 14
+        self.junk = t if junk else 0
+        wave.append((t, 1))
+        for before, bit in zip((0,) + bits, bits):         # it may take 20 bytes of the old rate until a stop bit is wrong
+            t += 12 * bit
+            learn = [(rng.getrandbits(8), 1, 0 if dense else rng.choice((0, 0, rng.random() * 3))) for _ in range(n + int(20 * before / bit))]
+            if junk and not before:            # what it learns from both signals is wrong, which it can notice only after a pause
+                learn += [(0x5A, 1, 14)] + learn
+            if deaf:                           # it receives after the first pause, and the FIFO has room for eight
+                learn += [(0x5A, 1, 14)] + [(rng.getrandbits(8), 1, 0) for _ in range(12)]
+            keep = [rng.getrandbits(8) for _ in range(self.LISTEN)]
+            ev, t = uart_wave(learn, bit, t)
+            wave += ev
+            pause = t
+            ev, t = uart_wave([("glitch", .3, 1.5)] + [(b, 1, rng.choice((0, 1.3))) for b in keep], bit, t + 14 * bit)
+            wave += ev
+            answer = [rng.getrandbits(8) for _ in range(4)]
+            self.parts.append({"bit": bit, "keep": keep, "say": t + 2 * bit, "answer": answer, "end": t + 60 * bit, "pause": pause})
+            t += 60 * bit
+        self.wave, self.end, self.rx, self.line, self.deaf = deque(wave), t, 1, [], deaf
+
+    def wires(self, uo, uio, oe):
+        self.line.append(uo & 1)
+        assert self.c >= self.junk or not self.flags & 2, "a Manchester signal is no UART"
+        while self.wave and self.wave[0][0] < self.c + 1:
+            self.rx = self.wave.popleft()[1]
+        for p in self.parts:
+            if self.c >= p["say"] and "got" not in p:
+                p["got"], p["flags"] = list(self.from_chip[1]), self.flags
+                self.to_chip[0].extend(p["answer"])
+        return self.rx, 0xFF
+
+    def host(self, e):
+        self.pop_rate = 0.0 if self.deaf and self.c < self.parts[0]["pause"] else 1.0
+        return super().host(e)
+
+    def finished(self):
+        return self.c > self.end
+
+    def check(self, e):
+        for p in self.parts:
+            assert p["flags"] & 2, "the rate is not known"
+            assert p["got"][-self.LISTEN:] == p["keep"], (p["got"], p["keep"])
+            a, b = int(p["say"]), int(p["end"])
+            got, starts = uart_decode(self.line[a:b], p["bit"], .012)      # pauses of any length between the bytes make the measured rate up to 1 % wrong
+            assert got == p["answer"], (got, p["answer"])
+            assert starts[0] < 6 * p["bit"] and starts[-1] - starts[0] < 30.5 * p["bit"], "the chip has to answer at once and without gaps"
+        assert e.th[1].rxovf == self.deaf, "did the FIFO overflow?"
+
+
+class AutoUartRaces(Scenario):
+    """examples/auto_uart.s when things happen in the same few clocks.  In every round the other side sends until its rate is known.  It begins its next byte
+    just when the chip has seen enough of a quiet line, a clock earlier or later: that byte may be lost, but nothing wrong may arrive.  At the end of
+    the round a stop bit is missing, the chip starts to learn again, and just then the host has a byte to send."""
+    limit = 200_000
+
+    def __init__(self, seed=0, rounds=9, bits=(20, 27.3)):
+        super().__init__([("auto_uart.s", {})], seed)
+        with open(os.path.join(ROOT, "examples", "auto_uart.s"), encoding="utf-8") as f:
+            self.at = asm.assemble(f.read()).labels[1]
+        self.rounds, self.bits = rounds, bits
+        self.to_chip[0].append(0x69)           # nothing can be sent yet: the byte has to wait for the first rate
+        self.n, self.step, self.todo, self.t = 0, "train", deque(), 40.0
+        self.level, self.line, self.sent, self.seen, self.push_at = 1, [], [], 0, None
+
+    bit = property(lambda s: s.bits[s.n % 2])
+
+    def send(self, b, stop=1, idle=0):
+        for v in [0] + [b >> i & 1 for i in range(8)] + [stop]:
+            self.todo.append((v, self.bit))
+        self.todo.append((1, idle * self.bit))
+
+    def observe(self, e):
+        super().observe(e)
+        self.pc, self.x, self.busy = e.th[1].pc, e.th[1].x, e.learner.state != 0
+        if self.step == "wait" and self.pc == self.at["quiet"] + 1 + (self.n % 3 > 0) and self.x == 1 and self.level == 1:
+            self.fall = self.c + (self.n % 3 == 2)             # seen by the chip two clocks later
+            self.step = "race"
+        if self.step == "break" and self.pc == self.at["check"] and len(self.todo) < 2:
+            self.push_at = self.c + self.n * 4 // self.rounds  # the byte for the host's FIFO: visible one clock later
+            self.step = "relearn"
+
+    def wires(self, uo, uio, oe):
+        self.line.append(uo & 1)
+        if self.step == "race" and self.c == self.fall:
+            self.t = self.c
+            self.send(0x55, idle=14)
+            self.keep = [self.rng.getrandbits(8) for _ in range(3)]
+            for b in self.keep:
+                self.send(b)
+            self.todo.append((1, 3 * self.bit))
+            self.step = "keep"
+        while self.t < self.c + 1:
+            if not self.todo:
+                self.next()
+                if not self.todo:
+                    self.t, self.level = self.c + 1, 1
+                    break
+            self.level, length = self.todo.popleft()
+            self.t += length
+        return self.level, 0xFF
+
+    def next(self):
+        """The other side has nothing more to send: what comes now?"""
+        if self.step == "train":
+            if self.flags & 2 and not self.busy and self.n == self.seen:
+                self.step, self.seen = "wait", self.n + 1
+                self.from_chip[1].clear()
+            else:
+                self.send(self.rng.getrandbits(8))
+        elif self.step == "keep":
+            got = self.from_chip[1]
+            assert got in (self.keep, [0x55] + self.keep), (self.n, got, self.keep)
+            assert self.flags & 2, "it has begun to learn again without a reason"
+            if self.n + 1 == self.rounds:
+                self.to_chip[0].append(0xA6)
+                self.end, self.step = self.c + 25 * self.bit, "end"
+            else:
+                self.send(0x00, stop=0)
+                self.step = "break"
+        elif self.step == "relearn" and not self.flags & 2:
+            self.n += 1
+            self.step = "train"
+
+    def host(self, e):
+        if self.push_at is not None and self.c >= self.push_at:
+            self.push_at = None
+            self.sent.append(self.c)
+            return {"thr": 0, "push": 0x3C}
+        return super().host(e)
+
+    def finished(self):
+        return self.step == "end" and self.c > self.end
+
+    def check(self, e):
+        assert e.tx[0].empty, "the sender has stopped"
+        got, _ = uart_decode(self.line[int(self.end - 25 * self.bit):], self.bit, .012)
+        assert got == [0xA6], got
+
+
+class Learn(Scenario):
+    """examples/learn.s and one of the signals of signals.py."""
+    limit = 2_000_000
+
+    def __init__(self, kind, unit, seed=0, jitter=.3, stop_at=None, twice=False, **kw):
+        from signals import Board
+        super().__init__([("learn.s", {})], seed, **kw)
+        self.board = Board(kind, unit, seed, jitter)
+        self.wave, self.stop_at, self.twice, self.pop_at = self.board.waveform(), stop_at, twice, None
+        self.pop_rate = 0.0 if twice else self.pop_rate
+        self.to_chip[0].append(1 + 16 * self.rng.choice((0, 15, sum(1 << p for p in self.board.pins))))
+
+    def wires(self, uo, uio, oe):
+        if self.c == self.stop_at:
+            self.to_chip[0].append(2)
+        return self.wave[self.c % len(self.wave)] | self.rng.getrandbits(4) << 4, self.rng.getrandbits(8)
+
+    def host(self, e):
+        """If there are two orders, the second one comes when the first answer has filled the FIFO, and nobody listens before the second one is ready."""
+        if self.twice and e.rx[0].full and self.pop_at is None:
+            self.to_chip[0].append(1)
+            self.pop_at = self.c + 20
+        if self.pop_at and self.c > self.pop_at and e.learner.done:
+            self.pop_rate = .05
+        return super().host(e)
+
+    def finished(self):
+        return len(self.from_chip[0]) == 8 * (1 + self.twice)
+
+    def check(self, e):
+        assert not e.oe | e.out, "it only listens"
+        for i in range(0, len(self.from_chip[0]), 8):
+            lo, hi, roles, p_lo, p_hi, n, d_lo, d_hi = self.from_chip[0][i:i + 8]
+            bad = self.board.problems(lo | hi << 8, roles, p_lo | p_hi << 8, n, d_lo | d_hi << 8)
+            assert not bad, (self.board.kind, self.board.unit, bad)
 
 
 # ================================================================== SPI
@@ -1306,6 +1498,26 @@ SCENARIOS = {
         "2 Mbaud, slow host": lambda s: Uart(2_000_000, n=12, seed=s, push_rate=.004, pop_rate=.02),
         "3 Mbaud, host does not listen": lambda s: Uart(3_000_000, n=12, seed=s, overflow=True),
         "2.5 Mbaud, a byte in every clock of a bit": lambda s: Uart(2_500_000, n=30, seed=s, every=401),      # 401 and the 24 clocks of a bit have no common factor
+    },
+    "auto_uart": {
+        "3 Mbaud, then 1.7 Mbaud": lambda s: AutoUart((20, 35.3), seed=s),
+        "460800 baud, the host does not listen": lambda s: AutoUart((CLK / 460_800,), deaf=True, seed=s),
+        "one rate after the other": lambda s: AutoUart((26.04, 17.1, 61.7, 12.3), seed=s),
+        "without pauses, Manchester before": lambda s: AutoUart((23.7, 31.2), dense=True, junk=True, seed=s),
+        "everything in the same few clocks": lambda s: AutoUartRaces(seed=s),
+    },
+    "learn": {
+        "UART": lambda s: Learn("uart", 17.3, seed=s),
+        "RS-485 pair": lambda s: Learn("rs485", 6.7, seed=s),
+        "the same signal twice": lambda s: Learn("redundant", 8.1, seed=s),
+        "SPI": lambda s: Learn("spi", 6.2, seed=s),
+        "I2C": lambda s: Learn("i2c", 20.4, seed=s),
+        "USB": lambda s: Learn("usb", 40, seed=s),
+        "Ethernet": lambda s: Learn("manchester", 3, seed=s),
+        "CAN": lambda s: Learn("can", 9.4, seed=s),
+        "two links": lambda s: Learn("two links", 12.2, seed=s),
+        "UART, two orders, the host does not listen": lambda s: Learn("uart", 14.6, twice=True, seed=s),
+        "UART, the host wants to know it now": lambda s: Learn("uart", 11.6, stop_at=3500, seed=s),
     },
     "i2c_controller": {
         "100 kHz": lambda s: I2cController(100_000, seed=s, short=True),

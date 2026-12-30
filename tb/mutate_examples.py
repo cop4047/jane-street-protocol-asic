@@ -48,7 +48,7 @@ def mutants(w):
 
 
 # One program each.  CPOL only changes operands, CPHA selects different instructions of the target.
-PROGRAMS = {"uart": ["uart"], "ethernet": ["ethernet"], "usb_ls": ["usb_ls"], "i2c_controller": ["i2c_controller"], "i2c_target": ["i2c_target"],
+PROGRAMS = {"uart": ["uart"], "auto_uart": ["auto_uart"], "learn": ["learn"], "ethernet": ["ethernet"], "usb_ls": ["usb_ls"], "i2c_controller": ["i2c_controller"], "i2c_target": ["i2c_target"],
             "spi_controller": [f"spi_controller mode {m}" for m in range(4)],
             "spi_target CPHA 0": ["spi_target mode 0", "spi_target mode 2"], "spi_target CPHA 1": ["spi_target mode 1", "spi_target mode 3"]}
 
@@ -61,6 +61,14 @@ START = "any phase will do, and the timer runs as soon as per is not 0"
 EQUIVALENT = {
     ("uart", 0, 2, "immediate +1"): "1/256 clock",
     ("uart", 1, 2, "immediate +1"): "1/256 clock",
+    ("auto_uart", 0, 1, "immediate +1"): NO_RX,
+    ("auto_uart", 0, 5, "blocking or not"): ROOM,
+    ("auto_uart", 0, 17, "without control bit 0"): "any phase will do, and tclr drops the ticks that come too early",
+    ("auto_uart", 0, 17, "whole or half"): "any phase will do",
+    ("auto_uart", 1, 5, "immediate +1"): "with a single pin there is no other mode",
+    ("auto_uart", 1, 5, "immediate -1"): "Manchester and USB both have bit 3",
+    ("auto_uart", 1, 13, "immediate +1"): MARGIN,
+    ("auto_uart", 1, 13, "immediate -1"): MARGIN,
     ("i2c_controller", 0, 5, "immediate +1"): "bit 0 of osr is never sent",
     ("i2c_controller", 0, 16, "immediate +1"): MARGIN,
     ("i2c_controller", 0, 16, "immediate -1"): MARGIN,

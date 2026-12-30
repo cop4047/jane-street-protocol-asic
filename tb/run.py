@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds and runs one testbench in a directory of its own, so that several can run at the same time.
 
-    python3 run.py core|protocols|random|top|link|gates|gates-link  all|name of a test  shard
+    python3 run.py core|units|protocols|random|top|link|gates|gates-link  all|name of a test  shard
 """
 import os
 import re
@@ -13,7 +13,7 @@ from cocotb_tools.runner import get_runner
 
 TB = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TB)
-RTL = ["proto_sync2.sv", "proto_rst_sync.sv", "proto_fifo.sv", "proto_imem.sv", "proto_thread.sv", "proto_core.sv", "proto_host_spi.sv",
+RTL = ["proto_sync2.sv", "proto_rst_sync.sv", "proto_fifo.sv", "proto_imem.sv", "proto_dpll.sv", "proto_learner.sv", "crc_hunter.sv", "proto_thread.sv", "proto_core.sv", "proto_host_spi.sv",
        "tt_um_cop4047_proto_emu.v"]
 CHIP = "tt_um_cop4047_proto_emu"
 
@@ -43,7 +43,7 @@ def main(kind, part, shard):
     if kind in ("gates", "gates-link"):
         sources = [os.path.join(ROOT, "build", *f) for f in (("pdk", "sg13cmos5l_udp.v"), ("pdk", "sg13cmos5l_stdcell.v"), ("netlist.v",))]
         defines = {"FUNCTIONAL": 1}
-    top, module = {"core": ("proto_core", "test_core"), "protocols": ("proto_core", "test_protocols"), "random": ("proto_core", "test_random"),
+    top, module = {"core": ("proto_core", "test_core"), "units": ("proto_core", "test_units"), "protocols": ("proto_core", "test_protocols"), "random": ("proto_core", "test_random"),
                    "link": (CHIP, "test_random"), "gates-link": (CHIP, "test_random")}.get(kind, (CHIP, "test_top"))
     sys.path.insert(0, TB)
     os.environ["PYTHONPATH"] = os.pathsep.join([TB, os.environ.get("PYTHONPATH", "")])

@@ -28,7 +28,7 @@ operation, bit 0 the thread. An incomplete byte is ignored.
 | `3t` push | bytes for the thread; one that finds the FIFO full is dropped | status byte |
 | `4t` pop | anything | the oldest bytes; 0 if there is none |
 | `50` run | bits 1:0 are the run bits of threads 1 and 0; every byte takes effect at once | status byte |
-| `60` identify | – | repeats `50 45 01`, then log2 of the instructions per thread (high half) and of the FIFO depth (low half): `63` |
+| `60` identify | – | repeats `50 45 02`, then log2 of the instructions per thread (high half) and of the FIFO depth (low half): `63` |
 
 Others do nothing. The **status byte** comes back with every command byte, and with the data bytes where the table says so. It is a picture from before
 the byte it accompanies:
@@ -68,10 +68,13 @@ more clocks of hold time, and the synchroniser has almost a whole period instead
 |---|---|
 | `src/tt_um_cop4047_proto_emu.v` | top level: pins, reset synchroniser |
 | `src/proto_host_spi.sv` | SPI target, commands |
-| `src/proto_core.sv` | input synchronisers, run bits, output pins, shared flags, two of each of the following |
-| `src/proto_thread.sv` | decoder, registers, timer, CRC, next address |
-| `src/proto_imem.sv` | program store, 64 × 32, flip-flops |
+| `src/proto_core.sv` | input synchronisers, run bits, output pins, shared flags, registers of the signal units |
+| `src/proto_thread.sv` | decoder, registers, timer, CRC, next address; one per thread |
+| `src/proto_imem.sv` | program store, 64 × 32, flip-flops; one per thread |
 | `src/proto_fifo.sv` | 8-byte FIFO, two per thread |
+| `src/proto_dpll.sv` | rational time base; one per thread and one in the learner |
+| `src/proto_learner.sv` | what is on `ui[3:0]`: clock, data, frame, pairs, symbol length, line code |
+| `src/crc_hunter.sv` | which of 16 CRCs the frames end with |
 
 `proto_sync2`, `proto_rst_sync` and `proto_fifo` are adapted from `mdp_sync2`, `mdp_rst_sync` and `mdp_fifo` of the fpga-pipeline library: resets were added or made active low, and
 the FPGA attributes and the FIFO's head register were dropped.
@@ -82,6 +85,8 @@ the FPGA attributes and the FIFO's head register were dropped.
 | Program store in flip-flops | Ordinary static timing and gate-level simulation | About 67 µm² per bit with its hold multiplexer; a latch has 31. It is a module of its own so that it can be replaced |
 | One adder per thread for add, subtract, comparisons and counters | Two subtractors less | A multiplexer in front of it |
 | `djnz` compares with 1 instead of testing the result for 0 | The branch does not wait for the adder | A 16-bit comparator, shared with `beq` and `bne` |
+| The learner compares pairs and pins one after the other, in 11 clocks | One set of comparators for six pairs and four pins; the answer is not needed sooner | A step counter |
+| The tick of the rational time base is calculated a clock ahead and stored | Its adder is not in front of condition → next address → store | One flip-flop |
 | The run bit clears a thread, `rst_n` clears only what drives pins, flags, FIFO pointers and the host link | Outputs go off in reset even without a clock; no reset tree to the threads and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway |
 
 ## Size and speed
@@ -90,9 +95,9 @@ the FPGA attributes and the FIFO's head register were dropped.
 
 | | |
 |---|---:|
-| Cells | 19,216, of which 5,033 flip-flops |
-| Cell area | 0.444 mm², 36 % of the 1.225 mm² of the 8x4 block |
-| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 8.8 ns of the 16.7 ns at 60 MHz |
+| Cells | 23,884, of which 5,615 flip-flops |
+| Cell area | 0.514 mm², 42 % of the 1.225 mm² of the 8x4 block |
+| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 9.8 ns of the 16.7 ns at 60 MHz |
 
 The path is ABC's estimate without wires, clock-to-output and setup times. It says that the architecture has room, not that the chip runs at 60 MHz; only
 place and route can say that. Area per module and the limits that the script checks: README.md.
@@ -106,6 +111,8 @@ Everything that runs, and what it cannot find: docs/VERIFICATION.md. In short:
 * `test_core.py`: the core next to `model/emu_model.py`, all registers of both threads, pins, flags and FIFOs compared in every clock. Directed programs, then
   random programs with random pins, host traffic and restarts. Each random run fails if a wait, pin operation, ALU operation, register, branch
   direction, FIFO form, control bit, or line code with each of its passes has not occurred at least three times.
+* `test_units.py`: the time base, the learner and the CRC hunter, compared in the same way, with signals of nine kinds, with frames whose CRC is calculated apart from the model, and with counters that start next to
+  the limits of every decision.
 * `test_protocols.py`: the programs of `examples/` with devices on the pins, compared in the same way (docs/FIRMWARE.md).
 * `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, a UART and the programs of `examples/`, whose pins must be those of
   the model in every clock.

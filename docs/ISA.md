@@ -1,4 +1,4 @@
-# Pin-protocol processor: instruction set, version 1
+# Pin-protocol processor: instruction set, version 2
 
 Two independent threads each execute one 32-bit instruction per clock. An instruction waits for an event and then, in the
 clock in which the event is seen, does all of its work at once: drive up to two pins, shift a bit out, shift a bit in, update the
@@ -16,6 +16,7 @@ CRC, count a loop and branch. One protocol bit therefore costs one or two instru
 | Free-running timer instead of delay counts in the instructions | Bit times do not depend on the length of the code path and do not drift; a missed deadline sets an error flag | 25 flip-flops per thread |
 | CRC as a right-shifting LFSR with a programmable polynomial | One circuit for every CRC up to 32 bits, whatever its bit order | 32 flip-flops per thread more than a fixed polynomial |
 | Line codes work inside `out` and `in`, chosen by `cfg` | A 10BASE-T bit has 6 clocks: no time to compute half bits in software. The programs count bits and never see a stuffed one | 8 flip-flops per thread; an instruction can take a second pass, which is one more input of the next address |
+| Unknown signals are measured by circuits beside the threads, not by programs | All pins at once and every clock, while both threads go on with their work | About 580 flip-flops, 0.07 mm² (section 6) |
 | Pins named in the instruction, except the receive pin | Programs read like a waveform; two pins change in the same clock | 8 instruction bits for the output pins |
 
 State in flip-flops, counted from the definitions below (64 instructions per thread, FIFOs of 8 bytes). This is arithmetic, not a
@@ -24,13 +25,16 @@ synthesis result:
 | Item | Bits |
 |---|---:|
 | Program store, 2 × 64 × 32 | 4096 |
-| Threads, 2 × (x y z osr isr per 96, frac 8, cfg 13, crc 32, poly 32, pc 6, timer 25, line code 5, error flags 4, halted 1) | 444 |
+| Threads, 2 × (x y z osr isr per 96, frac 8, cfg 14, crc 32, poly 32, pc 6, timer 25, line code 5, error flags 4, halted 1) | 446 |
 | FIFO data, 4 × 8 × 8, and pointers, 4 × 8 | 288 |
 | Pins: out 16, oe 8, synchroniser and edge detector 48 | 72 |
 | Shared flags 4, run bits 2 | 6 |
-| **Total** | **4906** |
+| Rational time bases, 2 × (n 16, d 16, accumulator 16, tick 1) | 98 |
+| Learner 354, and its time base 17 | 371 |
+| CRC hunter 109, and its source 2 | 111 |
+| **Total** | **5488** |
 
-The program store is 84 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
+The program store is 75 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
 grow to 256 instructions without a change to the encoding.
 
 ## 2. Programmer's view
@@ -67,7 +71,8 @@ Registers shorter than 16 bits read with zeros above.
 | 9 | `CRCINV` | `TXCRC` sends the complement |
 | 10 | `RESYNC` | every edge on the receive pin restarts the timer at half a period |
 | 12:11 | – (0), `NRZI` (1), `MANCH` (2), `USB` (3) | line code of `out…` and `in`, below |
-| 15:13 | – | reserved |
+| 13 | `DPLL` | the ticks come from the rational time base instead of the timer, section 6 |
+| 15:14 | – | reserved |
 
 Reserved bits ignore writes and read as zero.
 
@@ -213,7 +218,11 @@ They wait while the FIFO is empty or full. With `.nb` they never wait: a pull fr
 Any combination acts in the clock in which the wait completes. `tclr` drops a waiting tick. `crc0` clears the CRC register, `crc1` sets it to
 ones over the width of the polynomial. If both of a pair are set, `thalf` and `crc1` win; the assembler refuses it.
 
-31:28 = 1100 to 1111 are reserved. Bits shown as 0 are ignored by the hardware.
+### Signal units (31:28 = 1100)
+
+`sget rd, sig` and `sput sig, reg` or `sput sig, imm16`: section 6.
+
+31:28 = 1101 to 1111 are reserved. Bits shown as 0 are ignored by the hardware.
 
 ## 4. CRC
 
@@ -262,6 +271,7 @@ late:   halt
 * Event clauses: `wait …`, `lo` `hi` `z` `tgl` `out` `outod` `outdiff` with a pin, `in`, and one of `djnz L`, `jmp L`, `jtick L`. At most two pin operations; one of them must be
   `lo`, `hi` or `z`. `nop` does nothing for a clock.
 * Control clauses combine with each other and with a wait: `wait fall ui0 | thalf | crc1`.
+* `sget r, sig` and `sput sig, r` or `sput sig, expr`; the names of the signal registers and the constants `LEARN_…` and `HUNT_…` are in section 6.
 * `djnz L` counts `x` in an event instruction; `djnz r, L` is the branch instruction.
 * A subroutine is called with `mov y, back` and `jmp send`, and returns with `mov pc, y`.
 * `.equ NAME expr`, `.thread 0|1`, `.word expr`.
@@ -272,3 +282,90 @@ late:   halt
   clock.
 
 `python3 toolchain/asm.py prog.s` prints a listing. `-D NAME=value` replaces the value of an `.equ`, `-D RATE=9600` or `-D TX=uo4` for example. With `-o prog.hex` it writes a `$readmemh` image, thread *t* at word *t* × depth.
+
+## 6. Signal units
+
+Four circuits that look at a line faster than a program could, for signals about which nobody has told the chip anything. Each thread has a second time base of its own; the learner and the CRC hunter exist once
+and belong to both threads. A program reads and writes them with
+
+| 31:28 | 27 | 26:25 | 24 | 23:20 | 19:16 | 15:0 |
+|---|---|---|---|---|---|---|
+| 1100 | 0 `sget rd, sig` / 1 `sput sig, b` | 0 | I | rd (0 for `sput`) | signal register | `sput`: immediate, or register number in 3:0 |
+
+| No. | Name | | Content |
+|---:|---|---|---|
+| 0, 1 | `pll_n`, `pll_d` | read, write | time base of the own thread: *n*/*d* ticks per clock |
+| 2 | `learn` | write | bit 0 `LEARN_ARM` begin, bit 1 `LEARN_STOP` use the edges seen so far, 7:4 the pins to look at (0: all four) |
+| | | read | 1:0 mode, 3:2 line code, 5:4 busiest pin, 7:6 its partner, 8 credible, 14 busy, 15 done |
+| 3 | `roles` | read | two bits per pin, `ui0` in 1:0: 0 quiet, 1 clock, 2 data, 3 frame |
+| 4, 5 | `unit_n`, `unit_d` | read | the shortest symbol lasts `unit_d`/`unit_n` clocks: just what `pll_n` and `pll_d` take |
+| 6 | `pairs` | read | 5:0 differential, 13:8 the same signal, for the pins 01, 02, 03, 12, 13, 23 |
+| 7 | `hunt` | write | bit 0 `HUNT_START`, 1 `HUNT_END`, 2 `HUNT_ARM`, 3 `HUNT_T1` bits of thread 1, 4 `HUNT_ON` take in bits |
+| | | read | 3:0 best hypothesis, 4 there is one, 5 it is the only one, 11:8 frames judged, up to 15 |
+| 8 | `crcs` | read | one bit per hypothesis that fits all frames so far |
+
+Other numbers read as 0, and a write to them or to a register that only reads does nothing. If both threads write `learn`, or `hunt`, in the same clock, thread 0 wins. The learner and the hunter are cleared
+by `rst_n` only, a time base also while its thread is stopped.
+
+### Rational time base
+
+With `cfg` bit 13 (`DPLL`) all ticks of a thread come from an accumulator: in every clock it goes up by `pll_n`, and when it reaches `pll_d`, that is taken off and there is a tick (Bresenham's line). The average is
+exact for every ratio of two 16-bit numbers and no tick is more than one clock off, where the timer rounds the period to 1/256 clock. 115200 baud from 60 MHz is 6/3125.
+
+* `tstart`, `thalf`, `tclr`, `RESYNC`, `MANCH` and `overrun` work as with the timer. After a start the *k*-th tick comes after ⌈*k* *d*/*n*⌉ clocks, after `thalf` ⌊*d*/2⌋/*n* clocks earlier, rounded up in the same way. (The timer rounds half a period down.) So an edge under `RESYNC` puts the phase right in one clock:
+  a DPLL without a loop filter. That is right for bursts, which leave no time to lock; it also follows every bit of jitter, as does the timer.
+* *n* ≤ *d* is expected. *d* = 0 stops it.
+* **Use `tstart` after changing `pll_n` or `pll_d`.** The accumulator keeps its value, and if that is many times the new *d*, there is a tick in every clock until it is worn off.
+* The timer runs on, unseen, so a program can change between the two.
+
+### Learner
+
+It watches `ui0`–`ui3` after the synchroniser. Without knowing a protocol it says which pin is a clock, which pins belong together, how long a symbol is and which line code it looks like. It takes about 180 edges of the busiest pin:
+16 to find that pin, 16 runs for the shortest one, 16 more of about that length for their average (it looks at up to 64 for that), 128 edges for the statistics, then 11 clocks.
+
+| Result | How it is decided |
+|---|---|
+| mode 1, clocked | At one of its levels the busiest pin lasts one symbol, with exceptions of at most 1/16 of its edges. The partner is no frame, has at least 8 edges, and 5/8 of them fall into the same level of the clock |
+| mode 2, differential; 3, redundant | Two pins with at least 32 edges each, neither with more than twice those of the other, and after 3/4 of the edges the levels are different; equal |
+| mode 0, single | none of these |
+| role frame | at least 15/16 of the edges of the busiest pin fall into one level of this pin, and it has at most a quarter as many edges |
+| line code 2, `MANCH` | runs of one and two symbols, at least 1/8 of two, at most 1/16 of longer ones; pauses do not count. The symbol is half a bit |
+| line code 3, `USB` | after a pause of ten symbols or more come six runs of one symbol and a longer one, the SYNC, and no burst begins in another way. A single pulse between two pauses is no burst |
+| credible | at least 16 edges, 1/8 of the runs last one symbol, some run was measured from end to end (less than 2^16 clocks), and the first average had four runs, or 2^15 clocks |
+
+* The line code has the numbers of `cfg` 12:11, so a program can shift it there. NRZI without a SYNC cannot be told from plain levels, and is reported as 0.
+* Clocked has priority. Data of an SPI bus that look like its clock, or an inverted copy of a clock, are still in `pairs`.
+* The symbol is an average over the runs that are not pauses, without rounding, up to 2^16 clocks or 255 symbols in all. For clocked signals it is the shorter phase of the clock.
+* A pin has to keep a new level for two clocks, else it was a glitch. The two pins of a pair may change one clock apart.
+* It measures again by itself if a run is shorter than 3/4 of the shortest one so far, or if another pin has 128 edges before this one has 96. So a signal that changes meanwhile takes longer, and two pins that send by turns can keep it busy for ever.
+  A silent line gives no answer either. `LEARN_STOP` asks for one.
+* If the answer is not credible, the other registers hold what was known until then, which can be of an earlier signal: `unit_n` and `unit_d` mean nothing.
+* A new `LEARN_ARM` clears the answer. The threads and the pins are not affected by anything it does.
+
+What it cannot do, found by simulation:
+
+* The symbol needs at least 4 clocks (15 Mbit/s), 3 for each half of a Manchester bit, 6 for USB, 8 for the shorter phase of an I2C clock. At exactly 4 clocks with jitter about one measurement in 4,000 misses the length by more than the tests allow.
+* **A verdict is statistics, not proof.** A UART with exactly one pause within the measurement is taken for USB if the first byte after it is `0x15` or `0x95`, which look like a SYNC: 84 of 12,000 random ones (0.7 %). With no pause or with many
+  it was 0 of 1,500 each. A program that relies on the line code should measure twice.
+* A signal that never has a single symbol between two edges, for example a UART that sends only `0xCC`, has no visible symbol length: the shortest run is reported.
+
+### CRC hunter
+
+It answers which CRC the frames of an unknown protocol end with. Four polynomials, a register that starts with zeros or with ones, a CRC sent as it is or inverted: 16 hypotheses are tested at once, one bit per clock. Hypothesis
+4 *p* + 2 (starts with ones) + (inverted):
+
+| *p* | CRC | `poly` | Left in the register if it is sent inverted |
+|---:|---|---|---|
+| 0 | CRC-5, USB token | `0x14` | `0x06` |
+| 1 | CRC-8, polynomial 0x07 | `0xE0` | `0xCF` |
+| 2 | CRC-15, CAN | `0x4CD1` | `0x300B` |
+| 3 | CRC-16, polynomial 0x1021 (CCITT, X.25) | `0x8408` | `0xF0B8` |
+
+It takes in the decoded bits that `in` delivers in one thread, without stuffed bits. A thread writes `HUNT_ARM | HUNT_START | HUNT_ON` before the first frame, `HUNT_START | HUNT_ON` before each other one and `HUNT_END | HUNT_ON` behind each. (Add
+`HUNT_T1` every time for the bits of thread 1: each write sets bits 3 and 4 anew.) Nobody has to know where the CRC begins, because message and CRC together leave a constant.
+
+* A hypothesis has to fit every frame since `HUNT_ARM`. A wrong one with *w* bits fits a random frame once in 2^*w* times, so use at least four frames for a CRC-5. One damaged frame removes the right one, too: check the frames otherwise, or arm again.
+* `HUNT_END` judges the bits before this clock; a bit in the same clock is not part of that frame. A bit in the clock of `HUNT_START` or `HUNT_ARM` is dropped. `HUNT_END` without a bit since the last command does nothing.
+* `HUNT_END | HUNT_START` ends one frame and begins the next.
+* If several hypotheses are left, the best one is that with the highest number, which has the longest CRC. Messages of zeros only cannot tell the start values apart.
+* CRC-16 of USB data (`0xA001`) and CRC-32 are not among the four. They are only tested by a program that suspects them, with the CRC of its thread.

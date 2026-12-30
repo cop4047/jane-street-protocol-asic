@@ -23,18 +23,23 @@ BLOCK = 1724.16 * 710.64                       # um^2
 ROWS = 186 * 3580 * 0.48 * 3.78                # rows, sites per row, um
 
 # limits
-MAX_CELLS = 20_000                             # BACKLOG.md J2; the block is taken to have room for about 32,000
+MAX_CELLS = 26_000                             # J2 had 20,000, before the signal units; the block is taken to have room for about 32,000
 MAX_UTILISATION = 0.60                         # of the rows: the rest is for the clock tree, hold buffers, resizing and wires
 MAX_DELAY_NS = 1000 / 60 * 0.75                # a quarter of the clock period is left for wires, setup and clock-to-output
 
 AW, FAW = 6, 3                                 # as in the top level
-THREAD = {"x y z osr isr per": 96, "frac": 8, "cfg": 13, "crc, poly": 64, "pc": AW, "timer": 25, "line code": 5, "error flags": 4, "halted": 1}
+THREAD = {"x y z osr isr per": 96, "frac": 8, "cfg": 14, "crc, poly": 64, "pc": AW, "timer": 25, "line code": 5, "error flags": 4, "halted": 1}
+LEARNER = {"state, done": 4, "mask, levels, edges, busiest pin": 15, "matrix": 16 * 8, "equal levels": 6 * 8, "runs": 16 + 16 + 6 + 4, "kinds of runs": 4 * 8,
+           "SYNC": 6, "sums": 8 + 16, "step": 4, "verdict": 2 + 2 + 2 + 1 + 6 + 6 + 8, "symbol": 8 + 16}
 FLIP_FLOPS = {                                 # module: (instances, flip-flops in each)
     "proto_imem": (2, (32 << AW) + 32),        # the words and the registered output
     "proto_thread": (2, sum(THREAD.values())),
+    "proto_dpll": (3, 16 + 1),                 # one per thread, one in the learner
+    "proto_learner": (1, sum(LEARNER.values())),
+    "crc_hunter": (1, 2 * (5 + 8 + 15 + 16) + 16 + 4 + 1),      # two registers per polynomial, hypotheses, frames, not empty
     "proto_fifo": (4, (8 << FAW) + 2 * (FAW + 1)),
     "proto_sync2": (1, 32),
-    "proto_core": (1, 16 + 2 + 16 + 8 + 4),    # edge detector, run bits, output pins, output enables, shared flags
+    "proto_core": (1, 16 + 2 + 16 + 8 + 4 + 64 + 2),       # edge detector, run bits, output pins, output enables, shared flags, n and d, source of the hunter
     "proto_host_spi": (1, 3 + 32 + 1 + 1 + 1 + 4 + 1 + 2 + AW + 8 + 1 + 1),
     "proto_rst_sync": (1, 2),
 }
@@ -51,7 +56,7 @@ def synthesise():
 def by_name(stat):
     """The modules without what Yosys adds to their names for the parameters."""
     def plain(name):
-        found = re.search(rf"{TOP}|proto_\w+", name)
+        found = re.search(rf"{TOP}|proto_\w+|crc_hunter", name)
         return found[0] if found else name
     return {plain(k): {**v, "num_cells_by_type": {plain(c): n for c, n in v["num_cells_by_type"].items()}} for k, v in stat["modules"].items()}
 

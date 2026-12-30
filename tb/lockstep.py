@@ -5,7 +5,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import RisingEdge
 
 from board import ILLEGAL, advance         # also puts toolchain/ and model/ on the path
-from emu_model import Emu, N_THREADS
+from emu_model import CRCS, HUNT, N_THREADS, ROLES, Emu, Learner
 
 CLK_PS = 16666                            # 60 MHz
 # name, width: the order of `dbg` in src/proto_thread.sv, highest bits first
@@ -21,9 +21,20 @@ def pack(th):
     return v
 
 
-def unpack(v):
+def pack_units(e):
+    """The signal units, in the order of `dbg` in proto_core.sv, and of `dbg` and `dbg_counts` in proto_learner.sv."""
+    ln, th = e.learner, e.th
+    v = 0
+    for name, width in Learner.FIELDS:
+        v = v << width | int(getattr(ln, name))
+    counts = sum(ln.m[i][j] << 8 * (4 * i + j) for i in range(4) for j in range(4)) << 48 | sum(n << 8 * i for i, n in enumerate(ln.q))
+    counts = counts << 24 | ln.read(ROLES) << 16 | sum(b << i for i, b in enumerate(ln.diff)) << 10 | sum(b << i for i, b in enumerate(ln.same)) << 4
+    return [t.pll_n << 33 | t.pll_d << 17 | t.pll_acc << 1 | t.pll_tick for t in th] + [v, counts, e.hunter.read(CRCS), e.hunter.read(HUNT)]
+
+
+def unpack(v, fields=FIELDS):
     out = {}
-    for name, width in reversed(FIELDS):
+    for name, width in reversed(fields):
         out[name], v = v & (1 << width) - 1, v >> width
     return out
 
@@ -33,6 +44,7 @@ class Lockstep:
         self.dut = dut
         self.emu = Emu()
         self.dbg = [dut.g_thr[t].u_thread.dbg for t in range(N_THREADS)]
+        self.units = [dut.g_thr[t].dbg for t in range(N_THREADS)] + [dut.u_learner.dbg, dut.u_learner.dbg_counts, dut.crcs, dut.hunt_q]
         self.ui = self.uio = 0
         self.compared = 0
         self._idle()
@@ -76,6 +88,15 @@ class Lockstep:
                 g, w = unpack(got), unpack(want)
                 diff = {k: f"rtl {g[k]:#x}, model {w[k]:#x}" for k in g if g[k] != w[k]}
                 raise AssertionError(f"clock {e.cycle}, thread {i}: {diff}; last instructions {self.last(i)}")
+        want = pack_units(e)
+        got = [int(s.value) for s in self.units]
+        if got != want:
+            names = ("time base 0", "time base 1", "learner", "matrix", "CRC hypotheses", "hunt")
+            diff = {n: f"rtl {g:#x}, model {w:#x}" for n, g, w in zip(names, got, want) if g != w}
+            if got[2] != want[2]:
+                g, w = (unpack(v[2], Learner.FIELDS) for v in (got, want))
+                diff["learner"] = {k: f"rtl {g[k]:#x}, model {w[k]:#x}" for k in g if g[k] != w[k]}
+            raise AssertionError(f"clock {e.cycle}: {diff}; last instructions {self.last(0)} {self.last(1)}")
         got = {"uo": d.uo_out, "uio": d.uio_out, "oe": d.uio_oe, "flags": d.h_flags, "run": d.run, "in": d.in_lvl, "edge": d.in_edge,
                "tx level": d.h_tx_level, "rx level": d.h_rx_level, "rx_avail": d.rx_avail, "tx_full": d.tx_full, "pc": d.h_pc}
         want = {"uo": e.uo_out, "uio": e.uio_out, "oe": e.uio_oe, "flags": e.flags, "run": e.run[0] | e.run[1] << 1, "in": e.s2,
@@ -133,6 +154,9 @@ def program(rng, depth):
         shift = rng.choice((4 << 21, 5 << 21, 7 << 21, 1 << 10, 1 << 10, 1 << 10, 1 << 10, 4 << 21 | 1 << 10)) | rng.getrandbits(4) << 17 | rng.choice((0, 1 << 28))
         words[a:a + 4] = [0x81700000 | cfg, 0x81300000 | rng.choice((0xFFFF, rng.getrandbits(16) | rng.getrandbits(16))),
                           0x81000000 | rng.randrange(8, 40), shift | 1 << 8 | a + 3]
+    if rng.random() < 0.4:                                    # the rational time base instead of the timer
+        a = rng.randrange(3, depth - 8)
+        words[a:a + 3] = [0xC9000000 | rng.randrange(1, 9), 0xC9010000 | rng.randrange(1, 90), 0x81700000 | 1 << 13 | rng.getrandbits(13)]
     if rng.random() < 0.5:                                    # a CRC register that is not 0
         words[1] = 0x81800000 | rng.getrandbits(16)
     return words
@@ -169,7 +193,16 @@ def word(rng):
         if w >> 24 & 15 == 15 and rng.random() < 0.95:
             w &= ~(1 << 24)
         return w
-    if r < 0.93:                                              # FIFO
+    if r < 0.88:                                              # signal units: mostly their registers, and fractions that give many ticks
+        w = 0xC0000000 | w & 0x0FFFFFFF
+        if rng.random() < 0.9:
+            w = w & ~(15 << 16) | (rng.choice((0, 1, 2, 7)) if w >> 27 & 1 else rng.randrange(9)) << 16
+        if rng.random() < 0.7 and w >> 16 & 15 < 2:
+            w = w & ~0xFFFF | rng.randrange(1, 40)
+        if w >> 27 & 1 == 0 and w >> 20 & 15 == 12 and rng.random() < 0.8:
+            w ^= 8 << 20
+        return w
+    if r < 0.94:                                              # FIFO
         w = 0xA0000000 | w & 0x0FFFFFFF
         return w | 1 << 26 if rng.random() < 0.7 else w       # more that do not block: a FIFO can be empty or full for long
     if r < 0.99:                                             # control
@@ -199,6 +232,8 @@ def describe(w):
         return [f"fifo push {w >> 27 & 1} nb {w >> 26 & 1} high {w >> 25 & 1}"]
     if fmt == 3:
         return [f"control wait {w >> 21 & 7}"] + [f"control bit {i}" for i in range(16) if w >> i & 1 and i != 7]
+    if fmt == 4:
+        return [f"sput {w >> 16 & 15} imm {w >> 24 & 1}" if w >> 27 & 1 else f"sget {w >> 16 & 15}"]
     return ["reserved"]
 
 

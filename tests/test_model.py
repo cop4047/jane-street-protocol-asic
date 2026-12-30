@@ -170,7 +170,7 @@ def test_register_file():
     assert (th.crc, th.poly) == (0xFFFF1234, 0xFFFF5678)
     th = regs(ones + "mov crch, 0x1234\n mov polyh, 0x5678")
     assert (th.crc, th.poly) == (0x1234FFFF, 0x5678FFFF)
-    assert regs("mov cfg, 0xFFFF\n mov z, cfg").z == 0x1FFF
+    assert regs("mov cfg, 0xFFFF\n mov z, cfg").z == 0x3FFF
     assert regs("mov frac, 0xFFFF\n mov z, frac").z == 0xFF
     assert regs("nop\n nop\n mov z, pc").z == 2
     r = Rig("mov uo, 0xFFA5\n mov uo, 0x0F0A\n mov uio, 0x3C18\n nop\n mov x, uo\n mov y, uio\n mov z, pins\n halt").run(20, ui=0x5A, uio=0xC3)
@@ -418,7 +418,7 @@ def test_halt_illegal_and_restart():
     assert r.th.x == 0 and r.e.flags == 1
     r.e.start(0)
     assert r.run(2).th.x == 3
-    for w in (0xC0000000, 0xD0000000, 0xE0000000, 0xFFFFFFFF, 0x9F000000):
+    for w in (0xD0000000, 0xE0000000, 0xFFFFFFFF, 0x9F000000):
         r = Rig(f"nop\n .word {w}\n hi uo0").run(20)
         assert r.th.illegal and r.th.halted and r.th.pc == 1 and r.e.out == 0
 
@@ -698,7 +698,9 @@ def random_word(rng):
         return 0x90000000 | rng.randrange(15) << 24 | rng.getrandbits(24)
     if k < .93:
         return 0xA0000000 | rng.getrandbits(28)
-    return 0xB0000000 | rng.getrandbits(28) & ~(0x20 if rng.random() < .9 else 0)
+    if k < .97:
+        return 0xB0000000 | rng.getrandbits(28) & ~(0x20 if rng.random() < .9 else 0)
+    return 0xC0000000 | rng.getrandbits(28)
 
 
 def random_run(seed, clocks=400, second=True, check=None):
@@ -731,8 +733,9 @@ def test_state_stays_within_its_flip_flops():
         for t in range(2):
             th = e.th[t]
             assert all(0 <= v < 1 << 16 for v in (th.x, th.y, th.z, th.osr, th.isr, th.per, th.tcnt))
-            assert 0 <= th.frac < 256 and 0 <= th.tacc < 256 and th.cfg & ~0x1FFF == 0 and 0 <= th.pc < 64 and 0 <= th.ones <= 5
+            assert 0 <= th.frac < 256 and 0 <= th.tacc < 256 and th.cfg & ~0x3FFF == 0 and 0 <= th.pc < 64 and 0 <= th.ones <= 5
             assert 0 <= th.crc < 1 << 32 and 0 <= th.poly < 1 << 32
+            assert all(0 <= v < 1 << 16 for v in (th.pll_n, th.pll_d, th.pll_acc))
             assert len(e.tx[t].q) <= 4 and len(e.rx[t].q) <= 4
     done = sum(len(random_run(s, check=check).trace) for s in range(300))
     assert done > 5000

@@ -19,7 +19,7 @@ async def run_scenario(dut, s):
     ls.ui, ls.uio = s.idle
     await ls.start()
     await ls.load(0, s.before())
-    for h in {"run": 1}, {}, {}, {"run": 0}:
+    for h in s.start_up():
         await ls.clock(**h)
     for t in range(2):
         await ls.load(t, s.words[t])

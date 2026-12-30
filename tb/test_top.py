@@ -10,7 +10,8 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 import host
 from host import ID, IDLE, POP, PUSH, STATUS, WPROG, Host
 import asm
-from board import i2c_read, i2c_write, words_of
+from board import Rule, Talk, i2c_read, i2c_write, uart_decode, words_of
+from do_parser import Parser
 from emu_model import Emu
 
 GATES = os.environ.get("GATES") == "1"
@@ -43,7 +44,7 @@ def outputs(dut):
 @cocotb.test()
 async def test_identity_and_status_after_reset(dut):
     h = await boot(dut)
-    assert await h.command(ID, 0, [0] * 5) == (0, [0x50, 0x45, 0x02, 0x63, 0x50])
+    assert await h.command(ID, 0, [0] * 5) == (0, [0x50, 0x45, 0x03, 0x63, 0x50])
     for t in range(2):
         assert set((await h.status(t)).values()) == {0}
     assert outputs(dut) == (0, 0, 0)
@@ -127,7 +128,7 @@ async def test_shortest_chip_select_times(dut):
     await h.run(2)
     for i in range(60):
         await Timer(CLK_PS + i * CLK_PS // 60, unit="ps")
-        assert await h.command(ID, i & 1, [0] * 4) == (0x30, [0x50, 0x45, 0x02, 0x63]), i
+        assert await h.command(ID, i & 1, [0] * 4) == (0x30, [0x50, 0x45, 0x03, 0x63]), i
         assert (await h.command(STATUS, 1, [0]))[1] == [0xC0], i
 
 
@@ -437,3 +438,48 @@ async def test_example_i2c(dut):
         return 0, 0xF0 | scl << 3 | sda << 2 | scl << 1 | sda
     await _examples(dut, [("i2c_controller.s", {"RATE": 1_000_000}), ("i2c_target.s", {})], bus,
                     [i2c_write(0x42, [0xA7]) + i2c_read(0x42, 1), [0x5C]], [[0x84, 0, 0xA7, 0, 0x85, 0, 0x5C, 1], [0xA7]], 3400)
+
+
+@cocotb.test()
+async def test_example_race(dut):
+    """The host fills the dictionary with rules.s and starts race.s.  A UART talks, then an SPI controller on the same pins; what they said leaves the chip on uo6."""
+    bit, rng = 6, random.Random(7)
+    rules = {2: Rule(16.3, ("data",), 0x21), 5: Rule(8.1, ("clock", "data", "frame"), 0x35, "clocked", msb=True, clkinv=True)}
+    uart, spi = [[rng.getrandbits(8)] for _ in range(14)], [[rng.getrandbits(8) for _ in range(4)] for _ in range(9)]
+    first = Talk(rng, rules[2], uart, 20)
+    second = Talk(rng, rules[5], spi, first.end + 300)
+    events = sorted(first.out + second.out)
+    h = await boot(dut, SCK_4)
+    await h.load(0, words_of("rules.s", {"BIT": bit})[0])
+    await h.run(1)
+    for slot, rule in rules.items():
+        await h.push(0, rule.to_bytes(slot)[:5])
+        await h.push(0, rule.to_bytes(slot)[5:])
+    await ClockCycles(dut.clk, 60)
+    assert (await h.status(0))["tx"] == 0
+    await h.run(0)
+    for t, words in enumerate(words_of("race.s")):
+        await h.load(t, words)
+    assert not outputs(dut)[0]
+    await h.run(3)
+    line, levels = [], [1, 1, 1, 0]
+    for c in range(int(second.end) + 45 * 10 * bit):
+        await FallingEdge(dut.clk)
+        line.append(int(dut.uo_out.value) >> 6 & 1)
+        while events and events[0][0] < c + 1:
+            _, pin, v = events.pop(0)
+            levels[pin] = v
+        h.set_user(sum(v << i for i, v in enumerate(levels)))
+    got, _ = uart_decode(line[line.index(1):], bit)
+    parser = Parser()
+    frames = parser.feed(bytes(got))
+    assert not (parser.skipped or parser.damaged or parser.buf)
+    ids = [f.do_id for f in frames]
+    assert ids == sorted(ids) and [f.do_id for f in frames if f.won] == [0x21, 0x35], ids
+    data = {i: b"".join(f.payload for f in frames if f.do_id == i) for i in (0x21, 0x35)}
+    want = bytes(b for word in uart for b in word), bytes(b for frame in spi for b in frame)
+    assert data[0x21].startswith(want[0]), (data, want)          # what the UART makes of the SPI signal may follow
+    assert data[0x35] and want[1].endswith(data[0x35]) and len(data[0x35]) >= 20, (data, want)
+    for f in frames:
+        assert (f.slot, f.mode, f.lane, f.lost) == ((2, "single", 0, False) if f.do_id == 0x21 else (5, "clocked", 1, f.lost and f.won))
+    dut._log.info("\n".join(map(str, frames)))

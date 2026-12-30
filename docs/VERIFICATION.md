@@ -8,8 +8,8 @@ and the RTL on purpose.
 | Command (in `tb/`) | Compares | With |
 |---|---|---|
 | `make core` | `proto_core` with random and directed programs | `model/emu_model.py`: all registers of both threads, pins, enables, flags and FIFO levels, in every clock |
-| `make units` | time base, learner and CRC hunter in `proto_core` | the same; the signals and CRCs are made without the model |
-| `make protocols` | the programs of `examples/` on `proto_core`, 113 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
+| `make units` | time base, learner, CRC hunter, dictionary, race and data objects in `proto_core` | the same; the signals and CRCs are made without the model |
+| `make protocols` | the programs of `examples/` on `proto_core`, 125 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
@@ -54,6 +54,8 @@ And in the testbench:
 * The UART check measured the distance of start bits in ideal bit times. The timer rounds the bit to 1/256 clock, as documented, and over many bits that adds up. The check now uses the period that the
   timer has, and allows less: under one clock in either direction, where a start bit 1.5 clocks late was accepted before. Only that made the late start bit visible.
 * A run could end while the last byte was still waiting for a slow host. It now ends when the FIFO is empty.
+* A race board (seed 3257 at that time) had more data than `uo6` can carry, against docs/FIRMWARE.md. The chip lost bytes and said so in flag 3, but the check looked for them. Now the speed of `uo6` is drawn to fit, and because of that the check allows no loss at all behind the
+  first frame.
 
 Changing a program can make a test blind. With 16 bits compared, `make mutate` reported that three instructions of the Ethernet receiver were no longer needed by any scenario: random data does not look
 like a preamble by chance. Two more scenarios now contain what these instructions are there for: data with a preamble and an SFD in it when the thread starts in the middle of a frame, and a frame whose
@@ -83,6 +85,37 @@ right, or right in part:
 
 It has read the design, not proved it, and it did not see any of this running.
 
+## The race
+
+`examples/race.s` runs with a talker on the pins that changes its protocol in the middle: UART, a clocked link and Manchester bursts, on any pins, inverted or not, with clock error, jitter, damaged words and glitches. The
+data objects are read from `uo6` by `toolchain/do_parser.py`, a decoder that shares nothing with the model, and compared with what was said. In every scenario the right slot has to lead to the end of its device, and a hole in the
+data has to be admitted by flag 3. Some also limit how many words may be lost before that (none to 4), or allow no good word to be called bad, or, with damaged words, no more than 14 bytes in front that nobody has sent.
+
+* `test_race_soak` replaces the receiver by small programs that call any word good or bad, at any time. It goes on until each of some 30 events has happened: a lane wins, takes over, loses for each of the three reasons,
+  fails for each of two, a byte is lost at each of the places where one can be lost, the race ends in the middle of a frame, the learner is asked, and so on. The rounds aim at what is still missing.
+* `test_a_reset_in_the_middle_of_a_race` does what its name says. Dictionary, race and frames have their own reset values.
+* 4 % of the random boards are races. A sweep over 60 long ones on the model gave the numbers in docs/FIRMWARE.md: how many words are lost after a change, and how many come out wrong.
+
+**What the soak has found**, by comparing the RTL with the model:
+
+* A lane without a sign of life for more than 63 edges could still win on the score that it had from before, and lost the lead again at once.
+* The marker for "this lane has tried all of its slots" was updated in the last clock of a race in one of the two and not in the other.
+
+**What the second reviewer has found**, this time in three rounds, 40 reports in all, each checked by hand. The ones that mattered:
+
+* Bytes that arrive while the header of a frame is on the line had no room and were lost. The contents of a frame are now fixed as late as possible, and the ring keeps some room.
+* If the end of an object was lost, its data were taken for the CRC and cut off, or half of the CRC was sent as data.
+* After the learner had found rules, it was asked again at once if both lanes had been through their slots in the meantime, and a new verdict replaced the one that had just begun its try.
+* What a slot was in the middle of when the signal changed counted as a try, so the learner could be asked too early.
+* A lane without any valid slot kept the learner waiting for ever.
+* A frame longer than the buffer cost the lead. The remedy, more patience, had a hole of its own, which its new test found: a frame that never ends kept the lead for ever, because bytes that were being thrown away still counted as a
+  sign of life.
+* The third round, after that remedy: if there had been no space for any byte of a long object, the good report about it did not count as a sign of life, so a leader that was only overloaded could lose the lead. And in that state the RTL and
+  the model did not agree on when, which neither the soak nor any scenario had met. `test_race_corners` now goes there on purpose, and fails with the RTL as it was.
+* An inverted clock was tried in every other round, though a word taken at the wrong edge is as whole as the right one. That could only make things worse.
+
+Not changed, but written down in docs/ISA.md or docs/FIRMWARE.md: slot 7 belongs to the learner, the watchdog counts the edges of all four pins, and a CRC in rules other than Manchester is not checked by `race.s`.
+
 ## Random host traffic
 
 `test_host_link` sends random transactions through the SPI pins: every command, also undefined ones, with up to 258 data bytes, at SCK from clk / 50 to the documented limits and in any phase to the
@@ -99,15 +132,17 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
 
 | File | Changes | Noticed | Make no difference | Missed |
 |---|---:|---:|---:|---:|
-| `proto_thread.sv` | 594 | 594 | 0 | 0 |
+| `proto_thread.sv` | 595 | 595 | 0 | 0 |
 | `proto_learner.sv`, `crc_hunter.sv`, `proto_dpll.sv` | 628 | 615 | 13 | 0 |
-| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 182 | 180 | 2 | 0 |
+| `rule_dict.sv`, `proto_race.sv`, `do_stream.sv` | 640 | 631 | 9 | 0 |
+| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 257 | 255 | 2 | 0 |
 | `proto_host_spi.sv`, `proto_rst_sync.sv`, top level | 164 | 152 | 12 | 0 |
-| Sum | 1,568 | 1,541 | 27 | 0 |
+| Sum | 2,284 | 2,248 | 36 | 0 |
 
-* The unchanged design has to pass the same tests first, a change that does not compile is counted by itself (7 more, not in the table), and a run without a result is never counted as noticed.
-* The first shard of random programs alone finds 735 of the 743 changes of `proto_thread.sv` and `proto_core.sv`: a comparison of all registers in every clock leaves little room to hide.
-* The 27 without a difference are listed in `EQUIVALENT`, each with its reason: 24 are reset values that are written before anybody can see them, two are bits of the answer register that never reach a
+* The unchanged design has to pass the same tests first, a change that does not compile is counted by itself (8 more, not in the table), and a run without a result is never counted as noticed.
+* The first shard of random programs alone finds almost all changes of `proto_thread.sv`, and the first shard of the race soak some 610 of the 640 in the three files of the race: a comparison of all registers in every clock leaves little room to hide.
+* When the race was added, only the files and lines that it has changed were run again; the numbers of the others are from before.
+* The 36 without a difference are listed in `EQUIVALENT`, each with its reason: 31 are reset values that are written before anybody can see them, two are the same number modulo its width, two are bits of the answer register that never reach a
   sampling edge, and one is a read of the program store whose result nobody looks at.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
@@ -119,7 +154,14 @@ metastable in a simulation; `test_reset_goes_through_two_flip_flops` now looks a
 In the signal units it found that nothing tested the limits of the decisions, and that nobody would have noticed a CRC hunter that is on after a reset: the bits received before the first command would have
 counted as a frame. Both have a test now.
 
-The programs, `make mutate`: 940 of 994 changes are noticed. The other 54, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
+In the race it found twenty changes that the soak had not noticed. Eight make no difference, and two were in a condition that another one contains; it is no longer in the RTL. The other ten needed things that random reports do not bring: a
+bad word in the very clock in which the lane would have won, both lanes at 15 points in the same clock with different proof, a lane with a single slot, a race that is begun by one thread while the other one writes something
+else, a verdict of the learner that cannot be used, and one that comes while the last frame of a lane is still on the line. `test_race_corners` now makes each of them on purpose and fails if one has not happened.
+
+The programs, `make mutate`: 1,082 of 1,145 changes are noticed. The other 63, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
+
+It also found a scenario of the race that had gone blind: frames whose end should look like a sync header did not, because the high level that ends them had not been counted. Without `mov isr, 0` in `race.s` everything still passed.
+Now the scenario fails without it.
 
 ## What is not covered
 
@@ -127,4 +169,5 @@ The programs, `make mutate`: 940 of 994 changes are noticed. The other 54, mostl
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
 * **No formal proof.** The host link and the FIFO would be small enough for one.
 * **No real devices.** The protocols are checked against models in Python, not against chips, transceivers or analysers.
-* **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units (above), not the rest.
+* **The race is not proved to be right, only likely.** Two sets of rules can fit the same words, and a UART has nothing but its stop bit. How often the wrong ones lead for a while was measured on random boards, not on recordings of real links.
+* **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units and the race (above), not the rest.

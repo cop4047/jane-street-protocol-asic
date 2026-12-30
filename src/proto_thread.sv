@@ -33,7 +33,7 @@ module proto_thread #(
     output logic [3:0]    flag_set,
     output logic [3:0]    flag_clr,
     // signal units: registers of sget and sput, the second time base, and what `in` delivers
-    output logic [3:0]    sig_r,
+    output logic [4:0]    sig_r,
     output logic          sig_we,
     output logic [15:0]   sig_d,
     input  wire  [15:0]   sig_q,
@@ -264,7 +264,7 @@ module proto_thread #(
     assign flag_clr = ctl_go ? instr[15:12] : 4'd0;
 
     // ------------------------------------------------------------------ signal units
-    assign sig_r  = instr[19:16];
+    assign sig_r  = {instr[25], instr[19:16]};
     assign sig_we = done && is_sig && instr[27];
     assign sig_d  = rb;
     assign bit_we = shift_rx;

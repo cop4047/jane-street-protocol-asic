@@ -18,7 +18,9 @@ for _d in ("toolchain", "model"):
     sys.path.insert(0, os.path.join(ROOT, _d))
 
 import asm  # noqa: E402
+from do_parser import Parser  # noqa: E402
 from emu_model import N_THREADS, Emu  # noqa: E402
+from rules import Rule  # noqa: E402
 
 CLK = 60_000_000
 ILLEGAL = 0xFFFFFFFF                       # fills the rest of a bank, so that leaving the program shows up
@@ -54,6 +56,7 @@ class Scenario:
     leftover = 0                           # uio pins that the program before has left driving low
     leftover_flags = 0                     # and shared flags that it has left set
     threads = range(N_THREADS)              # whose FIFOs this host serves
+    before_clocks = 2
     unread = False                         # the chip still has bytes for it
 
     def __init__(self, programs, seed=0, push_rate=1.0, pop_rate=1.0):
@@ -71,6 +74,10 @@ class Scenario:
         self.c = 0
 
     run = property(lambda s: sum(bool(w) << t for t, w in enumerate(s.words)))
+
+    def start_up(self):
+        """The host inputs of the clocks in which before() runs."""
+        return [{"run": 1}, *[{}] * self.before_clocks, {"run": 0}]
 
     def before(self):
         """A program for thread 0 that runs before the one under test."""
@@ -122,7 +129,7 @@ class Scenario:
 def run_on_model(s, words=None):
     e = Emu()
     e.load(0, s.before())
-    for h in {"run": 1}, {}, {}, {"run": 0}:
+    for h in s.start_up():
         advance(e, *s.idle, h)
     assert (e.uio_oe, e.flags) == (s.leftover, s.leftover_flags)
     for t, w in enumerate(words or s.words):
@@ -1487,6 +1494,309 @@ def usb_faults(seed):
     return [("dev", ("joined", "ones")[seed & 1], *JOINED[2:])] + [p for pair in zip(bad, good) for p in pair] + after
 
 
+# ================================================================== the race of the rules
+def textbook_crc(bits, crc):
+    """The bits of a CRC in the order of the wire, by the textbook: the highest power first, in a register that shifts left."""
+    if not crc:
+        return []
+    name, *how = crc.split("+")
+    width, poly = {"crc5": (5, 0x05), "crc8": (8, 0x07), "crc15": (15, 0x4599), "crc16": (16, 0x1021)}[name]
+    r = (1 << width) - 1 if "ones" in how else 0
+    for b in bits:
+        r = (r << 1 ^ (poly if (r >> width - 1 ^ b) & 1 else 0)) & (1 << width) - 1
+    return [(r >> i & 1) ^ ("inv" in how) for i in range(width - 1, -1, -1)]
+
+
+def in_order(data, rule):
+    return [b >> i & 1 for b in data for i in (range(rule.bits - 1, -1, -1) if rule.msb else range(rule.bits))]
+
+
+class Talk:
+    """One device that sends objects by a rule: its lines as changes [(time, pin, level)], and which bytes they carry.  Written from the protocols."""
+
+    def __init__(self, rng, rule, objects, start, error=0.0, jitter=0.0, gap=(0, 3), damage=0.0, clean=0, cpol=0, glitch=0.0):
+        """damage: so many of the objects are broken, but none of the last `clean` ones.  glitch: a short pulse before so many words of a UART."""
+        self.rule, self.objects, self.out, self.bad = rule, objects, [], []
+        self.rng, self.jitter, self.glitch = rng, jitter, glitch
+        self.unit = float(rule.clocks) / (1 + error)
+        pin = {r: [i for i, p in enumerate(rule.pins) if p == r] for r in ("data", "clock", "frame")}
+        self.data, self.clock, self.frame = pin["data"], pin["clock"], pin["frame"]
+        self.cpol, self.t, self.level = cpol, start, {}
+        self.rest = {p: 1 ^ rule.datainv for p in self.data} | {p: cpol ^ rule.clkinv for p in self.clock} | {p: 1 for p in self.frame}
+        if rule.code == "manchester":
+            self.rest = {p: 0 for p in self.data}
+        if rule.mode == "differential":
+            self.rest[self.data[1]] ^= 1
+        for p, v in self.rest.items():
+            self._to([p], v)
+        self.t += 12 * self.unit
+        for i, data in enumerate(objects):
+            broken = i < len(objects) - clean and rng.random() < damage or bool(damage) and i == len(objects) - clean - 1      # the last one of them always
+            self.bad += [i] * broken
+            (self._clocked if rule.mode == "clocked" else self._burst if rule.code == "manchester" else self._uart)(data, broken)
+            self.t += rng.uniform(*gap) * self.unit * (rng.random() < .5 or rule.code == "manchester" or rule.mode == "clocked")
+        self.end = self.t
+
+    def _to(self, pins, v):
+        for i, p in enumerate(pins):
+            v = v ^ (i == 1 and self.rule.mode == "differential")
+            if self.level.get(p) != v:
+                self.level[p] = v
+                self.out.append((self.t + self.rng.uniform(-self.jitter, self.jitter), p, v))
+
+    def _uart(self, data, broken):
+        """broken: the stop bit of one word is low."""
+        wrong = self.rng.randrange(len(data)) if broken else None
+        for i, b in enumerate(data):
+            if self.rng.random() < self.glitch:
+                for v, units in (0, .3), (1, 2):
+                    self._to(self.data, v ^ self.rule.datainv)
+                    self.t += units * self.unit
+            for v in [0, *in_order([b], self.rule), int(i != wrong)]:
+                self._to(self.data, v ^ self.rule.datainv)
+                self.t += self.unit
+            if i == wrong:
+                self._to(self.data, 1 ^ self.rule.datainv)
+                self.t += 12 * self.unit
+
+    def _clocked(self, data, broken):
+        """The data change half a clock before the edge that takes them.  broken: the frame ends inside a word."""
+        bits = in_order(data, self.rule)
+        bits = bits[:-self.rng.randrange(1, self.rule.bits)] if broken else bits
+        self._to(self.frame, 0)
+        self.t += 2 * self.unit
+        for b in bits:
+            self._to(self.clock, 0 ^ self.rule.clkinv)
+            self._to(self.data, b ^ self.rule.datainv)
+            self.t += self.unit
+            self._to(self.clock, 1 ^ self.rule.clkinv)
+            self.t += self.unit
+        self._to(self.clock, self.cpol ^ self.rule.clkinv)
+        self.t += 2 * self.unit
+        self._to(self.frame, 1)
+        self.t += 8 * self.unit
+
+    def _burst(self, data, broken):
+        """Manchester: preamble, sync header, data, CRC, and the end of the signal.  broken: one bit is wrong."""
+        body = in_order(data, self.rule)
+        body += textbook_crc(body, self.rule.crc)
+        if broken:
+            body[self.rng.randrange(len(body))] ^= 1
+        for b in [1, 0] * 6 + in_order([self.rule.sync], self.rule) + body:
+            for v in 1 - b, b:
+                self._to(self.data, v ^ self.rule.datainv)
+                self.t += self.unit
+        self._to(self.data, 1)
+        self.t += 5 * self.unit
+        self._to(self.data, 0)
+        self.t += 30 * self.unit
+
+
+class Race(Scenario):
+    """examples/race.s: one device after the other on ui0 to ui3, each with another protocol, and what comes out of uo6.
+
+    talks: [(slot whose rule the device follows, or a Rule that is in no slot; keywords of Talk)], and besides them
+        wire    the device sends by this rule, although it is that slot that has to win
+        pause   clocks behind it; a negative number lets the next device begin earlier
+        latest  so many bytes may be lost before the chip has found the rules
+        flawless   no word may be called bad
+        strict  nothing else may come out but the last words that the slot has made of the signal before
+    bit: clocks per bit of uo6."""
+    before_clocks = 60
+    limit = 3_000_000
+
+    def __init__(self, rules, talks, seed=0, auto=1, lost_ok=False, bit=20, start=50.0):
+        super().__init__([("race.s", {"AUTO": "RACE_AUTO" if auto else 0})], seed)
+        self.rules, self.lost_ok, self.BIT = rules, lost_ok, bit
+        t, self.talks, events = start, [], []
+        self.rest = [1] * 4
+        for who, kw in talks:
+            kw = dict(kw)
+            pause, latest, wire, strict = kw.pop("pause", 4000), kw.pop("latest", None), kw.pop("wire", None), kw.pop("strict", False)
+            flawless = kw.pop("flawless", False)
+            talk = Talk(self.rng, wire or (who if isinstance(who, Rule) else rules[who]), kw.pop("objects"), t, **kw)
+            talk.latest, talk.strict, talk.flawless = latest, strict, flawless
+            talk.slot = 7 if isinstance(who, Rule) else who
+            events += talk.out
+            t = talk.end + pause
+            self.talks.append(talk)
+        self.events, self.end = deque(sorted(events)), t
+        self.idle = (0xF0 | sum(v << i for i, v in enumerate(self.rest)), 0xFF)
+        self.levels, self.line = list(self.rest), []
+
+    def before(self):
+        src = [f"sput baud, {self.BIT - 1}"]
+        for slot, rule in self.rules.items():
+            words = rule.words()
+            src += [f"sput race, RACE_SLOT | {slot} << 8"] + [f"sput {name}, {w}" for name, w in zip(("rule_d", "rule_n", "rule_line", "rule_frame"), words)]
+        return asm.assemble("\n".join(src + ["halt"])).words[0]
+
+    def wires(self, uo, uio, oe):
+        self.line.append(uo >> 6 & 1)
+        assert not uo & 0x3F and not oe, "it only listens"
+        while self.events and self.events[0][0] < self.c + 1:
+            _, p, v = self.events.popleft()
+            self.levels[p] = v
+        return sum(v << i for i, v in enumerate(self.levels)) | self.rng.getrandbits(4) << 4, self.rng.getrandbits(8)
+
+    def finished(self):
+        return self.c > self.end + 12_000 and all(self.line[-11 * self.BIT:])
+
+    def frames(self):
+        got, starts = uart_decode(self.line[self.line.index(1):], self.BIT)
+        assert all(abs((b - a) / self.BIT - round((b - a) / self.BIT)) < 1e-6 or b - a > 10 * self.BIT for a, b in zip(starts, starts[1:]))
+        parser = Parser()
+        out = parser.feed(bytes(got))
+        assert not parser.skipped and not parser.damaged and not parser.buf, "something on uo6 is no frame"
+        return out
+
+    @staticmethod
+    def follow(got, sent):
+        """How many bytes were sent before the first one that has come out, how many holes there are behind it, and how many other bytes have come out before.
+        Backwards from the end."""
+        i, k, holes = len(got), len(sent), 0
+        while got[:i][-6:] != sent[:k][-6:]:       # behind the end there may be what the next device has sent
+            i -= 1
+        while i and k:
+            if got[i - 1] == sent[k - 1]:
+                i, k = i - 1, k - 1
+                continue
+            piece = got[max(i - 4, 0):i]           # four bytes in a row are no accident
+            at = sent.rfind(piece, 0, k)
+            if len(piece) < 4 or at < 0:
+                break
+            k, holes = at + 4, holes + 1
+        return k, holes, i
+
+    first = None                               # it has to be this byte
+
+    def check(self, e):
+        frames, leading = self.frames(), None
+        reigns = []                            # what came out between a won and a lost lead
+        for f in frames:
+            if f.won:
+                assert leading is None, "two leaders"
+                leading = [f.slot, [], []]
+                reigns.append(leading)
+            assert leading and f.slot == leading[0], "a frame of a lane that does not lead"
+            leading[1].append(f)
+            leading[2] += f.payload
+            if f.lost_lead:
+                leading = None
+        self.reigns = reigns
+        for t in self.talks:
+            t.sent = [b for i, o in enumerate(t.objects) if i not in t.bad for b in o]
+            mine = [r for r in reigns if r[0] == t.slot and any(t.sent[-6:] == r[2][i:i + 6] for i in range(len(r[2]) - 5))]
+            assert mine, f"slot {t.slot} has never led to the end of its device: {[(r[0], len(r[2]), len(t.sent)) for r in reigns]}"
+            t.reign = mine[0]
+            got = bytes(mine[0][2])
+            t.missed, holes, strange = self.follow(got, bytes(t.sent))
+            assert not t.strict or strange <= 14, f"{strange} bytes that nobody has sent: {got.hex()} {bytes(t.sent).hex()}"
+            assert holes <= sum(f.lost for f in mine[0][1]), f"a hole in the data of slot {t.slot} that no frame admits: {got.hex()} {bytes(t.sent).hex()}"
+            assert t.latest is None or t.missed <= t.latest, f"the first {t.missed} bytes for slot {t.slot} are lost"
+            assert self.first is None or (t.missed, strange) == (self.first, 0), f"{t.missed} bytes missing, {strange} strange ones"
+            assert not t.flawless or not any(f.errors for f in mine[0][1]), 'a good word was called bad'
+            rule = self.rules.get(t.slot)
+            assert all(f.do_id == (rule.do_id if rule else 0) and (self.lost_ok or f.won or not f.lost) for f in mine[0][1]), 'lost bytes, or a wrong DO_ID'
+
+
+class Rules(Scenario):
+    """examples/rules.s: what the host sends is in the dictionary afterwards."""
+
+    def __init__(self, seed=0, **kw):
+        super().__init__([("rules.s", {"BIT": 7})], seed, **kw)
+        self.slots = self.rng.sample(range(8), 5)
+        self.want = {s: [self.rng.getrandbits(16) for _ in range(4)] for s in self.slots}
+        for s in self.slots:
+            self.to_chip[0] += bytes([s]) + b"".join(w.to_bytes(2, "little") for w in self.want[s])
+
+    def wires(self, uo, uio, oe):
+        return self.rng.getrandbits(8), self.rng.getrandbits(8)
+
+    def observe(self, e):
+        super().observe(e)
+        self.empty = e.tx[0].empty
+
+    def finished(self):
+        return not self.to_chip[0] and self.empty
+
+    def check(self, e):
+        assert not e.out | e.oe and e.rules.slots == [self.want.get(s, [0] * 4) for s in range(8)] and e.race.baud == 6 and not e.race.on
+
+
+def race_mix(seed):
+    """Four protocols, one after the other on the same pins."""
+    rng = random.Random(f"mix-{seed}")
+
+    def some(n, size=1):
+        return [[rng.getrandbits(8) for _ in range(size)] for _ in range(n)]
+    rules = {0: Rule(16.04, ("data",), 0x10), 2: Rule(32.08, ("data",), 0x11), 1: Rule(10, ("clock", "data", "frame"), 0x12, "clocked", msb=bool(seed & 1)),
+             3: Rule(9, ("-", "-", "data"), 0x13, code="manchester", sync=0xD5, crc="crc16+ones+inv"), 5: Rule(9.3, ("data",), 0x14, code="manchester", sync=0x3A, crc="crc8", msb=True)}
+    order = [(0, some(30)), (1, some(24, 3)), (3, some(12, 5)), (0, some(120)), (5, some(30, 2)), (2, some(60))]
+    return Race(rules, [(s, dict(objects=o, jitter=.4, cpol=rng.getrandbits(1))) for s, o in order], seed, bit=7)
+
+
+def race_hot(seed, pause):
+    """The bit rate changes from one word to the next, or in the middle of a line that never rests."""
+    rng = random.Random(f"hot-{seed}")
+    rules = {0: Rule(21.3, ("-", "data"), 1), 1: Rule(33.9, ("-", "data"), 2)}
+    return Race(rules, [(s, dict(objects=[[rng.getrandbits(8)] for _ in range(45)], pause=pause, gap=(0, 1), latest=4)) for s in (1, 0, 1)], seed, bit=8)
+
+
+def race_unknown(seed, inverted=False, clocked=False, known=True):
+    """Nothing in the dictionary fits: the learner has to find the rules.  The second try is with inverted data."""
+    rng = random.Random(f"unknown-{seed}")
+    rules = {4: Rule(77, ("-", "-", "data"), 9)} if known else {}
+    if clocked:                            # an inverted clock cannot be told from this: the words are as whole at the other edge
+        rule, objects = Rule(11.7, ("data", "frame", "-", "clock"), mode="clocked", msb=True), [[rng.getrandbits(8) for _ in range(2)] for _ in range(60)]
+    else:
+        rule, objects = Rule(16.3, ("-", "-", "data"), datainv=inverted), [[rng.getrandbits(8)] for _ in range(300)]
+    return Race(rules, [(rule, dict(objects=objects, gap=(0, 9)))], seed, bit=8)
+
+
+def race_failover(seed):
+    """The same words on two pins; then one of the wires breaks, and the other one takes over.  What it has kept covers the time until then."""
+    rng = random.Random(f"failover-{seed}")
+    a, b = Rule(26.04, ("data",), 0x31, "redundant"), Rule(26.04, ("-", "data"), 0x31, "redundant")
+    both = Rule(26.04, ("data", "data"), mode="redundant")
+    first, rest = ([[rng.choice((0x55, 0x5A, 0xA5, rng.getrandbits(8)))] for _ in range(n)] for n in (30, 60))
+    return Race({0: a, 1: b}, [(0, dict(objects=first, wire=both, pause=0, gap=(0, 1))), (1, dict(objects=rest, gap=(0, 1), latest=0))], seed, lost_ok=True, bit=8)
+
+
+def race_half_header(seed):
+    """The last 6 bits of the CRC, the high level that ends a frame and one bit of silence are the sync header, 0x3A."""
+    rng = random.Random(f"half-{seed}")
+    rule = Rule(10, ("data",), 3, code="manchester", sync=0x3A, crc="crc8+ones", msb=True)
+
+    def ends_like_it():
+        while True:
+            data = [rng.getrandbits(8) for _ in range(3)]
+            if textbook_crc(in_order(data, rule), rule.crc)[2:] == [0, 0, 1, 1, 1, 0]:
+                return data
+    return Race({2: rule}, [(2, dict(objects=[ends_like_it() for _ in range(12)], flawless=True, latest=0))], seed, bit=8)
+
+
+def race_middle(seed):
+    """The chip starts in the middle of an SPI frame.  Between two words: the others of this frame are right.  Inside a word: nothing of this frame may count."""
+    rng = random.Random(f"middle-{seed}")
+    rule = Rule(10, ("clock", "data", "frame"), 3, "clocked", msb=bool(seed & 1))
+    word = 16 * rule.clocks
+    race = Race({1: rule}, [(1, dict(objects=[[rng.getrandbits(8) for _ in range(4)] for _ in range(8)], latest=4))], seed, bit=8, auto=0, start=-14 * rule.clocks - (1 + seed % 3) * word + 6 - (seed & 1) * 7 * rule.clocks)
+    race.first = 4 if seed & 1 else 1 + seed % 3
+    return race
+
+
+def race_noise(seed):
+    """Every tenth word is damaged: nothing of it may come out, and the lead must not be lost for long."""
+    rng = random.Random(f"noise-{seed}")
+    rules = {0: Rule(17, ("data",), 5, "differential", bits=7), 1: Rule(10, ("frame", "-", "data", "clock"), 6, "clocked", bits=5, msb=True, clkinv=True),
+             3: Rule(9, ("data",), 7, code="manchester", sync=0xD5, crc="crc8+ones")}
+    pair = Rule(17, ("data", "data"), mode="differential", bits=7)
+    return Race(rules, [(0, dict(objects=[[rng.getrandbits(7)] for _ in range(70)], damage=.1, clean=25, wire=pair, glitch=.2, strict=True)),
+                        (1, dict(objects=[[rng.getrandbits(5) for _ in range(rng.randrange(1, 9))] for _ in range(36)], damage=.12, clean=16, strict=True)),
+                        (3, dict(objects=[[rng.getrandbits(8) for _ in range(rng.randrange(1, 9))] for _ in range(25)], damage=.15, clean=9, jitter=1.2, strict=True))], seed, auto=0, lost_ok=True, bit=4)
+
+
 # ================================================================== what the tests run
 ENDS_LIKE_SFD = [0xE9, 0xAE, 0x42, 0x21, 0xD3, 0xEE]     # the last 15 bits of the FCS and the high level behind it are 8 bits of preamble and the SFD
 SCENARIOS = {
@@ -1572,6 +1882,23 @@ SCENARIOS = {
                                                            ("dev", "good", ACK, ())], seed=s),
         "two packets not fetched": lambda s: Usb(usb_packets(random.Random(s), "dev", 8, 6), deaf=(3, 4), gap=20, seed=s),
     },
+}
+SCENARIOS["rules"] = {"five slots": lambda s: Rules(seed=s), "five slots, slow host": lambda s: Rules(seed=s, push_rate=.05)}
+SCENARIOS["race in turn"] = {"UART, SPI and Manchester": race_mix}
+SCENARIOS["race hot"] = {
+    "another rate after a pause": lambda s: race_hot(s, 3000),
+    "another rate without a pause": lambda s: race_hot(s, 0),
+}
+SCENARIOS["race unknown"] = {
+    "a UART that is in no slot": race_unknown,
+    "an inverted UART, empty dictionary": lambda s: race_unknown(s, inverted=True, known=False),
+    "SPI that is in no slot": lambda s: race_unknown(s, clocked=True),
+}
+SCENARIOS["race faults"] = {
+    "one of two wires breaks": race_failover,
+    "damaged words": race_noise,
+    "the end of a frame looks like a sync header": race_half_header,
+    "started in the middle of a frame": race_middle,
 }
 for _m in range(4):
     SCENARIOS[f"spi_controller mode {_m}"] = {

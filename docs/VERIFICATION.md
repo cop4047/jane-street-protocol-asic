@@ -14,11 +14,15 @@ and the RTL on purpose.
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
+| `make adversarial` | what no limit promises: unknown rates, bouncing edges, noise, a protocol change in the middle of a bit, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
+| `make formal` | FIFO, timer, waits and handshakes, for any program | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed | the RTL tests have to notice |
 
 `python3 -m pytest tests` covers the assembler, the model and the programs on the model.
+
+The proofs, the hostile stimuli and what they have shown: [ARCHITECTURE_WHITEPAPER.md](ARCHITECTURE_WHITEPAPER.md).
 
 Three descriptions of the chip are independent of each other: the RTL, the model, which decodes the instructions from docs/ISA.md without the tables of the assembler, and the
 devices, which know the protocols and nothing of the programs. An error has to be made twice in the same way to pass. The model and the RTL have the same author, though, so a
@@ -96,6 +100,7 @@ The programs, `make mutate`: 810 of 856 changes are noticed. The other 46, mostl
 
 * **Nothing is placed and routed.** No clock tree, no wires, no hold check, no static timing analysis with real delays. The gate-level tests use unit delays; they show that synthesis has kept the function, not that it is fast enough.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
-* **No formal proof.** The host link and the FIFO would be small enough for one.
+* **Not everything is proven.** `make formal` proves the FIFO, the timer, the waits and the byte handshakes for any program and any number of clocks. The ALU, the CRC, the line codes and the commands of the host link have
+  only the comparison with the model.
 * **No real devices.** The protocols are checked against models in Python, not against chips, transceivers or analysers.
-* **No second reviewer.** All of it has one author.
+* **No second person.** The RTL, the model and the first tests have one author. The proofs and the hostile tests had a review by a second AI model, not by an engineer.

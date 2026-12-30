@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds and runs one testbench in a directory of its own, so that several can run at the same time.
 
-    python3 run.py core|protocols|random|top|link|gates|gates-link  all|name of a test  shard
+    python3 run.py core|protocols|random|adversarial|top|link|gates|gates-link  all|name of a test  shard
 """
 import os
 import re
@@ -44,6 +44,7 @@ def main(kind, part, shard):
         sources = [os.path.join(ROOT, "build", *f) for f in (("pdk", "sg13cmos5l_udp.v"), ("pdk", "sg13cmos5l_stdcell.v"), ("netlist.v",))]
         defines = {"FUNCTIONAL": 1}
     top, module = {"core": ("proto_core", "test_core"), "protocols": ("proto_core", "test_protocols"), "random": ("proto_core", "test_random"),
+                   "adversarial": ("proto_core", "test_adversarial"),
                    "link": (CHIP, "test_random"), "gates-link": (CHIP, "test_random")}.get(kind, (CHIP, "test_top"))
     sys.path.insert(0, TB)
     os.environ["PYTHONPATH"] = os.pathsep.join([TB, os.environ.get("PYTHONPATH", "")])

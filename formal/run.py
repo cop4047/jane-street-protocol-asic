@@ -4,7 +4,7 @@
     python3 formal/run.py [name ...] [--src DIR] [--keep DIR]       all proofs, or some; --src takes the RTL from another place
     python3 formal/run.py --mutate [name ...] [-k text] [-j jobs]   changes the RTL and expects that a proof fails
 
-For every proof: `prove` is k-induction, so it holds for any number of clocks, and `cover` shows that every situation it speaks about can be reached.
+For every proof: `prove` is k-induction, so it holds for any number of clocks, and `cover` shows that its key situations can be reached.
 The tools are those of the OSS CAD Suite, on the PATH or in $OSS_CAD_SUITE.
 """
 import argparse
@@ -24,22 +24,22 @@ TIMEOUT_S = int(os.environ.get("FORMAL_TIMEOUT", "1800"))
 
 
 class Proof:
-    def __init__(self, top, rtl, props, k=2, cover=20, params=None, fails=None, optional=False, define=""):
+    def __init__(self, top, rtl, props, k=2, cover=20, params=None, fails=None, define=""):
         self.top, self.rtl, self.props, self.k, self.cover = top, rtl, props, k, cover
-        self.params, self.optional, self.define = params or {}, optional, define and f"-D {define}"
+        self.params, self.define = params or {}, define and f"-D {define}"
         self.fails = fails                     # a control: this assertion has to fail
 
 
 CORE = ["proto_sync2.sv", "proto_fifo.sv", "proto_thread.sv", "proto_core.sv"]
-OUTSIDE = {"proto_imem.sv", "proto_host_spi.sv", "proto_rst_sync.sv"}      # not in the core, or replaced; units that J6 to J8 add to it are taken along
+OUTSIDE = {"proto_imem.sv", "proto_host_spi.sv", "proto_rst_sync.sv"}      # not in the core, or replaced; units that J7 and J8 add to it are taken along
 BRIDGE = ["bridge_contract.sv", "bridge_reference.sv", "fifo_props.sv"]
 PROOFS = {
     **{f"fifo_{2 ** a}": Proof("proto_fifo", ["proto_fifo.sv"], ["fifo_props.sv"], cover=2 ** (a + 1) + 6, params={"AW": a}, define="FIFO_ALONE") for a in (1, 2, 3, 4)},
     "timer": Proof("proto_thread", ["proto_thread.sv"], ["timer_props.sv"], cover=16),
     "handshake": Proof("proto_thread", ["proto_thread.sv"], ["handshake_props.sv"], cover=10),
-    "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=44),
+    "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE"),
-    "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24, optional=True),
+    "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24),
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1)},
     # controls: these have to fail, and at this assertion
     **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b}, fails=f"u_contract.{a}")
@@ -75,8 +75,6 @@ def sby(p, mode, src, work, props=None):
 
 def prove(name, src, base):
     p = PROOFS[name]
-    if p.optional and not os.path.exists(os.path.join(src, p.rtl[0])):
-        return name, None, f"skipped: {p.rtl[0]} is not in {os.path.relpath(src, ROOT)}"
     verdict, detail = sby(p, "bmc" if p.fails else "prove", src, os.path.join(base, name))
     if p.fails:
         ok = verdict == "FAIL" and p.fails in detail
@@ -153,9 +151,9 @@ def main():
         with ThreadPoolExecutor(a.j) as pool:
             results = list(pool.map(lambda n: prove(n, src, os.path.abspath(a.keep) if a.keep else tmp), a.names or PROOFS))
     for name, ok, text in results:
-        print(f"{'skip' if ok is None else 'ok  ' if ok else 'FAIL'} {name}: {text}")
-    bad = sum(ok is False for _, ok, _ in results)
-    print(f"{sum(bool(ok) for _, ok, _ in results)} passed, {bad} failed, {sum(ok is None for _, ok, _ in results)} skipped")
+        print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}")
+    bad = sum(not ok for _, ok, _ in results)
+    print(f"{len(results) - bad} passed, {bad} failed")
     return 1 if bad else 0
 
 

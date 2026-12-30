@@ -1,4 +1,4 @@
-// proto_dpll of J6: n/d ticks per clock.  The module is not on this branch yet; run.py proves it wherever `--src` has the file.
+// proto_dpll: n/d ticks per clock.
 //
 // Balance:                  acc = base + (sum of n) - (sum of d, one for each tick)      exact, also if n and d change on the way
 // Range, while d is stable: 0 <= acc < d

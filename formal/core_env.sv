@@ -60,6 +60,40 @@ module core_props #(
     end
 endmodule
 
+// How proto_core connects a thread with its proto_dpll.  timer_props.sv proves what the thread asks for and does with the ticks, dpll_props.sv what the
+// time base makes of its inputs; this is the wire between the two, and the registers of n and d.
+module pll_glue_props (
+    input wire        clk, rst_n, run, run_next, halted,
+    input wire [31:0] instr,
+    input wire [15:0] sig_d,                                        // the operand, if it is a register
+    input wire        ask_load, ask_half, got_tick,                 // the ports of the thread
+    input wire        clr, en, load, half, tick,                    // the ports of proto_dpll
+    input wire [15:0] n, d
+);
+    logic started = 1'b0;
+    always_ff @(posedge clk) started <= 1'b1;
+    wire ok = rst_n;
+    wire        sput = run && !halted && instr[31:27] == 5'b11001;
+    wire [15:0] val  = instr[24] ? instr[15:0] : sig_d;
+    `ALWAYS(a_ports, clr == !run_next && en == (run && !halted) && load == ask_load && half == ask_half && got_tick == tick)
+    `IF_NEXT(a_clear, !run_next, n == '0 && d == '0)
+    `IF_NEXT(a_n, run_next, n == (($past(sput) && $past(instr[19:16]) == 4'd0) ? $past(val) : $past(n)))
+    `IF_NEXT(a_d, run_next, d == (($past(sput) && $past(instr[19:16]) == 4'd1) ? $past(val) : $past(d)))
+    `REACH(c_tick, got_tick && en && n == 16'd2 && d == 16'd5)
+endmodule
+
+bind proto_core pll_glue_props u_pll_glue0 (
+    .clk, .rst_n, .run(run[0]), .run_next(run_next[0]), .halted(halted[0]), .instr(t_instr[0]), .sig_d(t_sig_d[0]),
+    .ask_load(g_thr[0].u_thread.pll_load), .ask_half(g_thr[0].u_thread.pll_half), .got_tick(g_thr[0].u_thread.pll_tick),
+    .clr(g_thr[0].u_pll.clr), .en(g_thr[0].u_pll.en), .load(g_thr[0].u_pll.load), .half(g_thr[0].u_pll.half), .tick(g_thr[0].u_pll.tick),
+    .n(g_thr[0].u_pll.n), .d(g_thr[0].u_pll.d));
+
+bind proto_core pll_glue_props u_pll_glue1 (
+    .clk, .rst_n, .run(run[1]), .run_next(run_next[1]), .halted(halted[1]), .instr(t_instr[1]), .sig_d(t_sig_d[1]),
+    .ask_load(g_thr[1].u_thread.pll_load), .ask_half(g_thr[1].u_thread.pll_half), .got_tick(g_thr[1].u_thread.pll_tick),
+    .clr(g_thr[1].u_pll.clr), .en(g_thr[1].u_pll.en), .load(g_thr[1].u_pll.load), .half(g_thr[1].u_pll.half), .tick(g_thr[1].u_pll.tick),
+    .n(g_thr[1].u_pll.n), .d(g_thr[1].u_pll.d));
+
 bind proto_core core_props #(.AW(AW), .FAW(FAW)) u_core_props (
     .tx_wr_d({g_thr[1].u_tx.wr_data, g_thr[0].u_tx.wr_data}), .raddr({g_thr[1].raddr, g_thr[0].raddr}), .npc({g_thr[1].npc, g_thr[0].npc}),
     .tx_pop({g_thr[1].tx_pop, g_thr[0].tx_pop}), .rx_push({g_thr[1].rx_push, g_thr[0].rx_push}), .*);

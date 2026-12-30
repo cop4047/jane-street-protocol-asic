@@ -12,6 +12,7 @@ specification allows, and says what still has to be true.
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
 
     python3 adversary.py [scenarios of each kind] [first seed]
+    python3 adversary.py damage [frames of each kind]      how much of the damage an 8-bit CRC lets through, and what a limit for LEN is worth
 
 The programs in here are part of the tests, not of examples/.  The frame format is that of BACKLOG.md, J7.  It does not say which CRC-8 is meant and what it covers;
 here it is the polynomial 0x07, least significant bit first like the UART, from 0, over everything between 55 and the CRC.
@@ -261,7 +262,7 @@ def do_frame(rng, payload):
     return [0xAA, 0x55, *body, crc8(body)]
 
 
-def do_parse(line):
+def do_parse(line, longest=LONGEST):
     """What a receiver has to make of [(byte, stop bit)]: ([(accepted, body)], the bytes that go to the host, how many bytes the last frame still waits for).
     Written from the format, not from the program."""
     frames, out, i = [], [], 0
@@ -272,10 +273,10 @@ def do_parse(line):
         if i >= len(line):
             return frames, out, 7 if i == len(line) else 0       # AA 55 were the last two bytes, or there was none
         length = line[i + 5][0] if i + 5 < len(line) else 0
-        size = 6 + (length if length <= LONGEST else 0)
+        size = 6 + (length if length <= longest else 0)
         body = line[i:i + size]
         out += [b for b, _ in body]
-        if length > LONGEST:
+        if length > longest:
             frames.append((False, [b for b, _ in body]))
             out.append(0)
             i += size
@@ -601,6 +602,28 @@ def play(job):
     return kind, s.c, None
 
 
+def damage(job):
+    """One kind of damage, judged by the format alone: the share of the lines on which a frame was accepted, and the mean number of bytes that the last frame still waits for at the end
+    of the line, which it takes from the good frames behind it.  The second with the limit for LEN and without."""
+    kind, n = job
+    rng, accepted, swallowed = random.Random(kind), 0, [0, 0]
+    for _ in range(n):
+        line = do_damage(kind, rng, 40)
+        for i, longest in enumerate((LONGEST, 255)):
+            frames, _, waits = do_parse(line, longest)
+            swallowed[i] += waits
+            if not i:
+                accepted += any(good for good, _ in frames)
+    return f"{kind:16s}{100 * accepted / n:8.3f} %{swallowed[0] / n:10.1f}{swallowed[1] / n:10.1f}"
+
+
+def damage_table(n=40_000):
+    print(f"{'':16s}  accepted  swallowed, LEN <= {LONGEST}, and any LEN")
+    with ProcessPoolExecutor(int(os.environ.get("JOBS", max(os.cpu_count() // 2, 1)))) as pool:
+        for row in pool.map(damage, [(kind, n) for kind in DAMAGE]):
+            print(row)
+
+
 def main(n=200, first=0):
     count, clocks, bad = Counter(), Counter(), 0
     with ProcessPoolExecutor(int(os.environ.get("JOBS", max(os.cpu_count() // 2, 1)))) as pool:
@@ -617,4 +640,6 @@ def main(n=200, first=0):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["damage"]:
+        sys.exit(damage_table(*map(int, sys.argv[2:3])))
     sys.exit(main(*map(int, sys.argv[1:3])))

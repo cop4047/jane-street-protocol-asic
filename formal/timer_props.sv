@@ -8,13 +8,16 @@
 `default_nettype none
 `include "sva.svh"
 
-module timer_props (
+module timer_props #(
+    parameter int AW = 6
+) (
     input wire         clk, run, run_next, halted, active, done, tick, overrun,
     input wire  [31:0] instr,
     input wire  [15:0] per, tcnt, in_edge, in_lvl,
     input wire  [7:0]  frac, tacc,
     input wire  [15:0] cfg,
-    input wire         ticks, expire, phase
+    input wire         ticks, expire, phase, pll_tick, pll_load, pll_half,
+    input wire [AW-1:0] pc, npc
 );
     logic started = 1'b0, run_was = 1'b0;
     always_ff @(posedge clk) begin
@@ -37,7 +40,7 @@ module timer_props (
     wire       m_rx    = cfg[12:11] == 2'd2 && cfg[10];             // Manchester receiver: blind for edges until an expiry
     wire       blind   = m_rx && !phase;
     wire       resync  = cfg[10] && in_edge[cfg[3:0]] && !blind;
-    wire       other   = cfg[13];                                   // J6: the ticks come from the second time base, dpll_props.sv.  0 without it
+    wire       due     = cfg[13] ? pll_tick : expire;               // with DPLL the ticks come from the second time base, dpll_props.sv
     wire       load    = active && (start || resync);
     wire       whole   = start ? !instr[1] : m_rx;                  // else half a period
     wire [15:0] first  = whole ? per : per >> 1;
@@ -99,16 +102,19 @@ module timer_props (
 
     // ------------------------------------------------------------------ no tick is lost in silence, none is invented
     wire [1:0] left = 2'(tick) + 2'(ticks) - 2'(takes);
-    `IF_THEN(a_ticks, !other, ticks == (expire && !blind))
+    `ALWAYS(a_ticks, ticks == (due && !blind))
+    `IF_THEN(a_pll, active, pll_load == load && (!load || pll_half == !whole))               // the second time base restarts with the timer, and with the same part of a period
     `ALWAYS(a_active, active == (run && !halted))
     `IF_THEN(a_wait, active && waits, done == met)
-    `IF_NEXT(a_window, run_next && active && m_rx && !other, phase == $past(!load && (phase || expire)))     // open from the first expiry after an edge to the next edge
+    `IF_THEN(a_stay, active && waits && !met, npc == pc)                                     // a thread that waits does not go on
+    `IF_THEN(a_done, active && !waits && instr[31:28] != 4'b1010, done)                      // and the others do not wait
+    `IF_NEXT(a_window, run_next && active && m_rx, phase == $past(!load && (phase || due)))     // open from the first expiry after an edge to the next edge
     `IF_NEXT(a_shut, run_next && active && start, !phase)
     `IF_NEXT(a_drop, run_next && active && (load || clrtick), !tick)
     `IF_NEXT(a_keep, run_next && active && !load && !clrtick, tick == ($past(left) != 2'd0))
     `IF_NEXT(a_overrun, run_next && active, overrun == ($past(overrun && !clrerr) || $past(left == 2'd2 && !load && !clrtick)))
-    `IF_NEXT(a_frozen, run_next && run && !active, $stable(tcnt) && $stable(tacc) && $stable(tick))
-    `IF_THEN(a_reset, !run_was, tcnt == '0 && tacc == '0 && !tick && !overrun && per == '0 && !had)
+    `IF_NEXT(a_frozen, run_next && run && !active, $stable(tcnt) && $stable(tacc) && $stable(tick) && $stable(phase))
+    `IF_THEN(a_reset, !run_was, tcnt == '0 && tacc == '0 && !tick && !overrun && per == '0 && !had && !phase)
 
     `REACH(c_carry, run && had && expire && gap == {1'b0, per_was} + 17'd1 && per_was == 16'd2)
     `REACH(c_lost, run && overrun)
@@ -119,9 +125,13 @@ module timer_props (
     `REACH(c_tclr, clrtick && tick && !start)
     `REACH(c_clrerr, clrerr && overrun)
     `REACH(c_frozen, $past(run && !active && tcnt != '0) && run)
+    `REACH(c_open, active && m_rx && phase && $past(run_next && active && m_rx && !phase && expire))
+    `REACH(c_open_pll, active && m_rx && phase && $past(run_next && active && m_rx && !phase && cfg[13] && pll_tick))
+    `REACH(c_pll, active && cfg[13] && ticks && !expire && takes)
+    `REACH(c_pll_only, active && cfg[13] && expire && !ticks && !blind)
     `REACH(c_change, run && had && expire && per != per_was && per != '0)
 endmodule
 
-bind proto_thread timer_props u_timer_props (.cfg(16'(cfg)), .*);
+bind proto_thread timer_props #(.AW(AW)) u_timer_props (.cfg(16'(cfg)), .*);
 
 `default_nettype wire

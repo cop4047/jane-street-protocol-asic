@@ -5,6 +5,8 @@ specification allows, and says what still has to be true.
     unknown_baud    a UART whose rate nobody tells the chip: a program measures it and then has to receive every byte
     noisy_edges     contacts that bounce: every edge is a burst of pulses, as wide as the receiver can stand.  Every byte still has to be right
     line_storm      noise, breaks, a wrong rate.  Anything may arrive meanwhile, but after 12 bits of rest every byte has to be right again
+    hostile_learner examples/auto_uart.s and the learner of the chip, behind noise, breaks, Manchester code, a square wave or bytes of another rate, cut off in the middle
+                    of a bit.  It may be wrong for a while, but it has to find the true rate by itself, and from then on everything is right, in both directions
     hot_shift       the host changes the protocol of thread 1 in the middle of a bit, again and again, and thread 0 must not move one edge
     malformed_do    binary frames AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | PAYLOAD | CRC8, damaged in every way; the chip has to judge each one right
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
@@ -110,6 +112,9 @@ class UnknownBaud(Line):
         assert self.from_chip[1] == self.sent, (self.from_chip[1], self.sent)
 
 
+
+
+
 # ================================================================== edges that are none
 def bounce(wave, before, after, rng, pulses=4):
     """Every change of the level becomes an odd number of changes, from `before` clocks too early to `after` clocks too late, but not into the next edge.
@@ -139,33 +144,52 @@ class NoisyEdges(Uart):
         self.wave = deque(bounce(self.wave, early * self.bit, late * self.bit, self.rng))
 
 
+def storm(rng, attacks, bit, t):
+    """What disturbs a line from t on: ([(time, level)], its end, [the breaks]).  attacks: [(kind, length in bits)], and a third value
+    for how much longer than ours its symbols are, else that is drawn."""
+    wave, breaks = [], []
+    for kind, bits, *factor in attacks:
+        stop, level = t + bits * bit, 1
+
+        def longer(a, b):
+            return factor[0] if factor else log_uniform(rng, a, b)
+        if kind == "break":
+            wave += [(t, 0), (stop, 1)]
+            breaks.append((t, stop))
+        elif kind in ("wrong rate", "cut"):    # cut: it ends anywhere, also in the middle of a bit
+            frames = [(rng.getrandbits(8), 1, 0) for _ in range(max(1, int(bits / 10)))]
+            w, end = uart_wave(frames, bit * longer(.125, 8), t)
+            stop = end if kind == "wrong rate" else t + (end - t) * rng.uniform(.3, 1)
+            wave += [x for x in w if x[0] < stop]
+        elif kind in ("square", "manchester"):
+            half = bit * longer(.3, 4)
+            while t < stop:
+                level ^= 1
+                wave.append((t, level))
+                t += half * (1 if kind == "square" else rng.choice((1, 2)))
+        else:                                  # how long a level lasts, in clocks
+            a, b = {"needles": (.05, 1.5), "noise": (.5, bit), "slow noise": (.3 * bit, 3 * bit)}[kind]
+            while t < stop:
+                level ^= 1
+                wave.append((t, level))
+                t += log_uniform(rng, a, b)
+        wave.append((stop, 1))
+        t = stop
+    return wave, t, breaks
+
+
 class LineStorm(Uart):
     REST = 12                                  # bits; a receiver that has seen a start bit in the noise needs 10 to be back
 
     def __init__(self, rate, storms, seed=0, rest=REST, **kw):
         super().__init__(rate, seed=seed, **kw)
         rng, bit = self.rng, self.bit
-        # A line that is held low for longer than a frame has no byte in it.  A shorter time does look like one: three bits low are 0xFC.
-        self.quiet = all(kind == "break" and bits >= 10 for kind, bits in storms)
         self.early = [rng.getrandbits(8) for _ in range(rng.randrange(4))]            # it does not begin with the storm
         wave, t = uart_wave([(b, 1, 0) for b in self.early], bit, 3 * bit)
-        t, level = t + bit, 1
-        for kind, bits in storms:
-            stop = t + bits * bit
-            if kind == "break":
-                wave += [(t, 0), (stop, 1)]
-            elif kind == "wrong rate":
-                frames = [(rng.getrandbits(8), 1, 0) for _ in range(max(1, int(bits / 10)))]
-                w, stop = uart_wave(frames, bit * log_uniform(rng, .125, 8), t)
-                wave += w
-            else:                              # how long a level lasts, in clocks
-                a, b = {"needles": (.05, 1.5), "noise": (.5, bit), "slow noise": (.3 * bit, 3 * bit)}[kind]
-                while t < stop:
-                    level ^= 1
-                    wave.append((t, level))
-                    t += log_uniform(rng, a, b)
-            wave.append((stop, 1))
-            t, level = stop, 1
+        t += bit
+        more, t, breaks = storm(rng, storms, bit, t)
+        wave += more
+        self.silent = [[a + 11 * bit, b, None] for a, b in breaks]
         self.calm, self.before_calm = t + rest * bit, None
         shift = self.calm - self.wave[0][0]
         self.wave = deque(wave + [(a + shift, v) for a, v in self.wave])
@@ -174,14 +198,19 @@ class LineStorm(Uart):
 
     def observe(self, e):
         super().observe(e)
+        n = len(self.from_chip[1]) + len(e.rx[1].q)
         if self.before_calm is None and self.c >= self.calm:
-            self.before_calm = len(self.from_chip[1]) + len(e.rx[1].q)
+            self.before_calm = n
+        # A line that is held low has no byte in it.  One that began before may still end in its first 11 bits.
+        for s in self.silent:
+            if s[0] <= self.c < s[1]:
+                s[2] = n if s[2] is None else s[2]
+                assert n == s[2], "a byte out of a break"
 
     def check(self, e):
         got, k, n = self.from_chip[1], len(self.early), self.before_calm
         assert got[:k] == self.early, f"before the storm {got[:k]}, expected {self.early}"
         assert got[n:] == self.expected, f"after the storm {got[n:]}, expected {self.expected}"
-        assert n == k or not self.quiet, f"bytes out of a break: {got[k:n]}"
         self.from_chip[1] = self.expected
         super().check(e)
 
@@ -336,7 +365,7 @@ def do_damage(kind, rng, longest):
     elif kind == "delete":
         f.pop(rng.randrange(2, len(f)))
     elif kind == "long len":
-        f[7] = rng.randrange(f[7] + 1, longest + 1)
+        f[7] = rng.choice((rng.randrange(f[7] + 1, longest + 1), rng.randrange(LONGEST + 1, 256)))      # the second: more than the program accepts
     elif kind == "short len":
         f[7] = rng.randrange(f[7])
     elif kind == "no sync":
@@ -402,7 +431,9 @@ class StalledHost(Line):
         line += [(0, 1, 0)] * (LONGEST + 10)   # the longest frame that a wrong length can begin
         line += [(b, 1, 0) for f in self.sent[-2:] for b in f]
         self.send(line, CLK / rate, 20)
-        self.window = [20 + 10 * self.bit * starts[i] for i in stall]
+        # It ends in the stop bit before some byte, so the receiver is in step again at once and only the CRC can tell; or anywhere.
+        end = starts[stall[1]] + rng.randrange(8) - (rng.uniform(.02, .08) if rng.random() < .7 else rng.random())
+        self.window = [20 + 10 * self.bit * a for a in (starts[stall[0]], end)]
         self.was_full = False
 
     def host(self, e):
@@ -420,12 +451,92 @@ class StalledHost(Line):
             i += size + 1
         assert i == len(got)
         bodies = [f[2:-1] for f in self.sent]
-        strange = [b for b in good if b not in bodies]
-        assert len(strange) <= 1, f"called good and never sent: {strange}"      # one in 256 mutilated frames has a CRC that fits
+        self.strange = [b for b in good if b not in bodies]                     # one stall mutilates one frame, so only many runs can tell: tests/test_adversarial.py
+        assert len(self.strange) <= 1, self.strange
         good = [b for b in good if b in bodies]
         assert good == [b for b in bodies if b in good], "in the order in which they were sent"
         assert good[-2:] == bodies[-2:], "the frames after the stall"
         assert len(good) < len(bodies), "nothing was lost, so nothing was tested"
+
+
+# ================================================================== the learner in bad company
+class HostileLearner(Scenario):
+    """examples/auto_uart.s after something that is no UART, or one of another rate.  What it learned from that may be wrong, and it notices that only by a low stop bit.  So the other
+    side goes on sending, in blocks.  Two things are owed to the program, else it can stay wrong for ever; test_adversarial.py shows both.
+    * Pauses of eleven bits of the *wrong* rate, because it looks for a start bit only behind so many high ones.  The attacks have symbols of up to 8 bits: every second pause is 8 times as long.
+    * Some bytes without a gap: if its bits are 6 to 15 % too long, it takes the stop bit for bit 7, and samples the gap instead of the stop bit.
+    When a whole block has arrived, everything has to be right from then on: each byte of the next two blocks and nothing else, and the answers.
+    The rate is right to 1.5 % if it was measured on the true signal alone.  If the measurement had begun before that, it may be a mixture.  Then it can be wrong by as much as a receiver
+    does not notice, half a bit in 9.5, and the answers have the wrong rate, too."""
+    limit = 4_000_000
+    BLOCK = 60                                 # bytes; the learner needs about 50
+    BLOCKS = 12                                # in which the rate has to be found
+    TOLERANCE = .015                           # docs/FIRMWARE.md: 1 %, and 1.3 % near 130 clocks
+    UNNOTICED = .5 / 9.5
+
+    def __init__(self, bit, attacks, seed=0, blocks=BLOCKS, slow=8, dense=40, gaps=(0, 3), **kw):
+        """slow: how much longer the long pauses are.  dense: so many bytes of a block have no gap behind them, and the others have one of `gaps` bits."""
+        super().__init__([("auto_uart.s", {})], seed, **kw)
+        self.bit, self.blocks, self.slow, self.dense, self.gaps = bit, blocks, slow, dense, gaps
+        wave, self.t, _ = storm(self.rng, attacks, bit, 3 * bit)
+        self.calm, self.began, self.was = self.t, 0, (0, 0)
+        self.wave = deque(wave)
+        self.rx, self.line, self.good, self.n = 1, [], 0, 0
+        self.block, self.mark, self.say = None, 0, None
+        self.to_chip[0].append(0x69)           # to be sent when it believes that it knows a rate; it must not get stuck with it
+
+    def next(self, e):
+        """The pause behind a block is over.  Has the block arrived?"""
+        if self.block is not None:
+            got = self.from_chip[1][self.mark:]
+            assert got == self.block or not self.good, f"block {self.n}: the rate was known, and then {got}, not {self.block}"
+            self.good += got == self.block
+        self.mark = len(self.from_chip[1])
+        if self.good == 3:
+            assert e.tx[0].empty and not self.to_chip[0], "the byte from before is still there"
+            self.say, self.answer = self.c, [self.rng.getrandbits(8) for _ in range(4)]
+            self.to_chip[0].extend(self.answer)
+            return
+        self.n += 1
+        assert self.n <= self.blocks, f"not found in {self.blocks} blocks: {self.bit} clocks per bit, not {e.th[1].pll_d}/{e.th[1].pll_n}"
+        self.block = [self.rng.getrandbits(8) for _ in range(self.BLOCK)]
+        gaps = [0] * self.dense + [self.rng.uniform(*self.gaps) for _ in range(self.BLOCK - self.dense)]
+        wave, end = uart_wave([(b, 1, g) for b, g in zip(self.block, gaps)], self.bit, max(self.t, self.c + 1))
+        self.wave.extend(wave)
+        self.t = end + 14 * self.bit * (self.slow if self.n % 2 else 1)
+
+    def observe(self, e):
+        super().observe(e)
+        # The last time that the learner began to measure: a new search for the shortest run, or a shorter one than all before, which throws the average away
+        ln = e.learner
+        now = ln.state, ln.tmin
+        if now != self.was and (ln.state == ln.TMIN != self.was[0] or (ln.state == ln.AVG and self.was[0] in (ln.AVG, ln.MEAS))):
+            self.began = self.c
+        self.was = now
+
+    def clock(self, e):
+        if self.say is None and self.c + 1 > self.t:
+            self.next(e)
+        return super().clock(e)
+
+    def wires(self, uo, uio, oe):
+        self.line.append(uo & 1)
+        while self.wave and self.wave[0][0] < self.c + 1:
+            self.rx = self.wave.popleft()[1]
+        return 0xFE | self.rx, 0xFF
+
+    def finished(self):
+        return self.say is not None and self.c > self.say + 60 * self.bit
+
+    def check(self, e):
+        n, d = e.th[1].pll_n, e.th[1].pll_d
+        self.pure = self.began > self.calm + 4                      # an edge needs four clocks through the synchroniser and the filter
+        assert abs(d / n / self.bit - 1) < (self.TOLERANCE if self.pure else self.UNNOTICED), f"{d}/{n} clocks per bit, it is {self.bit}, learned {'after' if self.pure else 'during'} the attack"
+        assert (e.th[0].pll_n, e.th[0].pll_d) == (n, d), "thread 0 has another rate than thread 1"
+        assert len(self.from_chip[1]) == self.mark, "bytes out of a line at rest"
+        got, starts = uart_decode(self.line[self.say:], d / n)
+        assert got == self.answer, (got, self.answer)
+        assert starts[0] < 6 * d / n and abs(starts[-1] - starts[0] - 30 * d / n) < .5 * d / n, "it has to answer at once and without gaps"
 
 
 # ================================================================== another protocol in the middle of everything
@@ -549,6 +660,12 @@ def line_storm(rng, seed, wide):
     return LineStorm(round(log_uniform(rng, 400_000, 3_000_000)), storms, seed, error=rng.uniform(-.03, .03), n=rng.randrange(5, 9))
 
 
+def hostile_learner(rng, seed, wide):
+    kinds = STORMS + ("cut", "square", "manchester")
+    attacks = [(rng.choice(kinds), rng.uniform(20, 700)) for _ in range(rng.randrange(1, 4))]
+    return HostileLearner(log_uniform(rng, 9, 130 if wide else 14), attacks, seed)
+
+
 def malformed_do(rng, seed, wide):
     third = [DAMAGE[(3 * i + seed) % len(DAMAGE)] for i in range(5)]       # three seeds in a row have every kind
     kinds = rng.sample(third, 5) + (rng.choices(DAMAGE, k=rng.randrange(6)) if wide else [])
@@ -583,7 +700,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hot_shift, malformed_do, stalled_host)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, stalled_host)}
 
 
 def draw(kind, seed, wide=False):

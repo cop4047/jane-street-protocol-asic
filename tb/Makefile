@@ -12,7 +12,7 @@
 #   make area            synthesis for the IHP cells, compared with the budget (YOSYS=path)
 #   make gates           the pin-level tests on build/netlist.v (scripts/fetch_cells.sh and scripts/synth_yosys.ys first)
 #   make lint            Verilator -Wall
-#   make formal          the proofs of formal/ (OSS CAD Suite on the PATH or in OSS_CAD_SUITE)
+#   make formal          the proofs of formal/, and known mistakes that they have to notice (OSS CAD Suite on the PATH or in OSS_CAD_SUITE)
 # CORE_SHARDS=n CORE_PROGRAMS=n   how many independent random runs, and how many programs in each
 # RANDOM_SHARDS=n RANDOM_CLOCKS=n RANDOM_TRANSACTIONS=n FUZZ_BOARDS=n   the same for `make random` and `make fuzz`
 SHELL       := /bin/bash
@@ -53,12 +53,12 @@ link-%:
 gates-link-%:
 	$(RUN) gates-link test_host_link $*
 ADVERSARIAL_SHARDS ?= 3
-ATTACKS := unknown_baud noisy_edges line_storm hot_shift malformed_do stalled_host
+ATTACKS := unknown_baud noisy_edges line_storm hostile_learner hot_shift malformed_do stalled_host
 adversarial: $(foreach s,$(shell seq 1 $(ADVERSARIAL_SHARDS)),$(addsuffix .$(s),$(addprefix adversarial-,$(ATTACKS))))
 adversarial-%:
 	$(RUN) adversarial test_$(basename $*) $(subst .,,$(suffix $*))
 formal:
-	cd $(ROOT) && python3 formal/run.py
+	cd $(ROOT) && python3 formal/run.py && python3 formal/run.py --faults
 fuzz:
 	cd $(ROOT)/tb && python3 fuzz.py $(FUZZ_BOARDS)
 mutate-rtl:

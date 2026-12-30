@@ -2,6 +2,7 @@
 """Formal proofs with SymbiYosys.  The properties are bound to the files of src/, which stay as they are.
 
     python3 formal/run.py [name ...] [--src DIR] [--keep DIR]       all proofs, or some; --src takes the RTL from another place
+    python3 formal/run.py --faults [name ...]                        known mistakes, each of which has to break its proof
     python3 formal/run.py --mutate [name ...] [-k text] [-j jobs]   changes the RTL and expects that a proof fails
 
 For every proof: `prove` is k-induction, so it holds for any number of clocks, and `cover` shows that its key situations can be reached.
@@ -10,6 +11,7 @@ The tools are those of the OSS CAD Suite, on the PATH or in $OSS_CAD_SUITE.
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,9 +26,11 @@ TIMEOUT_S = int(os.environ.get("FORMAL_TIMEOUT", "1800"))
 
 
 class Proof:
-    def __init__(self, top, rtl, props, k=2, cover=20, params=None, fails=None, define=""):
+    def __init__(self, top, rtl, props, k=2, cover=20, params=None, fails=None, define="", witness="", search=True):
         self.top, self.rtl, self.props, self.k, self.cover = top, rtl, props, k, cover
         self.params, self.define = params or {}, define and f"-D {define}"
+        self.witness = witness and f"-D {witness}"          # only for the covers: a given stimulus, where the way is too long to be searched
+        self.search = search                   # for --mutate: is a way from the reset to a violation short enough to be found?
         self.fails = fails                     # a control: this assertion has to fail
 
 
@@ -40,6 +44,7 @@ PROOFS = {
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE"),
     "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24),
+    "learner": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv"], cover=160, define="IN_LEARNER", witness="WITNESS", search=False),
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1)},
     # controls: these have to fail, and at this assertion
     **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b}, fails=f"u_contract.{a}")
@@ -54,8 +59,9 @@ def sby(p, mode, src, work, props=None):
     depth = p.k if mode == "prove" else p.cover
     params = " ".join(f"-G {k}={v}" for k, v in p.params.items())
     names = " ".join(os.path.basename(f) for f in files if not f.endswith(".svh"))
-    text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "smtbmc yices",
-                      "[script]", f"read_slang {p.define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", "check -assert", "[files]", *files, ""])
+    define = p.define + " " + (p.witness if mode == "cover" else "")
+    text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "btor btormc" if mode == "cover" else "smtbmc yices",
+                      "[script]", f"read_slang {define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", "check -assert", "[files]", *files, ""])
     os.makedirs(work, exist_ok=True)
     cfg = os.path.join(work, f"{mode}.sby")
     with open(cfg, "w", encoding="utf-8") as f:
@@ -86,9 +92,66 @@ def prove(name, src, base):
 
 
 # ------------------------------------------------------------------ do the proofs notice a change?  The changes are those of tb/mutation_test.py.
-JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_thread.sv": ["timer", "handshake"]}
-# proto_thread.sv: only the lines that these two proofs are about, not the decoder of the pins or the CRC
-SCOPE = {"proto_thread.sv": r"\b(expire|ticks|avail|t_first|t_acc|t_lost|tcnt|tacc|tick|consume|restart|resync|tclr|ff_ready|ff_go|tx_pop|rx_push|rx_data|rxovf|overrun)\b"}
+JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_thread.sv": ["timer", "handshake"]}
+# proto_thread.sv: only the lines that these two proofs are about, not the decoder of the pins or the CRC.  proto_learner.sv: the lines that measure, count and take the steps, not
+# the comparisons that make the verdict
+SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|ticks|un|clocks|units|counting|restart|refind|synced|waited|w0|w1|hm|hg) *(<=|=[^=])|\bstate *<=|\bdone *<=|\bk *<=|m\[4\*i|q\[p\]",
+         "proto_thread.sv": r"\b(expire|ticks|avail|t_first|t_acc|t_lost|tcnt|tacc|tick|consume|restart|resync|tclr|ff_ready|ff_go|tx_pop|rx_push|rx_data|rxovf|overrun)\b"}
+
+
+# Mistakes that a reviewer put to these proofs; earlier versions let the first 20 pass.  Each of them has to break the proof that is named.
+START = "        end else if (active) begin\n"
+FAULTS = {                                     # title: (proof, file, old, new, old, new, ...)
+    "a thread starts with a tick": ("timer", "proto_thread.sv", START + "            if (pll_load)", "        end else if (!run) begin\n            tick <= 1'b1;\n" + START + "            if (pll_load)"),
+    "a thread starts with errors": ("timer", "proto_thread.sv", START + "            pc ", "        end else if (!run) begin\n            overrun <= 1'b1;\n            rxovf <= 1'b1;\n" + START + "            pc "),
+    "a halted thread forgets its errors": ("handshake", "proto_thread.sv", START + "            pc ", "        end else if (halted) begin\n            rxovf <= 1'b0;\n" + START + "            pc "),
+    "a waiting thread goes on": ("timer", "proto_thread.sv", "pc      <= npc;", "pc      <= (!is_fifo && !done) ? pc + 1'b1 : npc;"),
+    "push of cfg, crc, pins sends 0": ("handshake", "proto_thread.sv", "assign rx_data  = ff_high", "assign rx_data  = (rsel > 4'd4) ? 8'd0 : ff_high"),
+    "pull pc does not jump": ("handshake", "proto_thread.sv", "(wr_r == R_PC) && !is_br;", "(wr_r == R_PC) && !is_br && !is_fifo;"),
+    "n and d survive a reset": ("core", "proto_core.sv", "if (!run_next[t]) begin", "if (!run_next[t] && rst_n) begin"),
+    "wrong byte from the FIFO to the thread": ("core", "proto_core.sv", ".tx_data(tx_d)", ".tx_data(~tx_d)"),
+    "wrong byte from the thread to the FIFO": ("core", "proto_core.sv", ".wr_data(rx_d)", ".wr_data(~rx_d)"),
+    "the run bits are swapped": ("core", "proto_core.sv", "h_run_we ? h_run : run", "h_run_we ? {h_run[0], h_run[1]} : run"),
+    "every level is an edge": ("core", "proto_core.sv", "in_edge = in_lvl ^ s3", "in_edge = ~(in_lvl ^ s3)"),
+    "programs are not written": ("core", "proto_core.sv", ".we(h_prog_we && sel)", ".we(1'b0)"),
+    "programs are read at 0": ("core", "proto_core.sv", "            else if (h_prog_re && sel) raddr = h_addr;\n", ""),
+    "sget swaps n and d": ("core", "proto_core.sv", "S_PLL_N:  sig_q = pll_n;", "S_PLL_N:  sig_q = pll_d;", "S_PLL_D:  sig_q = pll_d;", "S_PLL_D:  sig_q = pll_n;"),
+    "a large remainder does not tick": ("dpll", "proto_dpll.sv", "tick <= on && !diff[17];", "tick <= on && !diff[17] && !bug;", ": diff[17] ? sum", ": (diff[17] || bug) ? sum",
+                                        "    wire        on   = |d;", "    wire        on   = |d;\n    wire        bug  = !load && !sum[16] && {1'b0, acc} > {1'b0, d} + 17'd1;"),
+    "a full FIFO of the other thread": ("core", "proto_core.sv", ".rx_full, .rx_data(rx_d)", ".rx_full(rx_full || run[1-t]), .rx_data(rx_d)"),
+    "sput sends the number of the register": ("handshake", "proto_thread.sv", "assign sig_d  = rb;", "assign sig_d  = instr[15:0];"),
+    "a wait that is over does not go on": ("timer", "proto_thread.sv", "if (!fin || stop) npc = pc;", "if (!fin || stop || wkind != 3'd0) npc = pc;"),
+    "the sum of the units wraps": ("learner", "proto_learner.sv", "&& !clocks[16] && !units[8])", "&& !clocks[16])"),
+    "clock and data are exchanged in EVAL": ("learner", "proto_learner.sv", "low = m[{prim, pj}], during = m[{pj, prim}]", "low = m[{pj, prim}], during = m[{prim, pj}]"),
+    "a run may have no clocks": ("learner", "proto_learner.sv", "rc <= pe ? 16'd1", "rc <= pe ? 16'd0"),
+    "n and d are swapped at the end": ("learner", "proto_learner.sv", "{unit_n, unit_d} <= {fn, fd}", "{unit_n, unit_d} <= {fd[7:0], 8'd0, fn}"),
+    "the learner does not stop in AVG": ("learner", "proto_learner.sv", "if (stop && state != EVAL) begin", "if (stop && state != EVAL && state != AVG) begin"),
+    "a run is counted in two classes": ("learner", "proto_learner.sv", "if (odd)          hm <=", "if (odd || gap)   hm <="),
+}
+
+
+def faults(src, names, jobs):
+    def one(title):
+        name, file, *change = FAULTS[title]
+        with tempfile.TemporaryDirectory(prefix="ffault_") as d:
+            shutil.copytree(src, os.path.join(d, "src"))
+            path = os.path.join(d, "src", file)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            for old, new in zip(change[::2], change[1::2]):
+                assert text.count(old) == 1, f"{title}: {old!r} is {text.count(old)} times in {file}"
+                text = text.replace(old, new)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            verdict, detail = sby(PROOFS[name], "prove", os.path.join(d, "src"), os.path.join(d, name))
+        return title, verdict in ("FAIL", "UNKNOWN"), f"{name}: {verdict} {detail[:200]}"
+    with ThreadPoolExecutor(jobs) as pool:
+        results = list(pool.map(one, [t for t, f in FAULTS.items() if not names or f[0] in names]))
+    for title, ok, text in results:
+        print(f"{'noticed' if ok else 'MISSED '} {title}: {text}")
+    bad = sum(not ok for _, ok, _ in results)
+    print(f"{len(results) - bad} noticed, {bad} missed")
+    return 1 if bad else 0
 
 
 def mutate(src, names, text_filter, jobs):
@@ -106,13 +169,15 @@ def mutate(src, names, text_filter, jobs):
     def one(job):
         file, n, what, text = job
         with tempfile.TemporaryDirectory(prefix="fmut_") as d:
-            os.makedirs(os.path.join(d, "src"))
+            shutil.copytree(src, os.path.join(d, "src"))
             with open(os.path.join(d, "src", file), "w", encoding="utf-8") as f:
                 f.write(text)
             verdicts = []
             for name in JUDGES[file]:
                 where = os.path.join(d, "src"), os.path.join(d, name)
                 v, detail = sby(PROOFS[name], "prove", *where)
+                if v == "UNKNOWN" and not PROOFS[name].search:
+                    return job, "proof lost", f"{name}: {detail}"
                 if v == "UNKNOWN":             # the induction fails, so the proof is gone; is there also a way from reset to a violation?
                     v = sby(PROOFS[name], "bmc", *where)[0]
                     if v == "PASS":
@@ -120,12 +185,12 @@ def mutate(src, names, text_filter, jobs):
                 if v == "FAIL":
                     return job, "counterexample", name
                 verdicts.append(v)
-            return job, "missed" if set(verdicts) == {"PASS"} else "not compiled", str(verdicts)
+            return job, "missed" if set(verdicts) == {"PASS"} else "no verdict" if "TIMEOUT" in verdicts else "not compiled", str(verdicts)
     count = Counter()
     with ThreadPoolExecutor(jobs) as pool:
         for (file, n, what, _), verdict, detail in pool.map(one, work):
             count[file, verdict] += 1
-            if verdict != "counterexample":
+            if verdict not in ("counterexample", "proof lost"):
                 print(f"{verdict.upper()} {file}:{n}: {what} {detail if verdict != 'missed' else ''}", flush=True)
     for (file, verdict), k in sorted(count.items()):
         print(f"{file}: {k} {verdict}")
@@ -138,6 +203,7 @@ def main():
     ap.add_argument("--src", default=SRC)
     ap.add_argument("--keep", help="leave logs and traces in this directory")
     ap.add_argument("--mutate", action="store_true")
+    ap.add_argument("--faults", action="store_true", help="the proofs have to notice every one of FAULTS")
     ap.add_argument("-k", default="")
     ap.add_argument("-j", type=int, default=max(os.cpu_count() // 3, 1))
     a = ap.parse_args()
@@ -145,6 +211,8 @@ def main():
     unknown = set(a.names) - set(PROOFS)
     if unknown:
         ap.error(f"no such proof: {', '.join(sorted(unknown))}")
+    if a.faults:
+        return faults(src, a.names, a.j)
     if a.mutate:
         return mutate(src, a.names, a.k, a.j)
     with tempfile.TemporaryDirectory(prefix="formal_") as tmp:

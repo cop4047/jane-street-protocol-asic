@@ -97,7 +97,8 @@ module timer_props #(
             extra    <= ({1'b0, tacc} + {1'b0, frac}) >= 9'd256;
         end else if (active && per != '0) gap <= gap + 17'd1;
     `IF_THEN(a_gap, had, {1'b0, gap} + {2'b00, tcnt} == {2'b00, per_was} + 18'(extra) && gap != '0)
-    `IF_THEN(a_exact, had && frac_was == '0, !extra)
+    `IF_THEN(a_whole, had && frac_was == '0, !extra)
+    `IF_THEN(a_exact, run && had && expire && frac_was == '0, gap == {1'b0, per_was})
     `IF_THEN(a_dist, run && had && expire, gap == {1'b0, per_was} || gap == {1'b0, per_was} + 17'd1)
 
     // ------------------------------------------------------------------ no tick is lost in silence, none is invented
@@ -107,13 +108,20 @@ module timer_props #(
     `ALWAYS(a_active, active == (run && !halted))
     `IF_THEN(a_wait, active && waits, done == met)
     `IF_THEN(a_stay, active && waits && !met, npc == pc)                                     // a thread that waits does not go on
+    `IF_NEXT(a_pc, run_next && active, pc == $past(npc))
+    // and one whose wait is over does go on.  (With the codes MANCH and USB an instruction can run twice, so these are left out.)
+    wire       event_on = active && !instr[31] && met && !cfg[12];
+    `IF_THEN(a_go, (event_on && instr[9:8] == 2'd0) || (ctl && !instr[5]), npc == pc + 1'b1)
+    `IF_THEN(a_jump, event_on && instr[9:8] == 2'd2, npc == instr[AW-1:0])
+    `IF_THEN(a_branch, event_on, npc == pc + 1'b1 || npc == instr[AW-1:0])
     `IF_THEN(a_done, active && !waits && instr[31:28] != 4'b1010, done)                      // and the others do not wait
     `IF_NEXT(a_window, run_next && active && m_rx, phase == $past(!load && (phase || due)))     // open from the first expiry after an edge to the next edge
     `IF_NEXT(a_shut, run_next && active && start, !phase)
     `IF_NEXT(a_drop, run_next && active && (load || clrtick), !tick)
     `IF_NEXT(a_keep, run_next && active && !load && !clrtick, tick == ($past(left) != 2'd0))
     `IF_NEXT(a_overrun, run_next && active, overrun == ($past(overrun && !clrerr) || $past(left == 2'd2 && !load && !clrtick)))
-    `IF_NEXT(a_frozen, run_next && run && !active, $stable(tcnt) && $stable(tacc) && $stable(tick) && $stable(phase))
+    // halted, or in the clock before the first instruction
+    `IF_NEXT(a_frozen, run_next && !active, $stable(tcnt) && $stable(tacc) && $stable(tick) && $stable(phase) && $stable(overrun) && $stable(pc))
     `IF_THEN(a_reset, !run_was, tcnt == '0 && tacc == '0 && !tick && !overrun && per == '0 && !had && !phase)
 
     `REACH(c_carry, run && had && expire && gap == {1'b0, per_was} + 17'd1 && per_was == 16'd2)

@@ -1,8 +1,10 @@
 """The hostile scenarios of tb/adversary.py on the golden model, and the controls: each of them has to fail when there is a reason to.
 tb/test_adversarial.py plays them on the RTL."""
+import multiprocessing
 import os
 import random
 import sys
+from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 
@@ -11,19 +13,34 @@ import adversary as adv  # noqa: E402
 from board import run_on_model  # noqa: E402
 
 SEEDS = int(os.environ.get("ADVERSARIAL_SEEDS", "8"))
+WORKERS = min(8, max((os.cpu_count() or 1) // 2, 1))
+
+
+
+def parallel(function, jobs):
+    """In processes that are copies of this one.  Others would have to import this file, and there is one of the same name in tb/."""
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return list(map(function, jobs))
+    with ProcessPoolExecutor(WORKERS, multiprocessing.get_context("fork")) as pool:
+        return list(pool.map(function, jobs))
+
+
+def why(scenario, words=None):
+    """The reason why it fails, or an empty text."""
+    try:
+        run_on_model(scenario, words)
+    except Exception as e:                          # an assertion, or a device that got something it cannot make sense of
+        return f"{type(e).__name__} {e}"
+    return ""
 
 
 def fails(scenario, words=None):
-    try:
-        run_on_model(scenario, words)
-    except Exception:                          # an assertion, or a device that got something it cannot make sense of
-        return True
-    return False
+    return bool(why(scenario, words))
 
 
 @pytest.mark.parametrize("kind", adv.KINDS)
 def test_attacks(kind):
-    failures = [f for f in (adv.play((kind, seed))[2] for seed in range(SEEDS)) if f]
+    failures = [f for _, _, f in parallel(adv.play, [(kind, seed) for seed in range(SEEDS)]) if f]
     assert not failures, "\n".join(failures)
 
 
@@ -39,6 +56,62 @@ def test_wider_bouncing_is_noticed():
 
 def test_without_rest_after_a_storm_bytes_are_lost():
     assert sum(fails(adv.LineStorm(1_000_000, [("noise", 40)], seed, rest=0.5)) for seed in range(20)) >= 5
+
+
+def learner_after(wrong, seed, **kw):
+    """The learner has taken a square wave for the signal, with symbols `wrong` times as long as the bits that follow."""
+    return adv.HostileLearner(12, [("square", 400 * wrong, wrong)], seed, **kw)
+
+
+@pytest.mark.parametrize("wrong, never", [(2.5, {"slow": 1}), (1.1, {"dense": 0, "gaps": (1, 3)})], ids=["pauses", "gaps"])
+def test_a_wrong_rate_can_stay_for_ever(wrong, never):
+    """Two limits of examples/auto_uart.s that docs/FIRMWARE.md does not have.  Without pauses of eleven of its own long bits it never looks for a start bit again, so it never sees a
+    wrong stop bit either.  And if its bits are 10 % too long, each gap of a bit or more looks like a stop bit."""
+    for seed in range(3):
+        assert not fails(learner_after(wrong, seed))
+        reason = why(learner_after(wrong, seed, **never))
+        assert "not found in 12 blocks" in reason, reason
+        d, n = map(int, reason.rsplit(" ", 1)[1].split("/"))
+        assert any(abs(d / n * ticks / 12 - wrong) < .02 for ticks in (1, 2)), reason       # still the wrong rate; two ticks per bit while it waits for a pause
+
+
+def test_the_learner_begins_again_because_of_the_stop_bit():
+    s = learner_after(2.5, 0)
+    a = adv.asm.assemble(open(os.path.join(os.path.dirname(adv.__file__), "..", "examples", "auto_uart.s"), encoding="utf-8").read()).labels[1]["check"]
+    s.words[1][a] = 0                          # nop
+    assert fails(s)
+
+
+class SpoiledLearner(adv.HostileLearner):
+    def observe(self, e):
+        super().observe(e)
+        ln = e.learner
+        if ln.done and ln.ok and getattr(self, "spoiled", None) != (ln.n, ln.d):
+            ln.d = round(ln.d * 1.03)
+            self.spoiled = ln.n, ln.d
+
+
+def test_a_clean_measurement_has_to_be_right():
+    """3 % off is too little to lose a byte.  Behind attacks that the learner cannot take for a signal the oracle has to see it all the same."""
+    for attack in "break", "needles":
+        assert not fails(adv.HostileLearner(30, [(attack, 100)], 0))
+        reason = why(SpoiledLearner(30, [(attack, 100)], 0))
+        assert "learned after the attack" in reason, reason
+
+
+def stalled(job):
+    source, seed = job
+    s = adv.StalledHost(1_000_000, 6, (0, 2), seed, source=source)
+    run_on_model(s)
+    return len(s.strange)
+
+
+def test_a_mutilated_frame_needs_the_crc():
+    """One stall mutilates one frame, and most of those have a wrong stop bit as well, so it takes many runs to see what the CRC is good for."""
+    without = adv.DO_GATE.replace("bcrcz whole", "jmp whole")
+    assert without != adv.DO_GATE
+    strange = parallel(stalled, [(source, seed) for source in (adv.DO_GATE, without) for seed in range(24)])
+    assert sum(strange[:24]) <= 1 and sum(strange[24:]) >= 5, strange
 
 
 @pytest.mark.parametrize("part", ["z uio2 | z uio3", "z uio4", "clrf 0 | clrf 1", "pull x"])
@@ -92,21 +165,24 @@ MAKERS = {
 }
 
 
+def spare(job):
+    """Does nobody notice when this instruction is a nop?"""
+    name, a = job
+    for make in MAKERS[name]:
+        s = make()
+        words = [list(w) for w in s.words]
+        words[1][a] = 0
+        if fails(s, words):
+            return False
+    return True
+
+
 @pytest.mark.parametrize("name", MAKERS)
 def test_every_instruction_matters(name):
     source = getattr(adv, name)
     n = len(adv.asm.assemble(source).words[1])
-    left = []
     assert not any(fails(make()) for make in MAKERS[name]), "it has to pass as it is, or a failure means nothing"
-    for a in range(n):
-        for make in MAKERS[name]:
-            s = make()
-            words = [list(w) for w in s.words]
-            words[1][a] = 0                    # nop
-            if fails(s, words):
-                break
-        else:
-            left.append(a)
+    left = [a for a, s in enumerate(parallel(spare, [(name, a) for a in range(n)])) if s]
     text = [line.split(";")[0].split(":", 1)[-1].strip() for line in source.split("\n")]
     text = [t for t in text if t and not t.startswith(".")]
     assert {text[a] for a in left} <= set(SPARE[name]), [(a, text[a]) for a in left]

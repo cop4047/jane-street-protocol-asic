@@ -17,7 +17,8 @@ module timer_props #(
     input wire  [7:0]  frac, tacc,
     input wire  [15:0] cfg,
     input wire         ticks, expire, phase, pll_tick, pll_load, pll_half,
-    input wire [AW-1:0] pc, npc
+    input wire [AW-1:0] pc, npc,
+    input wire         illegal
 );
     logic started = 1'b0, run_was = 1'b0;
     always_ff @(posedge clk) begin
@@ -113,16 +114,21 @@ module timer_props #(
     wire       event_on = active && !instr[31] && met && !cfg[12];
     `IF_THEN(a_go, (event_on && instr[9:8] == 2'd0) || (ctl && !instr[5]), npc == pc + 1'b1)
     `IF_THEN(a_jump, event_on && instr[9:8] == 2'd2, npc == instr[AW-1:0])
+    `IF_THEN(a_jtick, event_on && instr[9:8] == 2'd3, npc == ((kind == 3'd7 && !w_edge) ? instr[AW-1:0] : pc + 1'b1))
     `IF_THEN(a_branch, event_on, npc == pc + 1'b1 || npc == instr[AW-1:0])
     `IF_THEN(a_done, active && !waits && instr[31:28] != 4'b1010, done)                      // and the others do not wait
+    // a thread halts for these two reasons, not before its wait is over, and stays halted
+    wire       reserved = instr[31:28] >= 4'b1101 || instr[31:24] == 8'b1001_1111;
+    `IF_NEXT(a_halt, run_next && active, halted == $past((ctl && instr[5]) || reserved) && illegal == $past(reserved))
+    `IF_THEN(a_halt_pc, (ctl && instr[5]) || (active && reserved), npc == pc)
     `IF_NEXT(a_window, run_next && active && m_rx, phase == $past(!load && (phase || due)))     // open from the first expiry after an edge to the next edge
     `IF_NEXT(a_shut, run_next && active && start, !phase)
     `IF_NEXT(a_drop, run_next && active && (load || clrtick), !tick)
     `IF_NEXT(a_keep, run_next && active && !load && !clrtick, tick == ($past(left) != 2'd0))
     `IF_NEXT(a_overrun, run_next && active, overrun == ($past(overrun && !clrerr) || $past(left == 2'd2 && !load && !clrtick)))
     // halted, or in the clock before the first instruction
-    `IF_NEXT(a_frozen, run_next && !active, $stable(tcnt) && $stable(tacc) && $stable(tick) && $stable(phase) && $stable(overrun) && $stable(pc))
-    `IF_THEN(a_reset, !run_was, tcnt == '0 && tacc == '0 && !tick && !overrun && per == '0 && !had && !phase)
+    `IF_NEXT(a_frozen, run_next && !active, $stable(tcnt) && $stable(tacc) && $stable(tick) && $stable(phase) && $stable(overrun) && $stable(pc) && $stable(halted) && $stable(illegal))
+    `IF_THEN(a_reset, !run_was, tcnt == '0 && tacc == '0 && !tick && !overrun && per == '0 && !had && !phase && !halted && !illegal)
 
     `REACH(c_carry, run && had && expire && gap == {1'b0, per_was} + 17'd1 && per_was == 16'd2)
     `REACH(c_lost, run && overrun)
@@ -137,6 +143,7 @@ module timer_props #(
     `REACH(c_open_pll, active && m_rx && phase && $past(run_next && active && m_rx && !phase && cfg[13] && pll_tick))
     `REACH(c_pll, active && cfg[13] && ticks && !expire && takes)
     `REACH(c_pll_only, active && cfg[13] && expire && !ticks && !blind)
+    `REACH(c_halt, $past(run && !halted && !done && instr[31:28] == 4'b1011 && instr[5]) && ctl && instr[5])
     `REACH(c_change, run && had && expire && per != per_was && per != '0)
 endmodule
 

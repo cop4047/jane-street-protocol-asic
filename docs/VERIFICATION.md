@@ -129,7 +129,7 @@ The programs, `make mutate`: 940 of 994 changes are noticed. The other 54, mostl
 
 * **Nothing is placed and routed.** No clock tree, no wires, no hold check, no static timing analysis with real delays. The gate-level tests use unit delays; they show that synthesis has kept the function, not that it is fast enough.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
-* **Not everything is proven.** `make formal` proves the FIFO, the timer, the waits and the byte handshakes for any program and any number of clocks. Of the learner it proves that its numbers are usable, not that they are right. The ALU, the CRC, the line codes, the CRC hunter and the commands of the host link have
+* **Not everything is proven.** `make formal` proves the FIFO, the timer, the waits, the byte handshakes and the wiring between threads, FIFOs, pins and host port for any program and any number of clocks. Of the learner it proves that its numbers are usable, not that they are right. The ALU, the CRC, the line codes, the CRC hunter and the commands of the host link have
   only the comparison with the model.
 * **No real devices.** The protocols are checked against models in Python, not against chips, transceivers or analysers.
 * **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units (above), the proofs and the hostile tests, not the rest.

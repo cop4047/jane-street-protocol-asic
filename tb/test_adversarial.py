@@ -13,7 +13,7 @@ CLOCKS = int(os.environ.get("ADVERSARIAL_CLOCKS", "40000"))
 
 async def attack(dut, kind):
     clocks = n = 0
-    while clocks < CLOCKS or (n < 2 and clocks < 1.5 * CLOCKS):
+    while clocks < CLOCKS or (n < 2 and clocks < 2.5 * CLOCKS):
         seed = SHARD * 1_000_000 + n           # three shards have every kind of damage
         s = draw(kind, seed)
         dut._log.info(f"{kind} {seed}")

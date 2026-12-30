@@ -95,13 +95,13 @@ A program can set 0 < *d* < *n*. Then there is a tick in every clock, the first 
 | Proof | Subject | What holds, for ever | Assumed |
 |---|---|---|---|
 | `fifo_2` … `fifo_16` | `proto_fifo`, four depths | Any word that was accepted comes out once, unchanged, after exactly those before it. Level, `full`, `empty` are true. A write into a full FIFO is dropped, also with a read in the same clock | reset at the start |
-| `timer` | `proto_thread`, any program | Balance and no drift (section 3). Two expiries are `per` or `per` + 1 clocks apart. The ticks are those of the timer or of `proto_dpll`, as `cfg` says, and both restart together. Every tick is taken, kept, dropped by a restart (an instruction, or an edge under `RESYNC`) or by `tclr`, or reported by `overrun`. A thread that waits stands still, every wait ends exactly when ISA.md says and the thread then goes on or jumps (for the codes `MANCH` and `USB`, whose instructions can run twice, only the first half of this), and a halted thread keeps its state | a thread was cleared before it runs (proven in `core`) |
-| `handshake` | `proto_thread`, any program | No push into a full FIFO, no pull from an empty one. A blocked thread keeps its place and its byte. The byte that is pushed is that of the register, for all 16; the byte that is pulled arrives in it, for all but the pins. `sput` sends its operand, `sget` fills its register. `.nb` never waits, and a loss sets `rxovf` | the same, at the start |
-| `host` | `proto_host_spi` | None of its five commands (start and stop, read and write a program word, push, pop) is active in reset, and never two at once | reset at the start |
-| `core` | `proto_core` with an arbitrary instruction in every clock | All of the above for both threads and all four FIFOs. The level of a FIFO changes only by a push or a pop. The host reads and writes the FIFO of the thread it has selected, and a thread sees the bytes, "full" and "empty" of its own FIFOs. Run bits, program writes and reads, and the edge detector do what ISA.md and HOST.md say. A thread starts with word 0. Each thread is wired to a `proto_dpll` of its own, which runs, stops and restarts with it, `sput` sets its *n* and *d*, and `sget` reads them | what `host` proves |
+| `timer` | `proto_thread`, any program | Balance and no drift (section 3). Two expiries are `per` or `per` + 1 clocks apart. The ticks are those of the timer or of `proto_dpll`, as `cfg` says, and both restart together. Every tick is taken, kept, dropped by a restart (an instruction, or an edge under `RESYNC`) or by `tclr`, or reported by `overrun`. A thread that waits stands still, every wait ends exactly when ISA.md says and the thread then goes on or jumps (for the codes `MANCH` and `USB`, whose instructions can run twice, only the first half of this). It halts at a `halt` whose wait is over and at a reserved instruction, for no other reason and not earlier, and a halted thread keeps its state | a thread was cleared before it runs (proven in `core`) |
+| `handshake` | `proto_thread`, any program | No push into a full FIFO, no pull from an empty one. A blocked thread keeps its place and its byte. The byte that is pushed is that of the register, for all 16; the byte that is pulled arrives in it, or on the pins that it selects. While an instruction waits it has no effect: no register but the timer's changes, no pin, flag, FIFO or signal unit is touched. Every register, pin and address changes only by an instruction that writes it. `berr`, `btxe` and `brxf` jump by the state that they ask for, and `djnz` counts once. `sput` sends its operand, `sget` fills its register. `.nb` never waits, and a loss sets `rxovf` | the same, at the start |
+| `host` | `proto_host_spi` | None of its five commands (start and stop, read and write a program word, push, pop) is active in reset, and never two at once. Compared with a receiver written from HOST.md: `push` and `run` act once for each byte, with its value and for the thread that was named, and `pop` takes a byte if there is one. The byte that `pop` takes out of a FIFO is the one that the host has read, although it was copied many clocks before | reset at the start; a byte that the host has copied stays in the FIFO until it is popped (proven in `fifo`, as long as nobody else pops); CS# and its edge belong together (proven in `core`) |
+| `core` | `proto_core` with an arbitrary instruction in every clock | All of the above for both threads and all four FIFOs. The level of a FIFO changes only by a push or a pop. The host reads and writes the FIFO of the thread it has selected, and a thread sees the bytes, "full" and "empty" of its own FIFOs. Run bits, program writes and reads, and the edge detector do what ISA.md and HOST.md say. Both threads see the pins as they were two clocks before. A pin, an enable or a shared flag changes only if a thread wants it to, and if both do, thread 0 wins. The host sees the errors, the halt and the `pc` of the thread that they belong to. A thread starts with word 0. Each thread is wired to a `proto_dpll` of its own, which runs, stops and restarts with it, `sput` sets its *n* and *d*, and `sget` reads them | what `host` proves |
 | `dpll` | `proto_dpll` | Section 3; the time between two ticks is one of the two whole numbers next to *d/n*. Also what happens outside the contract. Free *n*, *d*, loads and resets in every clock | reset at the start |
-| `learner` | `proto_learner` with its `proto_dpll`, any levels in every clock | `unit_n` ≤ `unit_d` in every state, so neither its own time base nor that of a thread that copies the two numbers leaves the contract. "Credible" is said only of a finished answer and never of 0/0. The symbol is the sum of the clocks by the sum of the units of all whole runs but the pauses, as far as they fit. `LEARN_STOP` is answered within 12 clocks. None of the counts behind the verdict wraps, and no subtraction in it goes below zero | reset at the start |
-| `bridge_ref0`, `bridge_ref1` | two reference bridges, **not part of the chip** | They keep the contract for J8 | reset at the start |
+| `learner` | `proto_learner` with its `proto_dpll`, any levels in every clock | `unit_n` ≤ `unit_d` in every state, so neither its own time base nor that of a thread that copies the two numbers leaves the contract. "Credible" is said only of a finished answer and never of 0/0. The symbol is the sum of the clocks by the sum of the units of all whole runs but the pauses, as far as they fit. `LEARN_STOP` is answered within 12 clocks. The answer is that quotient, unless a clock was found, and it says "done" and "busy" when that is so. None of the counts behind the verdict wraps, and no subtraction in it goes below zero | reset at the start |
+| `bridge_ref0`, `bridge_ref1` | two reference bridges, **not part of the chip** | They keep the contract for J8, and share both FIFOs with the host | reset at the start |
 
 ### 4.1 "Any byte" without a shadow FIFO
 
@@ -121,10 +121,13 @@ There is one precise limit. The instruction in the *last clock before a stop* st
 
 ### 4.4 A contract for the bridge that does not exist yet
 
-The bridge of J8 will take bytes from the FIFO of one thread and put them into the FIFO that the other one reads. `formal/bridge_contract.sv` says what it has to keep: no pop from an empty and no push into a full FIFO, order, value, no more bytes inside than it has room for, and progress. The point
+The bridge of J8 will take bytes from the FIFO of one thread and put them into the FIFO that the other one reads. `formal/bridge_contract.sv` says what it has to keep: no pop from an empty and no push into a full FIFO, order, value, no more bytes inside than it has room for, and progress on each side. The point
 that is easy to miss is the third party: the host link pushes into the same FIFO and *cannot wait*. The bridge has to give way.
 
-Two reference bridges, without and with a register, keep the contract, and a byte is followed from one end to the other through both real FIFOs. Four wrong ones fail, each at the assertion made for it: one ignores the host, one ignores `full`, one pops a clock early, one stops after a while.
+The host link is at the other end as well, and an earlier version of the contract had overlooked it. The host reads the FIFO of the sending thread, in two steps: `proto_host_spi` copies the oldest byte when the command is complete, and takes it out of the FIFO when SCK moves on, many clocks later. A bridge that pops in between gets the same byte as the host, and
+the pop of the host then throws away the next one, which nobody has seen. Today nobody else pops, and `host` proves that the host always removes the byte it has read. With a bridge that stops being true, unless the bridge leaves the FIFO alone during this time (`host_claim` in the contract).
+
+Two reference bridges, without and with a register, keep the contract, and a byte is followed from one end to the other through both real FIFOs. Seven wrong ones fail, each at the assertion made for it: one ignores the pushes of the host, one ignores `full`, one pops a clock early, one stops after a while, one takes a byte that the host has already copied, one spoils the bytes of the host, one takes a byte only while the other side is free. The last one came from the second model and kept an earlier contract, which had a single condition for both sides: if the two sides are never ready in the same clock, it waits for ever.
 This validates the contract. It says nothing about `thread_bridge`; that proof begins when there is RTL to bind to.
 
 ### 4.5 Do the proofs notice anything?
@@ -135,13 +138,26 @@ A proof can be true and empty. Three checks run against that. The key situations
 |---|---:|---:|---|
 | `proto_fifo.sv` | 23 | 23 | – |
 | `proto_dpll.sv` | 35 | 35 | – |
-| `proto_learner.sv`, assignments of the counters, the run lengths and the steps; not the comparisons of the verdict, nor `if` conditions | 108 | 84 | 24 say when a measurement is long enough or begins again, or which edges are counted. That decides how good the answer is, and there is no proof about that |
-| `proto_thread.sv`, lines that name a signal of the timer or the FIFOs | 117 | 105 | 12 belong to other functions on the same lines: 11 to register writes and `berr`, 1 to the line codes of the transmitter. The lockstep tests notice every change of this file (docs/VERIFICATION.md) |
+| `proto_learner.sv`, assignments of the counters, the run lengths and the steps; not the comparisons of the verdict, nor `if` conditions | 108 | 85 | 23 say when a measurement is long enough or begins again, or which edges are counted. That decides how good the answer is, and there is no proof about that |
+| `proto_thread.sv`, lines that name a signal of the timer or the FIFOs | 117 | 116 | 1 belongs to the line codes of the transmitter. The lockstep tests notice every change of this file (docs/VERIFICATION.md) |
 
 As long as the `dpll` proof assumed *n* ≤ *d*, two changes went unnoticed, and an earlier version of this paper explained that they make no difference. They do, outside the assumption. It is gone now, and so are they.
 
-The third check is `run.py --faults`: 24 mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped". Twenty of them come from two reviews, and the proofs as they were before each review passed with **every one**: 15 of 15, and then 5 of 5. Now each of the 24 breaks the proof that is
-responsible for it. That there was a second five is a warning: nobody knows how many a third one would find.
+The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 56. Most of them were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
+
+| Search | Tried | Passed unnoticed |
+|---|---:|---:|
+| 1. Second model, asked for faults | 15 | 15 |
+| 2. Second model, on the repairs | 5 | 5 |
+| 3. First model: each sentence of the table above against the properties behind it | 13 | 12 |
+| 4. Second model, on the same version as search 3 | 11 | 11 |
+| 5. Second model, on the repairs of 3 and 4 | 8 | 8 |
+
+All are noticed now, and none of the new properties found a bug in the RTL. But the last column does not go down to zero, so a sixth search would probably find something, too. What the proofs are worth is what their properties say, and not the number of them. Search 3 shows how such a gap looks: the paper said "a thread that waits stands still", and what was proven was that its
+`pc` does. A waiting `djnz` could count, and a waiting instruction could move its pins.
+
+Two kinds of gaps came back again and again. A checker was bound to a *wire* of `proto_core` and not to the *port* of the instance behind it, so a wrong connection between the two was invisible. And there was a property for what an instruction does, but none for what it leaves alone. The repairs are therefore rules and not single cases:
+both ends of each connection are compared, and every register, pin and address may change only by an instruction that is listed for it.
 
 The first version of the timer proof missed 27. It took `ticks` and the window of the Manchester receiver from the RTL instead of defining them itself, so it agreed with every mistake in them.
 
@@ -158,37 +174,37 @@ The random boards of `tb/fuzz.py` stay inside the documented limits, so that eve
 | `noisy_edges` | Every edge is a burst of up to 7 changes, from 8 % of a bit early to 25 % late, with 1 % clock error | Every byte arrives |
 | `line_storm` | Between good bytes: pulses shorter than a clock, noise, breaks, a rate wrong by up to a factor of 8 | Anything during the storm, but nothing out of the breaks in it; after 12 bits of rest, exactly the bytes that are sent |
 | `hostile_learner` | `auto_uart.s` and the learner of the chip behind up to three of: noise, breaks, needles, a square wave, Manchester code, bytes of another rate, cut off in the middle of a bit. Then the true signal, 9 to 130 clocks per bit | It may be wrong for a while. Within 12 blocks of 60 bytes one has to arrive whole, and from then on every byte and nothing else, and the answers have the rate that was measured. That rate is right to 1.5 % if it was measured after the attack |
-| `hot_shift` | The host stops thread 1 at any clock, in the middle of a bit, and starts another protocol: SPI, I2C, UART of unknown rate, DO frames. Some start in the middle of a frame | Each protocol works at once. Thread 0 sends a UART stream meanwhile, and none of its start bits moves by a clock |
-| `malformed_do` | Frames `AA 55 ID SLOT FLAGS TS16 LEN PAYLOAD CRC8`, damaged in 11 ways, between sound ones of 4 kinds, such as a frame with a frame in it. In 40 % of the runs a wrong stop bit throws the receiver out of step | A parser *running on the chip* gives the same verdict for each as an ideal receiver and a parser written from the format, and finds the next good frame |
-| `stalled_host` | Good frames without a pause, but the host stops reading for two or three of them, and mostly starts again just before a byte, where no stop bit gives the damage away | The mutilated frame is not called good, but for the 1 in 256 that 8 bits of CRC allow (0 of 24 runs; a parser without the CRC check: at least 5), and the frames after the stall arrive |
+| `hot_shift` | The host stops thread 1 at any clock, in the middle of a bit, and starts another protocol: SPI, I2C, UART of unknown rate, DO frames. An SPI target may start in the middle of a frame | Each protocol that is not broken off again works at once. Thread 0 sends a UART stream meanwhile, and none of its start bits moves by a clock |
+| `malformed_do` | Frames `AA 55 ID SLOT FLAGS TS16 LEN PAYLOAD CRC8`, damaged in 13 ways, among them a length one above the limit, between sound ones of 5 kinds, such as a frame with a frame in it, and the longest that is allowed. In 40 % of the runs a wrong stop bit throws the receiver out of step | A parser *running on the chip* gives the same verdict for each as an ideal receiver and a parser written from the format, and finds the next good frame |
+| `stalled_host` | Good frames without a pause, but the host stops reading for two or three of them, and mostly starts again just before a byte, where no stop bit gives the damage away | The mutilated frame is not called good, but for the 1 in 256 that 8 bits of CRC allow (at most 1 of 24 runs in `tests/test_adversarial.py`; a parser without the CRC check: at least 5), and the frames after the stall arrive |
 
 On the RTL every register of both threads, all pins and all FIFO levels are compared with the model in each clock.
 
 | Run | Scenarios | Clocks | Failed |
 |---|---:|---:|---:|
-| RTL in lockstep with the model, `make adversarial` | 60 | 1,431,624 | 0 |
-| Model alone, `adversary.py 200 1000` | 1,400 | 111.9 million | 0 |
+| RTL in lockstep with the model, `make adversarial` | 62 | 1,760,079 | 0 |
+| Model alone, `adversary.py 200 1000` | 1,400 | 119.3 million | 0 |
 
 The RTL runs are slower, so they leave out the slow lines: `hostile_learner` has 9 to 14 clocks per bit there, `unknown_baud` 150,000 baud and more, `malformed_do` 800,000 and more. The full ranges are those of the model.
 
-These attacks found no bug in the RTL and none in `examples/uart.s`. They found three limits of `examples/auto_uart.s`, section 5.4, and several mistakes in the tests, section 6.
+These attacks found no bug in the RTL and none in `examples/uart.s`. Together with the reviews they found four limits of `examples/auto_uart.s`, section 5.4, and several mistakes in the tests, section 6.
 
 ### 5.1 Can these tests fail?
 
-With edges that bounce for 80 % of a bit, or with half a bit of rest instead of 12, they do. Every instruction of the two test programs is replaced by a `nop`, one at a time. All are noticed but three, and for those `tests/test_adversarial.py` has the reasons. Each part of the sweep in section 5.3 is left out in turn, and each is missed.
+With edges that bounce for 80 % of a bit, or with half a bit of rest instead of 12, they do. Every instruction of the programs `AUTOBAUD` and `DO_GATE` is replaced by a `nop`, one at a time. All are noticed but three, and for those `tests/test_adversarial.py` has the reasons. Four parts of the sweep in section 5.3 are left out in turn, and each is missed by one of the next protocols. A limit for `LEN` that is one too low or one too high is noticed, too.
 
 ### 5.2 What an 8-bit CRC is worth
 
-From 40,000 frames for each kind of damage (`python3 tb/adversary.py damage`, on the format alone, not on the chip): single bit errors, wrong CRCs and cut frames were never accepted. Frames with a length that is too short, or with an inserted or a missing byte, got through in up to 0.4 % of the cases, which is what 8 bits can give (1/256).
+From 40,000 frames for each kind of damage (`python3 tb/adversary.py damage`, on the format alone, not on the chip): single bit errors outside `LEN`, wrong CRCs and cut frames were never accepted. (A cut frame is judged alone here. In a stream it takes the bytes that follow for its own, and then the CRC is right by chance once in 256.) Frames with a wrong bit in `LEN`, with a length that is too short, or with an inserted or a missing byte, got through in up to 0.4 % of the cases, which is what 8 bits can give (1/256).
 
 The larger problem is `LEN`. It is used before the CRC has confirmed it. In a parser without a limit, a frame with one inserted byte made the receiver swallow 66 bytes of what followed, on average. With a limit of 32 bytes for the payload, one instruction in the test program, it was 1.4. **J7 should have such a limit.** The backlog also does not say which CRC-8 is meant,
 in which bit order, or what it covers; the tests assume 0x07, least significant bit first, from 0, over everything between `55` and the CRC.
 
 ### 5.3 Three things to know for J7 and J8
 
-1. **A protocol change needs a sweep.** A stopped thread leaves its pins driven, its flags set and its FIFOs full. The host has to run a short program that releases them, seven instructions in the test. Without it the next protocol fails. The watchdog of J7 has to do the same.
+1. **A protocol change needs a sweep.** A stopped thread leaves its pins driven, its flags set and its FIFOs full. The host has to run a short program that releases them, seven instructions in the test. Without it the next protocol fails. That one knows which pins the programs of the test can leave behind; a general one has to release every pin, and to stop the learner and the CRC hunter, which run on without a thread. The watchdog of J7 has to do the same.
 2. **`n` and `d` of the DPLL are not protected.** If a program lowers *d* while a remainder is in the accumulator, there can be a tick in every clock until the remainder is used up. *n* > *d* is outside the contract. ISA.md, section 6, says the same: `tstart` after every change.
-3. **The host has no back-pressure.** See section 4.4.
+3. **The host has no back-pressure, and it pops in two steps.** A bridge has to make way at both ends. See section 4.4.
 
 ### 5.4 When a wrong rate stays
 
@@ -198,6 +214,8 @@ in which bit order, or what it covers; the tests assume 0x07, least significant 
 2. **A gap behind every byte.** Bits that are more than 5.3 % too long put bit 7 into the stop bit, and the sample of the stop bit into the gap behind it. With gaps of at least *g* bits this goes unnoticed up to (10 + *g*)/9.5 - 1: 5 % of a gap is enough at 5.8 %, half a bit at 10 %, one bit at 15.8 %. Only `FF` still arrives. Up to 15.8 % two bytes
 without a gap end it, because the start bit of the second one is then in the place of the stop bit.
 3. **An error below 5 %.** It receives correctly, so there is nothing to notice, but it *sends* with the wrong rate as well: in one run 35.0 clocks, which was the attacker's symbol, instead of 36.7. Learning again now and then would help.
+4. **A new rate without `tstart`.** Thread 1 writes `pll_n` and `pll_d` and goes on without the `tstart` that ISA.md asks for (section 5.3, 2). After a much slower rate the old remainder then gives a tick in every clock, for about *d*(old)/*d*(new) clocks, and the pause of eleven bits is counted too fast. The second model found this by reading. In 23 measured changes, to a rate 3 to
+48 times faster, a low bit always started the count again before it mattered. The remedy is one instruction, `tstart` after the two writes.
 
 These are limits of a program, which can be changed after the chip is made, and not of the RTL. J7 plans a watchdog for changes of the protocol; it should not rely on stop bits alone.
 
@@ -230,10 +248,14 @@ that review, six of them in the wiring, were put into copies of the RTL, and eac
 
 **The most useful review came later,** of proofs that had passed for a while and had been reviewed twice. It was asked for changes of the RTL that no proof would notice, not for opinions. It gave eight findings with 15 faults that could be tried at once, and all 15 were right: the bytes between FIFO and thread, the first clock after a reset, the state of a halted thread, registers other than the first five, the wiring of run
 bits, edges and program store. One property was a tautology. The RTL keeps all the new properties; no bug came out of it. For the tests it had six findings. Four were right: a limit in `stalled_host` that could not be exceeded (measuring showed more: without its CRC check the parser passed as well, because the stall always ended where the stop bit gives it away), breaks that were hardly ever checked, lengths above the
-limit that the RTL never got on purpose, and the first trap of section 5.4. Rejected: that the bounce of `noisy_edges` is too friendly. It uses 0.43 of the half bit that there is, before the one or two clocks of the synchroniser.
+limit that the RTL never got on purpose, and the first trap of section 5.4. Rejected: that the bounce of `noisy_edges` is too friendly. It uses up to 0.43 bits of the 0.5 that there are, before the one or two clocks of the synchroniser.
 
 Then the same reviewer was asked to attack the repairs. It found five more faults that all proofs let pass, one of them in the new claim that no counter wraps, and eight mistakes in the new tests and in this text. The worst: the check of the measured rate fell back from 1.5 % to 5.3 % in cases where nothing had disturbed the measurement; the covers of `learner` were reached with a waveform that the chip cannot see; and the
 range of the second limit in section 5.4 was wrong. All are corrected, and three controls were added.
+
+**A third round** was made on the published version, after everything had passed once more. It is searches 3 to 5 in section 4.5. The contract for the bridge had four gaps: the host pops in two steps, nothing looked at the bytes of the host in the shared FIFO, the condition for progress was too weak, and its counter too narrow for a large limit. Of the twelve findings about the tests ten led to changes. The worst were that no good frame with more than 12
+bytes had ever been sent, so nobody would have noticed a wrong limit; that a "slow" host was still a hundred times faster than the line; and that in half of the runs of `unknown_baud` one bouncing edge came too late, because the waveform was not in order. Rejected: that the test programs should drop bytes instead of waiting, and that they should not use a shared flag. They run beside programs that do
+not mind. One number was exaggerated, and measuring showed it: section 5.4, 4.
 
 Left open are bouncing edges for SPI, I2C, Ethernet and USB, and a thread 0 with more than a transmitter in `hot_shift`.
 
@@ -246,6 +268,7 @@ Left open are bouncing edges for SPI, I2C, Ethernet and USB, and a thread 0 with
 | A checker that kept silent about a new function, the ticks of `proto_dpll` | mutation of the RTL, after the merge |
 | Stimuli that were too friendly: a receiver that sampled at a random phase passed `unknown_baud` | mutation of the test programs |
 | A control that could not fail | the second model |
+| A control that passed by luck: only 1 of 200 random attacks left the I2C pins driven, so it depended on the seeds. It is aimed now | a change of the stimuli, after which it failed |
 | A chain of proofs with a missing link, and a paper that called it closed | the second model, asked for faults and not for a judgement |
 | An assumption that hid two mutants, which were then explained away | taking the assumption out |
 | Two oracles that were wrong, the chip was right: a pulse of no length counted as an edge, and a break of three bits was not taken for the byte `FC`, which it is | the comparison with the model of the chip |
@@ -256,7 +279,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 
 * **No layout, no silicon.** Whether the chip runs at 60 MHz is a question for place and route. The gate-level tests use unit delays.
 * **Metastability** is not modelled. Inputs change at any phase, but a flip-flop always sees a clean level.
-* **The proofs cover the timer, the waits, the FIFOs and the handshakes,** and of the learner only that its numbers are usable; not the ALU, the CRC, the line codes, the CRC hunter or what the commands of the host link mean. For those there is the lockstep comparison, and it shares an author with the RTL.
+* **The proofs cover the timer, the waits, the FIFOs, the handshakes and the wiring of `proto_core`,** and of the learner only that its numbers are usable; not what an event does to its pins, the ALU, the CRC, the line codes, the CRC hunter or what the commands of the host link mean. For those there is the lockstep comparison, and it shares an author with the RTL.
 * **The checkers and the model are read from the same ISA.md.** A mistake in that document is a mistake in all of them.
 * **Assumptions of the tools:** Yosys, its SystemVerilog frontend and one solver for the proofs. No second tool has repeated them.
 * **The learner has met hostile lines on one pin only,** as the rate finder of `auto_uart.s`. Its verdict about several pins (clock, pairs, frames) is tested in `tb/test_units.py`, with sound signals and jitter.
@@ -267,7 +290,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 ```
 python3 formal/run.py                          # all proofs; OSS CAD Suite on the PATH or in $OSS_CAD_SUITE
 python3 formal/run.py core --src DIR           # one proof, on another copy of the RTL
-python3 formal/run.py --faults                 # 24 known mistakes, each has to break its proof
+python3 formal/run.py --faults                 # 56 known mistakes, each has to break its proof
 python3 formal/run.py --mutate timer           # do the proofs notice changes?
 cd tb && make -j8 adversarial                  # hostile stimuli, RTL and model in lockstep
 python3 tb/adversary.py 200 1000               # many more of them, model only

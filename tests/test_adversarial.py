@@ -40,7 +40,7 @@ def fails(scenario, words=None):
 
 @pytest.mark.parametrize("kind", adv.KINDS)
 def test_attacks(kind):
-    failures = [f for _, _, f in parallel(adv.play, [(kind, seed) for seed in range(SEEDS)]) if f]
+    failures = [f for _, _, f, _ in parallel(adv.play, [(kind, seed) for seed in range(SEEDS)]) if f]
     assert not failures, "\n".join(failures)
 
 
@@ -114,16 +114,33 @@ def test_a_mutilated_frame_needs_the_crc():
     assert sum(strange[:24]) <= 1 and sum(strange[24:]) >= 5, strange
 
 
-@pytest.mark.parametrize("part", ["z uio2 | z uio3", "z uio4", "clrf 0 | clrf 1", "pull x"])
+@pytest.mark.parametrize("part", ["z uio2 | z uio3", "z uio4", "clrf 0 | clrf 1 | clrf 2 | clrf 3", "pull x"])
 def test_a_shift_needs_the_whole_sweep(part):
     """Stopping a thread leaves its pins, flags and FIFO alone, so the next protocol finds what the one before has left."""
     assert part in adv.SWEEP
+
+    def attack(seed):
+        if "uio2" not in part:
+            return adv.draw("hot_shift", seed)
+        # An I2C target pulls SDA low only for its answers, too rarely for random clocks.  So one transfer is broken off at every 12th clock from shortly before the first answer on.
+        # i2c_target.s releases the bus itself when it starts; it is another protocol that finds the pins driven.
+        plan = [(lambda: adv.I2cTarget(rate=1_000_000, rise=2, n_ops=2, addr=0x2A, seed="first"), 2200 + 12 * seed), (lambda: adv.SpiTarget(mode=0, half=10, frames=[16, 16], seed="second"), None)]
+        return adv.HotShift(1_000_000, plan, seed)
     for seed in range(60):
-        s = adv.draw("hot_shift", seed)
+        s = attack(seed)
+        s.strict = False                       # the next protocol has to notice, not the harness
         s.sweep = adv.asm.assemble(adv.SWEEP.replace(part, "halt" if part == "pull x" else "nop")).words[1]
         if fails(s):
             return
     raise AssertionError(f"nobody misses {part!r}")
+
+
+@pytest.mark.parametrize("limit, kind", [("LONGEST", "limit"), ("LONGEST + 2", "over")])
+def test_the_limit_for_the_length_is_exact(limit, kind):
+    assert "bgeu z, LONGEST + 1, bad" in adv.DO_GATE
+    wrong = adv.DO_GATE.replace("bgeu z, LONGEST + 1, bad", f"bgeu z, {limit}, bad")
+    assert not fails(adv.MalformedDo(1_000_000, [kind] * 4, seed=0))
+    assert fails(adv.MalformedDo(1_000_000, [kind] * 4, seed=0, source=wrong))
 
 
 def test_the_frame_parser_knows_a_crc():
@@ -190,7 +207,7 @@ def test_every_instruction_matters(name):
 
 def test_damage_is_what_it_says():
     """Every kind but the harmless ones breaks the frame, except where a CRC of 8 bits cannot know."""
-    harmless = {"good", "empty", "frame in frame", "double sync"}
+    harmless = {"good", "limit", "empty", "frame in frame", "double sync"}
     rng = random.Random(1)
     accepted = {k: 0 for k in adv.DAMAGE}
     for kind in adv.DAMAGE:

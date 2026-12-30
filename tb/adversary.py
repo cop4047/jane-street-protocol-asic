@@ -101,8 +101,10 @@ class UnknownBaud(Line):
         # the clock of the sender drifts by up to half a percent after the measurement
         self.send([(0x55, 1, rng.getrandbits(1))], CLK / rate, 20 + 50 * rng.random())
         first, start = self.wave, self.end
+        assert first.pop()[1] == first[-1][1] == 1       # the line is high since the stop bit; saying it again could come in the middle of the first bouncing edge
         self.send(frames, CLK / rate * rng.uniform(.995, 1.005), start)
         self.wave = first + deque(bounce(self.wave, .05 * self.bit, .15 * self.bit, rng))
+        assert list(self.wave) == sorted(self.wave, key=lambda x: x[0])
         self.bit = CLK / rate
 
     def check(self, e):
@@ -342,7 +344,8 @@ def uart_receive(wave, bit, end):
     return out
 
 
-DAMAGE = ("good", "bit", "crc", "cut", "insert", "delete", "long len", "short len", "no sync", "half sync", "double sync", "stop bit", "frame in frame", "empty", "garbage")
+DAMAGE = ("good", "bit", "crc", "cut", "insert", "delete", "long len", "short len", "no sync", "half sync", "double sync", "stop bit", "frame in frame", "empty", "garbage",
+          "limit", "over", "len bit")
 
 
 def do_damage(kind, rng, longest):
@@ -352,8 +355,14 @@ def do_damage(kind, rng, longest):
         p = []
     if kind == "frame in frame":               # the length covers it, so nobody may look into it
         p = do_frame(rng, p[:3])
+    if kind == "limit":                        # the longest that the program has to take
+        p = [rng.getrandbits(8) for _ in range(LONGEST)]
     f = do_frame(rng, p)
-    if kind == "bit":
+    if kind == "over":                         # and the shortest that it must not
+        f[7] = LONGEST + 1
+    elif kind == "len bit":
+        f[7] ^= 1 << rng.randrange(8)
+    elif kind == "bit":
         i = rng.choice([i for i in range(len(f)) if i != 7])         # the length has cases of its own
         f[i] ^= 1 << rng.randrange(8)
     elif kind == "crc":
@@ -545,7 +554,7 @@ SWEEP = """
         .thread 1
         z uio2 | z uio3
         z uio4
-        clrf 0 | clrf 1
+        clrf 0 | clrf 1 | clrf 2 | clrf 3
 more:   btxe end
         pull x
         jmp more
@@ -557,12 +566,14 @@ class HotShift(Scenario):
     """Thread 0 sends one long UART stream without a gap.  Meanwhile the host stops thread 1 at any clock, or after everything has been checked, loads another program and starts it
     with the devices that belong to it."""
 
+    strict = True                              # is the sweep itself checked, or only what the next protocol makes of it?
+
     def __init__(self, rate, plan, seed=0, sweep=SWEEP, **kw):
         """plan: [(function that makes a scenario for thread 1, clock at which it is broken off, or None)]"""
         super().__init__([], seed, **kw)
         self.words = [words_of("uart.s", {"RATE": rate})[0], []]
         self.sweep = asm.assemble(sweep).words[1]
-        self.plan, self.bit = [(make(), stop) for make, stop in plan], CLK / rate
+        self.plan, self.bit = [(s, stop and min(stop, int(s.limit) - 1)) for s, stop in ((make(), stop) for make, stop in plan)], CLK / rate
         self.limit = 20_000 + sum(min(s.limit, stop or s.limit) + 1000 for s, stop in self.plan)
         self.sub, self.levels, self.line, self.sent = None, self.idle, [], []
         self.over, self.shifts, self.checked = False, 0, 0
@@ -585,7 +596,7 @@ class HotShift(Scenario):
             e = yield {}
             while not e.rx[1].empty:
                 e = yield {"thr": 1, "pop": True}
-            assert e.tx[1].empty
+            assert e.tx[1].empty or not self.strict
             yield from load(sub.words[1])
             self.start = sub
             e = yield {"run": 3}
@@ -667,10 +678,10 @@ def hostile_learner(rng, seed, wide):
 
 
 def malformed_do(rng, seed, wide):
-    third = [DAMAGE[(3 * i + seed) % len(DAMAGE)] for i in range(5)]       # three seeds in a row have every kind
-    kinds = rng.sample(third, 5) + (rng.choices(DAMAGE, k=rng.randrange(6)) if wide else [])
+    third = [DAMAGE[(3 * i + seed) % len(DAMAGE)] for i in range(6)]       # three seeds in a row have every kind
+    kinds = rng.sample(third, 6) + (rng.choices(DAMAGE, k=rng.randrange(6)) if wide else [])
     longest = 255 if wide and rng.random() < .2 else 12
-    return MalformedDo(round(log_uniform(rng, 400_000 if wide else 800_000, 1_000_000)), kinds, longest, seed, rng.uniform(-.01, .01), rng.random() < .4, pop_rate=rng.choice((1.0, .3)))
+    return MalformedDo(round(log_uniform(rng, 400_000 if wide else 800_000, 1_000_000)), kinds, longest, seed, rng.uniform(-.01, .01), rng.random() < .4, pop_rate=rng.choice((1.0, .005)))      # the second: 200 clocks for a byte, so that some wait in the FIFO
 
 
 def stalled_host(rng, seed, wide):
@@ -696,7 +707,8 @@ def hot_shift(rng, seed, wide):
         kinds = rng.choices(DAMAGE, k=2)
         return lambda: MalformedDo(1_000_000, kinds, 12, s)
     n = rng.randrange(3, 7)
-    plan = [(one(i), rng.randrange(1, 1500) if rng.random() < .6 and i < n - 1 else None) for i in range(n)]      # the last one is always checked
+    # 1,500 clocks are two bytes of a DO frame, 12,000 are twenty
+    plan = [(one(i), rng.randrange(1, rng.choice((1500, 1500, 12_000))) if rng.random() < .6 and i < n - 1 else None) for i in range(n)]      # the last one is always checked
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
@@ -715,8 +727,8 @@ def play(job):
         s = draw(kind, seed, True)
         run_on_model(s)
     except Exception as e:
-        return kind, s.c if s else 0, f"{kind} {seed}: {type(e).__name__} {str(e)[:500]}"
-    return kind, s.c, None
+        return kind, s.c if s else 0, f"{kind} {seed}: {type(e).__name__} {str(e)[:500]}", 0
+    return kind, s.c, None, len(getattr(s, "strange", ()))
 
 
 def damage(job):
@@ -742,16 +754,20 @@ def damage_table(n=40_000):
 
 
 def main(n=200, first=0):
-    count, clocks, bad = Counter(), Counter(), 0
+    count, clocks, bad, strange = Counter(), Counter(), 0, 0
     with ProcessPoolExecutor(int(os.environ.get("JOBS", max(os.cpu_count() // 2, 1)))) as pool:
-        for kind, c, failure in pool.map(play, [(k, s) for s in range(first, first + n) for k in KINDS], chunksize=4):
+        for kind, c, failure, odd in pool.map(play, [(k, s) for s in range(first, first + n) for k in KINDS], chunksize=4):
             count[kind] += 1
             clocks[kind] += c
+            strange += odd
             if failure:
                 bad += 1
                 print(f"FAILED {failure}", flush=True)
     for kind in KINDS:
         print(f"{count[kind]:6d} {kind}, {clocks[kind]} clocks")
+    allowed = 2 + n // 25                      # without the CRC it would be every fifth run or more: tests/test_adversarial.py
+    print(f"{strange} mutilated frames called good by the CRC, at most {allowed} are allowed")
+    bad += strange > allowed
     print(f"{n * len(KINDS) - bad} of {n * len(KINDS)} passed")
     return 1 if bad else 0
 

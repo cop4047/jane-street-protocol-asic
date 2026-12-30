@@ -10,13 +10,18 @@
 module handshake_props #(
     parameter int AW = 6
 ) (
-    input wire          clk, run, run_next, halted, tx_empty, tx_pop, rx_full, rx_push, rxovf, done,
+    input wire          clk, run, run_next, halted, tx_empty, tx_pop, rx_full, rx_push, rxovf, overrun, done,
     input wire [31:0]   instr,
     input wire [7:0]    tx_data, rx_data,
     input wire [15:0]   x, y, z, osr, isr, per, cfg, in_lvl, out_q, sig_d, sig_q,
     input wire [7:0]    frac, oe_q,
     input wire [31:0]   crc, poly,
-    input wire [AW-1:0] pc
+    input wire [AW-1:0] pc,
+    input wire [15:0]   out_we, out_d,                                // everything a thread does to the world outside
+    input wire [7:0]    oe_we, oe_d,
+    input wire [3:0]    flag_set, flag_clr,
+    input wire          sig_we, bit_we, rx_last, stufferr,
+    input wire [2:0]    ones
 );
     logic started = 1'b0, run_was = 1'b0;
     always_ff @(posedge clk) begin
@@ -54,9 +59,21 @@ module handshake_props #(
     `IF_NEXT(a_nb, run_next && fifo && nb && (push ? rx_full : tx_empty), pc == $past(pc) + 1'b1)
 
     // a byte from the FIFO is in its register one clock later, and an empty FIFO changes nothing
-    // (to the pins, uo and uio, a pull goes through the pin logic, which is not in here; `pins` is read only)
+    // (`pins` is read only)
     `IF_NEXT(a_pull_pc, run_next && tx_pop && r == 4'd12, pc == $past(got[AW-1:0]))
     `IF_NEXT(a_nothing, run_next && pull && tx_empty, regs == $past(regs))
+
+    // to the pins, high byte of the register: which ones, low byte: their levels
+    wire [7:0] which = got[15:8], level = got[7:0];
+    `IF_THEN(a_pull_uo, tx_pop && r == 4'd14, out_we == {8'd0, which} && (out_d[7:0] & which) == (level & which) && oe_we == '0)
+    `IF_THEN(a_pull_uio, tx_pop && r == 4'd15, out_we == {which, 8'd0} && (out_d[15:8] & which) == (level & which) && oe_we == which && (oe_d & which) == which)
+
+    // "While it waits it has no effect", nor does a thread that is halted or stopped.  That a wait ends when it should (`done`) is proven in timer_props.sv.
+    wire blocked = fifo ? !nb && (push ? rx_full : tx_empty) : !done;
+    `IF_THEN(a_silent, !on || blocked, out_we == '0 && oe_we == '0 && flag_set == '0 && flag_clr == '0 && !sig_we && !bit_we && !tx_pop && !rx_push)
+    `IF_NEXT(a_still, run_next && on && blocked, $stable(regs) && $stable(pc) && $stable(rx_last) && $stable(ones) && $stable(stufferr))
+    `IF_THEN(a_no_pins, fifo && !tx_pop, out_we == '0 && oe_we == '0)                         // a push, or a pull.nb from an empty FIFO
+    `IF_THEN(a_flags, on && done, {flag_clr, flag_set} == (instr[31:28] == 4'b1011 ? instr[15:8] : 8'd0) && sig_we == (instr[31:27] == 5'b11001))
 
     for (genvar i = 0; i < 12; i++) begin : g_reg
         localparam logic [15:0] WIDTH = (i == 6) ? 16'h00FF : (i == 7) ? 16'h3FFF : 16'hFFFF;     // of frac and cfg
@@ -74,6 +91,35 @@ module handshake_props #(
     // the only way to lose a byte is push.nb, and it always tells
     `IF_NEXT(a_told, run_next && on, rxovf == ($past(push && nb && rx_full) || $past(rxovf && !clrerr)))
 
+    // and this is how a program asks: berr, btxe, brxf
+    wire       asks = on && instr[31:28] == 4'b1001;
+    wire       flag = r[1] ? stufferr : r[0] ? rxovf : overrun;
+    `IF_NEXT(a_berr, run_next && asks && instr[27:24] == 4'd14, pc == ($past(flag) ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
+    `IF_NEXT(a_btxe, run_next && asks && instr[27:24] == 4'd10, pc == ($past(tx_empty) ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
+    `IF_NEXT(a_brxf, run_next && asks && instr[27:24] == 4'd11, pc == ($past(rx_full) ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
+    // the loops around them: djnz counts once, in the clock in which its wait is over  (MANCH and USB can run an event twice)
+    `IF_NEXT(a_djnz, run_next && on && done && !instr[31] && instr[9:8] == 2'd1 && !cfg[12], x == $past(x) - 16'd1 && pc == ($past(x) != 16'd1 ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))
+    `IF_NEXT(a_loop, run_next && asks && instr[27:24] == 4'd9, pc == ($past(v) != 16'd1 ? $past(instr[AW-1:0]) : $past(pc) + 1'b1))        // `pc` cannot be counted
+
+    // Nothing else is written: each register changes only if the instruction is one that writes it.
+    wire       alu = instr[31:28] == 4'b1000, sget = instr[31:27] == 5'b11000, count = instr[31:24] == 8'b1001_1001, event_ = !instr[31], ctl = instr[31:28] == 4'b1011;
+    wire       sends = event_ && (instr[23:21] == 3'd4 || instr[23:21] == 3'd5 || instr[23:21] == 3'd7);
+    wire       takes = event_ && instr[10];
+    wire       feeds = (cfg[8] || cfg[7:6] == 2'd1 || cfg[7:6] == 2'd2) && (sends || takes);
+    for (genvar i = 0; i < 12; i++) begin : g_write
+        wire may = ((alu || sget || count || tx_pop) && r == 4'(i)) || (i == 0 && event_ && instr[9:8] == 2'd1) || (i == 3 && sends) || (i == 4 && takes)
+                   || ((i == 8 || i == 9) && (feeds || (ctl && (instr[2] || instr[3]))));
+        `IF_NEXT(a_only, run_next && on && !may, regs[i] == $past(regs[i]))
+        localparam logic [15:0] WIDTH = (i == 6) ? 16'h00FF : (i == 7) ? 16'h3FFF : 16'hFFFF;
+        `IF_NEXT(a_count, run_next && on && count && r == 4'(i), regs[i] == (($past(regs[i]) - 16'd1) & WIDTH))
+    end
+    // the same for the pins: an event, or an instruction that writes the register uo or uio, and then only pins of this port
+    wire       writes = alu || sget || count || tx_pop;
+    `IF_THEN(a_ports, on && !event_, (out_we[7:0] == '0 || (writes && r == 4'd14)) && ((out_we[15:8] | oe_we) == '0 || (writes && r == 4'd15)))
+    // and for the address: these go on to the next one, unless they write pc
+    `IF_NEXT(a_goes_on, run_next && on && (alu || instr[31:28] == 4'b1100) && !((alu || sget) && r == 4'd12), pc == $past(pc) + 1'b1)
+    `IF_NEXT(a_sget_pc, run_next && on && sget && r == 4'd12, pc == $past(sig_q[AW-1:0]))
+
     `IF_THEN(a_clean, !run_was, !rxovf && pc == '0 && regs == '0)                             // also in the first clock after a reset
     `IF_NEXT(a_frozen, run_next && !on, $stable(rxovf) && $stable(pc) && $stable(regs))      // halted, or in the clock before the first instruction
 
@@ -84,6 +130,8 @@ module handshake_props #(
     `REACH(c_clrerr, clrerr && rxovf)
     `REACH(c_pull_pc, $past(tx_pop && r == 4'd12 && !high) && run && pc == AW'(33))
     `REACH(c_last, tx_pop && !run_next)
+    `REACH(c_silent, on && !done && instr[31:28] == 4'b1011 && instr[11:8] != '0)
+    `REACH(c_pull_uio, tx_pop && r == 4'd15 && which == 8'h81)
 endmodule
 
 bind proto_thread handshake_props #(.AW(AW)) u_handshake_props (.cfg(16'(cfg)), .*);

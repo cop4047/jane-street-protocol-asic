@@ -47,8 +47,8 @@ PROOFS = {
     "learner": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv"], cover=160, define="IN_LEARNER", witness="WITNESS", search=False),
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1)},
     # controls: these have to fail, and at this assertion
-    **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b}, fails=f"u_contract.{a}")
-       for b, a in ((1, "a_host"), (2, "a_push"), (3, "a_held"), (4, "a_progress"))},
+    **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": int(b == 7)}, fails=f"u_contract.{a}")
+       for b, a in ((1, "a_host"), (2, "a_push"), (3, "a_held"), (4, "a_progress"), (5, "a_claim"), (6, "a_dst_data"), (7, "a_progress"))},
 }
 
 
@@ -99,7 +99,7 @@ SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|tick
          "proto_thread.sv": r"\b(expire|ticks|avail|t_first|t_acc|t_lost|tcnt|tacc|tick|consume|restart|resync|tclr|ff_ready|ff_go|tx_pop|rx_push|rx_data|rxovf|overrun)\b"}
 
 
-# Mistakes that a reviewer put to these proofs; earlier versions let the first 20 pass.  Each of them has to break the proof that is named.
+# Mistakes that reviews put to these proofs; earlier versions let nearly all of them pass.  Each of them has to break the proof that is named.
 START = "        end else if (active) begin\n"
 FAULTS = {                                     # title: (proof, file, old, new, old, new, ...)
     "a thread starts with a tick": ("timer", "proto_thread.sv", START + "            if (pll_load)", "        end else if (!run) begin\n            tick <= 1'b1;\n" + START + "            if (pll_load)"),
@@ -126,6 +126,39 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a run may have no clocks": ("learner", "proto_learner.sv", "rc <= pe ? 16'd1", "rc <= pe ? 16'd0"),
     "n and d are swapped at the end": ("learner", "proto_learner.sv", "{unit_n, unit_d} <= {fn, fd}", "{unit_n, unit_d} <= {fd[7:0], 8'd0, fn}"),
     "the learner does not stop in AVG": ("learner", "proto_learner.sv", "if (stop && state != EVAL) begin", "if (stop && state != EVAL && state != AVG) begin"),
+    "a waiting djnz counts": ("handshake", "proto_thread.sv", "wr_en = fin && (is_alu", "wr_en = (fin || (ev_djnz && active && !done)) && (is_alu"),
+    "a waiting event drives its pins": ("handshake", "proto_thread.sv", "        if (ev_go) begin\n            case (ev_bop)", "        if (active && is_ev) begin\n            case (ev_bop)"),
+    "a waiting instruction sets its flags": ("handshake", "proto_thread.sv", "assign flag_set = ctl_go ?", "assign flag_set = (active && is_ctl) ?"),
+    "a halt does not wait": ("timer", "proto_thread.sv", "halted  <= stop && done;", "halted  <= stop;"),
+    "halt is ignored": ("timer", "proto_thread.sv", "halted  <= stop && done;", "halted  <= is_ill;"),
+    "pull uo with an empty FIFO": ("handshake", "proto_thread.sv", "(is_fifo && !ff_push && ff_ready));", "(is_fifo && !ff_push && (ff_ready || rsel == R_UO)));"),
+    "a loss is reported for the other thread": ("core", "proto_core.sv", ".rxovf(rxovf[t])", ".rxovf(rxovf[1-t])"),
+    "a halt is reported for the other thread": ("core", "proto_core.sv", ".halted(halted[t])", ".halted(halted[1-t])"),
+    "the ports are exchanged": ("core", "proto_core.sv", ".d({uio_in, ui_in})", ".d({ui_in, uio_in})"),
+    "the host sees the pc of thread 0": ("core", "proto_core.sv", "t_pc[h_thr]", "t_pc[0]"),
+    "a thread misses edges while the other runs": ("core", "proto_core.sv", ".in_lvl, .in_edge, .out_q", ".in_lvl, .in_edge(run[1-t] ? 16'd0 : in_edge), .out_q"),
+    "thread 1 wins a pin": ("core", "proto_core.sv", "(t_out_we[0] & t_out_d[0]) | (~t_out_we[0] & t_out_d[1])", "(t_out_we[1] & t_out_d[1]) | (~t_out_we[1] & t_out_d[0])"),
+    "the host pops another byte than it has read": ("host", "proto_host_spi.sv", "armed <= (cmd == C_POP) && rx_avail[h_thr];", "armed <= (cmd == C_POP);"),
+    "the host reads the bytes of the other thread": ("core", "proto_core.sv", ".rd_data(t_rx_d[t]),", ".rd_data(t_rx_d[1-t]),"),
+    "every instruction is word 0": ("core", "proto_core.sv", ".raddr, .rdata(t_instr[t])", ".raddr('0), .rdata(t_instr[t])"),
+    "sget reads 0": ("core", "proto_core.sv", ".sig_d(t_sig_d[t]), .sig_q, .pll_tick", ".sig_d(t_sig_d[t]), .sig_q(16'd0), .pll_tick"),
+    "edges of ui are seen on uio": ("core", "proto_core.sv", ".in_lvl, .in_edge, .out_q, .oe_q,", ".in_lvl, .in_edge({in_edge[7:0], in_edge[15:8]}), .out_q, .oe_q,"),
+    "a halted thread never starts again": ("timer", "proto_thread.sv", "            halted  <= 1'b0;", "            halted  <= halted;"),
+    "sput writes a register as well": ("handshake", "proto_thread.sv", "(is_sig && !instr[27])", "is_sig"),
+    "jtick never jumps": ("timer", "proto_thread.sv", "(ev_jtk && wkind == W_EDGE_OR_TICK && !w_edge)", "1'b0"),
+    "every run is one symbol": ("learner", "proto_learner.sv", "u <= (arm || state != MEAS || pe) ? 4'd0 : ticks;", "u <= 4'd0;"),
+    "the measured symbol is thrown away": ("learner", "proto_learner.sv", "{unit_n, unit_d} <= {fn, fd};", "{unit_n, unit_d} <= {8'd1, 16'hFFFF};"),
+    "the learner is always done": ("learner", "proto_learner.sv", "assign result = {done, state != IDLE,", "assign result = {1'b1, 1'b0,"),
+    "every reset is an edge on all pins": ("core", "proto_core.sv", "if (!rst_n) s3 <= '0;", "if (!rst_n) s3 <= 16'hFFFF;"),
+    "setf clears and clrf sets": ("core", "proto_core.sv", ".flag_set(t_set[t]), .flag_clr(t_clr[t]),", ".flag_set(t_clr[t]), .flag_clr(t_set[t]),"),
+    "the threads exchange their pins": ("core", "proto_core.sv", ".out_we(t_out_we[t]), .out_d(t_out_d[t]), .oe_we(t_oe_we[t]), .oe_d(t_oe_d[t]),",
+                                        ".out_we(t_out_we[1-t]), .out_d(t_out_d[1-t]), .oe_we(t_oe_we[1-t]), .oe_d(t_oe_d[1-t]),"),
+    "every write of a register drives uo": ("handshake", "proto_thread.sv", "end else if (wr_en && wr_r == R_UO) begin", "end else if (wr_en && wr_r != R_UIO) begin"),
+    "sput and sget never go on": ("handshake", "proto_thread.sv", "if (!fin || stop) npc = pc;", "if (!fin || stop || is_sig) npc = pc;"),
+    "the host never pops from thread 1": ("host", "proto_host_spi.sv", "armed <= (cmd == C_POP) && rx_avail[h_thr];", "armed <= (cmd == C_POP) && rx_avail[h_thr] && !h_thr;"),
+    "the bytes of the host are inverted": ("host", "proto_host_spi.sv", "assign h_push_d  = sh[7:0];", "assign h_push_d  = ~sh[7:0];"),
+    "djnz counts y only": ("handshake", "proto_thread.sv", "is_br && (br_cond == BR_DJNZ);", "is_br && (br_cond == BR_DJNZ) && (instr[23:20] == R_Y);"),
+    "djnz pc counts": ("handshake", "proto_thread.sv", "(wr_r == R_PC) && !is_br;", "(wr_r == R_PC);"),
     "a run is counted in two classes": ("learner", "proto_learner.sv", "if (odd)          hm <=", "if (odd || gap)   hm <="),
 }
 

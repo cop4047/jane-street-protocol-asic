@@ -54,6 +54,13 @@ module learner_props (
     `IF_NEXT(a_keep, state == MEAS && !pe && !arm, (fn == $past(fn) && fd == $past(fd)) || state == TMIN)
     `IF_NEXT(a_clocks, state != IDLE && !arm, rc == ($past(pe) ? 16'd1 : $past(rc) == 16'hFFFF ? 16'hFFFF : $past(rc) + 16'd1))
     `IF_NEXT(a_min, state == TMIN && synced && pe && !arm && !stop, tm == ($past(rc < tm) ? $past(rc) : $past(tm)))
+    // `u` really counts the ticks of a run, the answer is the quotient of the two sums, and the bits "done" and "busy" say what is the case
+    `IF_NEXT(a_units, 1'b1, u == ($past(arm || state != MEAS || pe) ? 4'd0 : $past(ticked)))
+    `IF_NEXT(a_symbol, state == EVAL && k == 4'd10 && !arm, done && {unit_n, unit_d} == (($past(result[1:0]) != 2'd1 && $past(fn) != 8'd0) ? $past({fn, fd}) : $past({unit_n, unit_d})))
+    logic rst_was = 1'b0;
+    always_ff @(posedge clk) rst_was <= rst_n;
+    `IF_THEN(a_reset, !rst_was, result == '0 && {unit_n, unit_d} == '0)                       // no answer before the first question
+    `ALWAYS(a_status, result[15] == done && result[14] == (state != IDLE))
     `IF_THEN(a_ok, credible, done && unit_n != '0)
 
     // ------------------------------------------------------------------ it comes to an end when it is told to

@@ -57,6 +57,8 @@ module fifo_props #(
     `IF_THEN(a_order, live && ahead == '0, !empty && rd_data == val)
     `IF_THEN(a_kept, live, ahead < level && mem[slot] == val)     // makes a_order inductive
 
+    `IF_NEXT(a_head, level != '0 && !rd, !empty && rd_data == $past(rd_data))                 // the oldest byte stays until it is read: host_props.sv needs it
+
     // a scenario for each corner: without them a wrong assumption could make everything above true
     `REACH(c_full, full && rd_en)
 `ifdef FIFO_ALONE                           // in proto_core a thread never writes into a full FIFO: handshake_props.sv

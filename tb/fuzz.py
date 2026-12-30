@@ -12,9 +12,10 @@ import random
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 
-from board import (ACK, CLK, DATA0, DATA1, IN, NAK, OUT, SETUP, Ethernet, I2cController, I2cTarget, Race, Rule, Scenario, SpiController, SpiLoop, SpiTarget,
-                   Uart, Usb, run_on_model)
+from board import (ACK, CLK, DATA0, DATA1, IN, NAK, OUT, SETUP, Can, Ethernet, I2cController, I2cTarget, Jtag, Ps2, Race, Relay, Rule, Scenario, SpiController, SpiLoop,
+                   SpiTarget, Uart, Usb, bridge_pair, bridge_rules, can_bits, can_some, run_on_model)
 
 I2C_RISE = {400_000: 18, 1_000_000: 7}         # clocks: the longest rise times of the specification, 300 ns and 120 ns
 
@@ -201,10 +202,69 @@ def race(rng):
     return Race, dict(rules=rules, talks=talks, auto=rng.getrandbits(1), bit=min(rng.randrange(2, 8), max(most, 2)))
 
 
-THREADS = {uart: (0, 1), ethernet: (0, 1), usb: (0, 1), spi_loop: (0, 1), i2c_loop: (0, 1), spi_controller: (0,), i2c_controller: (0,), spi_target: (1,), i2c_target: (1,), race: (0, 1)}
-PINS = {ethernet: (7, 1, 0), usb: (0, 0, 3), spi_loop: (7, 15, 16), i2c_loop: (0, 0, 15), spi_controller: (7, 1, 0), i2c_controller: (0, 0, 3),
+def relay(rng):
+    half = log_uniform(rng, 7.5, 40)
+    kinds = ["good"] * 4 + ["crc", "cut", "short", "bare", "empty", "odd", "stuck"]
+    frames = [(k, 0 if k in ("bare", "empty") else rng.randrange(2 if k == "short" else 1, 30)) for k in rng.choices(kinds, k=rng.randrange(2, 9))]
+    return Relay, dict(frames=[("joined", 30)] * rng.getrandbits(1) + frames + [("good", 3)], half=half, gap=64 * half + rng.uniform(100, 2000), jitter=rng.uniform(0, .8),
+                       out=round(log_uniform(rng, max(4_500_000, 1.2 * CLK / 2 / half), 6_000_000)) if rng.random() < .5 else 5_000_000)
+
+
+def can(rng):
+    rate = rng.choice((250_000, 500_000, 800_000, 1_000_000))
+    plan = []
+    for _ in range(rng.randrange(1, 5)):
+        who, kind = rng.choice((("chip", "good"), ("dev", "good"), ("chip", "alone"), ("dev", "crc"), ("both", "good")))
+        bits = can_some(rng)
+        if who == "both":
+            ident = rng.getrandbits(11)
+            bits = (can_bits(ident, [rng.getrandbits(8)] * rng.randrange(3)), can_bits(ident ^ 1 << rng.randrange(11), [rng.getrandbits(8)]))
+        plan.append((who, kind, bits))
+    return Can, dict(plan=plan, rate=rate, error=rng.uniform(-.008, .008), delay=rng.randrange(1, 16), **pauses(rng, .5, .1))
+
+
+def jtag(rng, who="loop"):
+    d = dict(who=who, visits=rng.randrange(2, 12), answers=rng.randrange(12))
+    if who == "tap":
+        return Jtag, dict(d, half=log_uniform(rng, 12, 40))
+    rate = round(log_uniform(rng, 500_000, 4_000_000 if who == "controller" else 2_500_000))
+    return Jtag, dict(d, rate=rate, delay=rng.randrange(1, int(CLK / rate / 2) - (4 if who == "controller" else 9)), **(pauses(rng, .05, .05) if who == "controller" else {}))
+
+
+def jtag_controller(rng):
+    return jtag(rng, "controller")
+
+
+def jtag_target(rng):
+    return jtag(rng, "tap")
+
+
+def ps2(rng):
+    clk = rng.choice((2_000_000, 4_000_000, 6_000_000))
+    plan = [(rng.choices(("good", "parity", "stop", "cut", "low", "noise", "ack", "nak", "clash", "dead", "late", "halt", "hold", "jam", "wedge"), (6, 1, 1, 1, 1, 1, 4, 1, 2, .3, .5, 1, 1, .5, .5))[0], rng.getrandbits(8)) for _ in range(rng.randrange(2, 6))]
+    return Ps2, dict(plan=plan, clk=clk, khz=rng.uniform(10, 16.7), rise=rng.randrange(1, clk // 700_000))
+
+
+def bridge(rng):
+    """One device, and the other side by any rule that is fast enough."""
+    slot, to = rng.choice((0, 2, 4)), rng.choice((1, 3, 5, 7))
+    size = 1 if slot == 0 else rng.randrange(2, 7)
+    if slot == 0:                                              # a frame for every byte
+        gap, skip = (60, 90), 12
+    elif to == 3:
+        gap, skip = (30, 60), 45
+    else:
+        gap, skip = (60, 90), 12
+    rule = bridge_rules()[to]
+    other = replace(rule, bits=rng.choice((5, 6, 7, 8, 8)), msb=rng.random() < .5, datainv=rng.random() < .3,
+                    crc=rng.choice(("", "crc5+ones+inv", "crc8", "crc15", "crc16+ones+inv")) if rule.code == "manchester" else "")
+    return bridge_pair, dict(slot=slot, to=to, n=rng.randrange(20, 30), size=size, gap=gap, skip=skip, other=other)
+
+
+THREADS = {relay: (0, 1), can: (0, 1), jtag: (0, 1), jtag_controller: (0,), jtag_target: (1,), ps2: (0,), bridge: (0, 1), uart: (0, 1), ethernet: (0, 1), usb: (0, 1), spi_loop: (0, 1), i2c_loop: (0, 1), spi_controller: (0,), i2c_controller: (0,), spi_target: (1,), i2c_target: (1,), race: (0, 1)}
+PINS = {relay: (7, 7, 0), can: (1, 1, 0), jtag: (7, 15, 16), jtag_controller: (7, 1, 0), jtag_target: (0, 14, 16), ps2: (0, 0, 3), bridge: (0x4F, 15, 0), ethernet: (7, 1, 0), usb: (0, 0, 3), spi_loop: (7, 15, 16), i2c_loop: (0, 0, 15), spi_controller: (7, 1, 0), i2c_controller: (0, 0, 3),
         spi_target: (0, 14, 16), i2c_target: (0, 0, 12), race: (64, 15, 0)}
-BOTH = [f for f, t in THREADS.items() if len(t) == 2 and f is not race]
+BOTH = [f for f, t in THREADS.items() if len(t) == 2 and f not in (race, bridge)]
 SINGLE = [[f for f, t in THREADS.items() if t == (i,)] for i in range(2)]
 
 
@@ -214,6 +274,8 @@ def draw(seed):
     makers = [rng.choice(BOTH)] if rng.random() < .5 else [rng.choice(s) for s in SINGLE]
     if random.Random(f"race-{seed}").random() < .04:          # a long one, so not too often
         makers = [race]
+    if random.Random(f"bridge-{seed}").random() < .04:
+        makers = [bridge]
     parts, text = [], []
     for f in makers:
         cls, d = f(rng)

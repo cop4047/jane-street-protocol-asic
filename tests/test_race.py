@@ -526,12 +526,68 @@ def test_nothing_is_on_uo6_without_a_race_but_what_the_program_puts_there():
     assert e.uo_out == 0 and not e.race.on, "one thread alone is no race"
 
 
+def both(a, b, clocks):
+    """A program in each thread."""
+    e = Emu()
+    for t, src in enumerate((a, b)):
+        e.load(t, asm.assemble(f".thread {t}\n{src}").words[t])
+    for _ in range(4):
+        e.step()
+    for t in range(2):
+        e.start(t)
+    for _ in range(clocks):
+        e.step()
+    return e
+
+
+def test_the_bridge_from_thread_0_to_thread_1():
+    e = both("sput bridge, 0x42\n sput bridge, BRIDGE_LAST | 0xFF\n halt",
+             "a: sget x, bridge\n bbc x, 15, a\n b: sget y, bridge\n bbc y, 15, b\n sget z, bridge\n sput bridge, 7\n halt", 30)
+    assert (e.th[1].x, e.th[1].y, e.th[1].z) == (0x8042, 0x81FF, 0) and e.race.bridge.level == 0
+
+
+def test_a_word_too_many_is_a_hole_in_front_of_the_next_one():
+    e = both("mov x, 18\n a: sput bridge, x\n djnz x, a\n sget y, bridge\n setf 0\n b: bfs 0, b\n sput bridge, 0x77\n halt",
+             "a: bfc 0, a\n sget x, bridge\n clrf 0\n mov z, 15\n b: sget y, bridge\n djnz z, b\n c: sget z, bridge\n bbc z, 15, c\n halt", 120)
+    assert e.th[0].y == 16 and e.th[1].x == 0x8000 | 18 and e.th[1].y == 0x8000 | 3 and e.th[1].z == 0xC077
+
+
+def test_the_bridge_is_empty_after_a_stop():
+    for t in range(2):
+        e = both("sput bridge, 1\n sput bridge, 2\n a: jmp a", "a: jmp a", 12)
+        assert e.race.bridge.level == 2
+        e.stop(t)
+        e.step()
+        e.step()
+        assert e.race.bridge.level == 0
+
+
+def test_a_clock_of_microseconds():
+    e = run("sget x, now\n mov per, 6000\n tstart\n wait tick\n sget y, now\n halt", 6100)
+    assert e.th[0].y - e.th[0].x == 100
+
+
+@pytest.mark.parametrize("rule,cfg,shift,crc", [
+    (Rule(20, ("data",), 1), isa.CFG["DPLL"], 0, 0),
+    (Rule(20, ("clock", "data", "frame"), 1, "clocked", msb=True), isa.CFG["DPLL"] | isa.CFG["TXMSB"] | 1 << 5, 8, 0),
+    (Rule(20, ("data",), 1, code="manchester", sync=0xD5, crc="crc16+ones+inv"), isa.CFG["DPLL"] | isa.CFG["MANCH"] | isa.CFG["CRC_TX"] | isa.CFG["CRCINV"], 0, 16),
+    (Rule(20, ("data",), 1, code="manchester", sync=0xD5, crc="crc8", msb=True), isa.CFG["DPLL"] | isa.CFG["MANCH"] | isa.CFG["CRC_TX"] | isa.CFG["TXMSB"], 8, 8),
+    (Rule(20, ("data",), 1, code="usb", crc="crc5+ones+inv"), isa.CFG["DPLL"] | 3 << 11 | isa.CFG["CRC_TX"] | isa.CFG["CRCINV"], 0, 5),
+    (Rule(20, ("data",), 1, code="nrzi", bits=5, msb=True), isa.CFG["DPLL"] | 1 << 11 | isa.CFG["TXMSB"], 11, 0),
+    (Rule(20, ("data",), 1, code="manchester", bits=16, crc="crc15", msb=True), isa.CFG["DPLL"] | isa.CFG["MANCH"] | isa.CFG["CRC_TX"] | isa.CFG["TXMSB"], 0, 15),
+])
+def test_what_a_sender_reads_from_its_rule(rule, cfg, shift, crc):
+    r = Rules()
+    r.slots[3] = list(rule.words())
+    assert [r.read(3, isa.SIGS[n]) for n in ("t_cfg", "t_shift", "t_crc")] == [cfg, shift, crc]
+
+
 def test_a_program_for_both_threads():
     p = asm.assemble("nop\n.thread both\nl: jmp l\n.thread 1\nhalt")
     assert [len(w) for w in p.words] == [2, 2] and p.words[0][1] & 0xFF == 1 and p.words[1][0] & 0xFF == 0
 
 
-@pytest.mark.parametrize("line,message", [("sget x, do", "cannot be read"), ("sget x, baud", "cannot be read"), ("sput r_len, 3", "only be read|read-only|cannot be written"),
+@pytest.mark.parametrize("line,message", [("sget x, do", "cannot be read"), ("sget x, baud", "cannot be read"), ("sput now, 3", "only be read|read-only|cannot be written"), ("sput r_len, 3", "only be read|read-only|cannot be written"),
                                           (".thread all", "use: .thread")])
 def test_errors(line, message):
     with pytest.raises(asm.AsmError, match=message):
@@ -545,6 +601,9 @@ def test_errors(line, message):
     ("sput rule_frame, 0x8001",   "1 100 1 0 1 1 0000 0011 1000000000000001"),
     ("sput do, isr",              "1 100 1 0 0 0 0000 1010 0000000000000100"),
     ("sput baud, 19",             "1 100 1 0 0 1 0000 1011 0000000000010011"),
+    ("sput bridge, x",            "1 100 1 0 0 0 0000 1100 0000000000000000"),
+    ("sget y, now",               "1 100 0 0 0 0 0001 1101 0000000000000000"),
+    ("sget osr, t_crc",           "1 100 0 0 1 0 0011 1101 0000000000000000"),
 ])
 def test_encodings(line, bits):
     word = int(bits.replace(" ", ""), 2)

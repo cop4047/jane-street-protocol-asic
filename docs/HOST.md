@@ -8,7 +8,7 @@
 | `ui[5]` | host SPI clock (SCK) |
 | `ui[6]` | host SPI data in (MOSI) |
 | `ui[7]` | host SPI chip select, active low (CS#) |
-| `uo[6:0]` | outputs of the programs; during a race `uo[6]` is the UART of the data objects (docs/ISA.md, section 7) |
+| `uo[6:0]` | outputs of the programs; during a race `uo[6]` is the UART of the data objects (docs/ISA.md, section 7), and with a bridge `uo[3:0]` go by the roles of a rule (section 8) |
 | `uo[7]` | host SPI data out (MISO); while CS# is high it is 1 if a byte is waiting in either FIFO to the host |
 | `uio[7:0]` | programs, with output enable |
 
@@ -28,7 +28,7 @@ operation, bit 0 the thread. An incomplete byte is ignored.
 | `3t` push | bytes for the thread; one that finds the FIFO full is dropped | status byte |
 | `4t` pop | anything | the oldest bytes; 0 if there is none |
 | `50` run | bits 1:0 are the run bits of threads 1 and 0; every byte takes effect at once | status byte |
-| `60` identify | – | repeats `50 45 03`, then log2 of the instructions per thread (high half) and of the FIFO depth (low half): `63` |
+| `60` identify | – | repeats `50 45 04`, then log2 of the instructions per thread (high half) and of the FIFO depth (low half): `63` |
 
 Others do nothing. The **status byte** comes back with every command byte, and with the data bytes where the table says so. It is a picture from before
 the byte it accompanies:
@@ -78,6 +78,7 @@ more clocks of hold time, and the synchroniser has almost a whole period instead
 | `src/rule_dict.sv` | dictionary: eight rules of 64 bits, and what a receiver reads from them |
 | `src/proto_race.sv` | which of two rules fits the signal: scores, watchdog, next slot, learner |
 | `src/do_stream.sv` | data objects: buffers of the lanes, frames, UART on `uo6` |
+| `src/thread_bridge.sv` | FIFO from thread 0 to thread 1, in which an object crosses whole or not at all |
 
 `proto_sync2`, `proto_rst_sync` and `proto_fifo` are adapted from `mdp_sync2`, `mdp_rst_sync` and `mdp_fifo` of the fpga-pipeline library: resets were added or made active low, and
 the FPGA attributes and the FIFO's head register were dropped.
@@ -92,6 +93,7 @@ the FPGA attributes and the FIFO's head register were dropped.
 | The tick of the rational time base is calculated a clock ahead and stored | Its adder is not in front of condition → next address → store | One flip-flop |
 | A lane of the race changes its rules by a restart of its thread | One mechanism for everything a program could be waiting for | The program begins with reading its rules, about 12 clocks |
 | The roles of the pins are applied in front of the threads, not in the programs | An instruction names its pins in fixed bits. Now one receiver of 63 instructions serves every pin assignment | Four small multiplexers per thread, in the path of the pin conditions |
+| The bridge has four pointers: written, good, visible, taken | An object is taken back by one assignment, whatever its length, and nobody sees a part of it | 10 flip-flops more than a plain FIFO, and a comparator |
 | Bytes are buffered before their rules have won | Nothing has to be received again after the decision | 16 bytes per lane |
 | The run bit clears a thread, `rst_n` clears only what drives pins, flags, FIFO pointers and the host link | Outputs go off in reset even without a clock; no reset tree to the threads and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway |
 
@@ -101,9 +103,9 @@ the FPGA attributes and the FIFO's head register were dropped.
 
 | | |
 |---|---:|
-| Cells | 29,088, of which 6,599 flip-flops |
-| Cell area | 0.609 mm², 50 % of the 1.225 mm² of the 8x4 block |
-| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 9.6 ns of the 16.7 ns at 60 MHz |
+| Cells | 29,985, of which 6,782 flip-flops |
+| Cell area | 0.627 mm², 51 % of the 1.225 mm² of the 8x4 block |
+| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 10.0 ns of the 16.7 ns at 60 MHz |
 
 The path is ABC's estimate without wires, clock-to-output and setup times. It says that the architecture has room, not that the chip runs at 60 MHz; only
 place and route can say that. Area per module and the limits that the script checks: README.md.
@@ -118,7 +120,7 @@ Everything that runs, and what it cannot find: docs/VERIFICATION.md. In short:
   random programs with random pins, host traffic and restarts. Each random run fails if a wait, pin operation, ALU operation, register, branch
   direction, FIFO form, control bit, or line code with each of its passes has not occurred at least three times.
 * `test_units.py`: the time base, the learner and the CRC hunter, compared in the same way, with signals of nine kinds, with frames whose CRC is calculated apart from the model, and with counters that start next to
-  the limits of every decision. The dictionary, the race and the data objects in the same way: small programs report good and bad words at random, and the run goes on until everything on a list has happened.
+  the limits of every decision. The dictionary, the race, the bridge and the data objects in the same way: small programs report good and bad words at random, and the run goes on until everything on a list has happened.
 * `test_protocols.py`: the programs of `examples/` with devices on the pins, compared in the same way (docs/FIRMWARE.md).
 * `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, a UART and the programs of `examples/`, whose pins must be those of
   the model in every clock.

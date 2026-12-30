@@ -1,4 +1,4 @@
-"""The signal units on proto_core: rational time base, learner, CRC hunter, race and data objects, all registers compared with model/emu_model.py in every clock.
+"""The signal units on proto_core: rational time base, learner, CRC hunter, race, data objects and the bridge between the threads, all registers compared with model/emu_model.py in every clock.
 
 What the units have to find out is known here from signals.py and from the definitions of the CRCs, not from the model.
 """
@@ -395,7 +395,7 @@ m:      btxe l
 # ------------------------------------------------------------------ race and data objects
 def puppet(rng, on="RACE_ON | RACE_AUTO"):
     """A thread that says what the test tells it to, whatever is on the pins.  A byte from the host: with bit 7 a report, without it so many bytes of data."""
-    reads = ("race", "r_cfg", "r_poly", "r_init", "r_left", "r_len", "r_shift", "r_n", "rule_d", "rule_n", "rule_line", "rule_frame")
+    reads = ("race", "r_cfg", "r_poly", "r_init", "r_left", "r_len", "r_shift", "r_n", "rule_d", "rule_n", "rule_line", "rule_frame", "bridge", "t_cfg", "t_shift", "t_crc")
     return f"""
         sput race, {on}
         mov cfg, inpin(ui{rng.randrange(4)})
@@ -472,12 +472,12 @@ class Watch:
         seen["waits for the frame of the other lane"] += any(win) and any(n.drain for n in r.lane)
         return got
 
-    def _step(self, run, edge, commands, pushes, baud, learner):
+    def _step(self, run, edge, commands, pushes, baud, learner, *bridge):
         r, on, sending = self.race, self.race.on, self.race.frame is not None
         asked = r.learning and learner.done
         for t, n in enumerate(r.lane):
             self.seen[f"a verdict while lane {t} waits"] += asked and n.drain
-        kill, arm, learned = self.step(run, edge, commands, pushes, baud, learner)
+        kill, arm, learned = self.step(run, edge, commands, pushes, baud, learner, *bridge)
         self.seen["on"] += r.on and not on
         self.seen["off" + (" during a frame" if sending else "") + ("" if all(run) else ", a thread was stopped")] += on and not r.on
         self.seen["learner armed"] += arm
@@ -625,6 +625,244 @@ async def test_race_corners(dut):
             await ls.clock(ui=level | rng.getrandbits(4) << 4, **h)
     dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(watch.seen.items()))}")
     missing = [k for k in want if not watch.seen[k]]
+    assert not missing, f"not exercised: {missing}"
+
+
+# ------------------------------------------------------------------ the bridge between the threads
+@cocotb.test()
+async def test_bridge_between_two_programs(dut):
+    """Outside of a race: what thread 0 puts in comes out of thread 1 in the same order, with its marks, and every hole is announced by the word behind it."""
+    rng = random.Random(f"bridge-{SHARD}")
+    writer = """
+l:      pull x
+        pull y
+        bbc y, 7, one                   ; so many words, one in each clock
+        and y, y, 0x7F
+again:  sput bridge, x
+        add x, x, 0x101
+        djnz y, again
+        sget z, bridge
+        push.nb z
+        jmp l
+one:    shl y, y, 8
+        or x, x, y
+        sput bridge, x
+        jmp l"""
+    reader = """
+l:      sget x, bridge
+        bbc x, 15, l
+        push x
+        push x.h
+        jmp l"""
+    ls = await begin(dut, writer, reader)
+    seen = Counter()
+    for _ in range(4):
+        await ls.clock(run=0)
+        while any(q.q for q in (*ls.emu.tx, *ls.emu.rx)):                       # nothing is left of the round before
+            for t in range(2):
+                await ls.clock(thr=t, pop=True)
+            if ls.emu.tx[0].q:
+                await ls.clock(run=1)
+                await ls.clock(run=0)
+        await ls.clock(run=3)
+        sent, got, queue, half = [], [], [], None
+        for c in range(4000):
+            if not queue and c < 3000:
+                b, many = rng.getrandbits(8), rng.random() < .15
+                n = rng.randrange(1, 40) if many else rng.getrandbits(1)
+                queue = [b, n | 0x80 * many]
+                sent += [((b + i) & 0xFF, (b + 0x101 * i) >> 8 & 1) for i in range(n)] if many else [(b, n)]
+            h = {"thr": 1}
+            if c % 3 == 0 and queue and not ls.emu.tx[0].full:
+                h = {"thr": 0, "push": queue.pop(0)}
+            elif c % 3 == 1:
+                h = {"thr": 0, "pop": True}
+            elif not ls.emu.rx[1].empty and (c // 500 % 2 or c > 3000 or rng.random() < .1):
+                v = ls.emu.rx[1].q[0]
+                h["pop"] = True
+                if half is None:
+                    half = v
+                else:
+                    assert v & 0xBE == 0x80, v
+                    got.append((half, v & 1, v >> 6 & 1))
+                    half = None
+            await ls.clock(**h)
+        at = {0}                                                 # how many of the words sent can have been before this one: a word can occur twice
+        for b, last, hole in got:
+            seen["words"] += 1
+            seen["holes"] += hole
+            at = {i + 1 for i in (range(min(at) + 1, len(sent)) if hole else at) if i < len(sent) and sent[i] == (b, last)}
+            assert at, f"{(b, last)} is not what comes next"
+        assert len(sent) in at or len(sent) - min(at) < 40, "words are missing at the end"
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert seen["words"] > 600 and seen["holes"] > 5
+
+
+class WatchBridge:
+    """Counts what happens in the bridge of the model."""
+
+    def __init__(self, race):
+        self.race, self.seen, self.step = race, Counter(), race.bridge.step
+        race.bridge.step = self._step
+
+    def _step(self, take, write=None, race=None):
+        b, r, seen = self.race.bridge, race, self.seen
+        full, before = b.level == 16, len(b.visible)
+        if r and not r["over"]:
+            whole = r["good"] and not b.cut and len(b.new) > r["crc"]
+            who = "leader" if r["lead"] else "candidate"
+            seen[f"a {who}: an object with {r['crc']} bytes of CRC"] += bool(whole)
+            seen[f"a {who}: no room"] += r["push"] is not None and full and not b.cut
+            seen[f"a {who}: a good object of which a byte was lost"] += bool(r["good"] and b.cut)
+            seen[f"a {who}: nothing but its CRC"] += bool(r["good"] and not b.cut and 0 < len(b.new) <= r["crc"])
+            seen["a leader: a bad word behind good ones"] += bool(r["bad"] and r["lead"] and b.new and b.visible)
+            seen["a candidate: a bad word behind good ones"] += bool(r["bad"] and not r["lead"] and b.new and b.good)
+            seen["a win with words that wait"] += bool(r["win"] and b.good)
+            seen["the lead is lost with words that wait"] += bool(r["trip"] and b.new and b.visible)
+            seen["byte in and byte out"] += bool(r["push"] is not None and take and b.visible)
+        seen["other rules while words wait"] += bool(r and r["over"] and self.race.on and b.good and b.visible)
+        seen["a hole is announced"] += bool(take and b.visible and b.visible[0][2])
+        self.step(take, write, race)
+        seen["taken"] += len(b.visible) < before
+
+
+@cocotb.test()
+async def test_bridge_soak(dut):
+    """Races with a bridge.  Thread 0 says anything about anything, thread 1 takes words fast or slowly, changes its slot and its pins, and what it says
+    about words of its own must not matter."""
+    rng = random.Random(f"bridge-soak-{SHARD}")
+    want = [f"a {w}: an object with {n} bytes of CRC" for w in ("leader", "candidate") for n in range(3)] + [f"a {w}: {x}" for w in ("leader", "candidate") for x in (
+        "no room", "a good object of which a byte was lost", "nothing but its CRC", "a bad word behind good ones")]
+    want += ["a win with words that wait", "the lead is lost with words that wait", "byte in and byte out", "other rules while words wait", "a hole is announced", "taken"]
+    ls = await begin(dut)
+    seen, roles, slots = Counter(), Counter(), Counter()
+    while ls.compared < CLOCKS or (ls.compared < 10 * CLOCKS and not all(seen[k] for k in want)):
+        await ls.clock(run=0)
+        await ls.load(0, asm.assemble(dictionary(rng)).words[0])
+        await ls.clock(run=1)
+        while not ls.emu.th[0].halted:
+            await ls.clock()
+        await ls.clock(run=0)
+        first = rng.choice(("RACE_ON | RACE_BRIDGE", "RACE_ON | RACE_BRIDGE", "RACE_ON | RACE_BRIDGE | RACE_AUTO", "RACE_ON"))
+        slow = rng.random() < .5
+        await ls.load(0, asm.assemble(puppet(rng, first)).words[0])
+        await ls.load(1, asm.assemble(f"""
+        sput race, {'RACE_ON | RACE_BRIDGE | ' if first == 'RACE_ON' else ''}RACE_SLOT | {rng.randrange(8)} << 8
+next:   {'pull x' if slow else 'nop'}
+        sget y, bridge
+        {'btxe next' if not slow else 'nop'}
+        {'pull x' if not slow else 'nop'}
+        bbs x, 7, report
+        shl z, x, 5                     ; bits 2:0 are a slot, bits 6:3 the pins
+        shr z, z, 8
+        or z, z, 0x0F00
+        mov uo, z
+        shl x, x, 8
+        or x, x, RACE_SLOT
+        bbs y, 0, next
+        sput race, x
+        jmp next
+report: sput do, y
+        sput race, x
+        jmp next""").words[0])
+        watch = WatchBridge(ls.emu.race)
+        await ls.clock(run=3)
+        queue, temper = [[], []], rng.choice(("good", "good", "hurry", "long", "even"))
+        chance, plan, step = rng.choice((.02, .1, .5)), rng.random() < .5 or not seen["other rules while words wait"], 0
+        for c in range(3000):
+            race, b = ls.emu.race, ls.emu.race.bridge
+            if plan and race.solo:                               # nobody takes what the first rules have brought, and the next ones fall silent behind a good word
+                step += (race.leads[0], not race.leads[0] and not race.lane[0].drain, bool(b.good), False)[step]
+                temper, chance = ("even", "bad", "even", "mute")[step], 0
+                queue[0] = [] if step == 3 else queue[0]
+            elif rng.random() < .003:
+                temper = rng.choice(list(TEMPERS) + ["good"] * 4)
+            if len(queue[0]) < 4 and rng.random() < TEMPERS[temper][1]:
+                queue[0] += say(rng, temper)
+            if len(queue[1]) < 2 and rng.random() < chance:
+                queue[1] += [0x80 | rng.randrange(8) if rng.random() < .2 else rng.getrandbits(7)]
+            t = rng.getrandbits(1)
+            h = {"thr": t, "push": queue[t].pop(0)} if queue[t] and not ls.emu.tx[t].full else {}
+            await ls.clock(ui=(c // (2 if plan else 7) & 1) * rng.randrange(16) | rng.getrandbits(4) << 4, **h)
+            race = ls.emu.race
+            if race.solo:
+                assert not race.lane[1].score and not race.leads[1], "thread 1 is no candidate"
+                slots[race.lane[1].slot] += 1
+                for p, r in enumerate(race.rules.roles(race.lane[1].slot)):
+                    roles[p, r, ls.emu.uo_out >> p & 1] += 1
+        for k, n in watch.seen.items():
+            seen[k] += n
+        ls.emu.race.bridge.step = watch.step
+        if rng.random() < .5:                                    # a program ends the race, and both go on without it
+            await ls.clock(thr=rng.getrandbits(1), push=0x90)
+            for _ in range(150):
+                await ls.clock()
+    dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(seen.items()))}")
+    missing = [k for k in want if not seen[k]] + [s for s in range(8) if not slots[s]] + [(p, r, v) for p in range(4) for r in range(4) for v in range(2) if (r or not v) and not roles[p, r, v]]
+    assert not missing, f"not exercised: {missing}"
+    assert not any(roles[p, 0, 1] for p in range(4)), "a pin without a role is 0"
+
+
+@cocotb.test()
+async def test_bridge_corners(dut):
+    """What the soak meets by chance or not at all: a race that ends in the clock of a win, or while an object without room is on its way, and what is left in the
+    bridge when a race without one begins."""
+    rng = random.Random(f"bridge-corners-{SHARD}")
+    ls = await begin(dut)
+    race, seen = ls.emu.race, Counter()
+    bridge, step = race.bridge, race.bridge.step
+
+    def watch(take, write=None, race_=None):
+        r, was = race_ or {}, (bridge.cut, bool(bridge.good), bridge.level)
+        step(take, write, race_)
+        seen["silence, with an object without room"] += bool(was[0] and (r.get("over") or r.get("trip")))
+        seen["a win"] += bool(r.get("win") and was[1])
+        seen["words from before a race without a bridge"] += bool(race.on and not race.solo and take and was[2])
+        seen["thread 0 reads the level during a race"] += bool(race.on and race.solo and was[2] and ls.emu.th[0].x == was[2])
+    bridge.step = watch
+
+    async def play(a, b, clocks, busy=0):
+        await ls.clock(run=0)
+        for t, src in enumerate((a, b)):
+            await ls.load(t, asm.assemble(src).words[0])
+        await ls.clock(run=3)
+        for c in range(clocks):
+            await ls.clock(ui=(c // 3 & 1) * busy)
+
+    async def rules():
+        await play("\n".join(f"sput race, RACE_SLOT | {s} << 8\nsput rule_d, {300 + s}\nsput rule_n, 1\nsput rule_line, 0x8002\nsput rule_frame, 0" for s in range(8)) + "\nhalt", "halt", 45)
+    await rules()
+    read = "l: sget y, bridge\nadd z, z, y\njmp l"
+    # an object of 17 bytes, and the end of the race, by either thread; then words outside of it
+    for who in range(2):
+        end = "sput race, RACE_OFF"
+        await play(f"sput race, RACE_ON | RACE_BRIDGE\nmov x, 19\na: sput do, x\ndjnz x, a\nsget x, bridge\n{end if not who else 'nop'}\nmov x, 9\nw: djnz x, w\nsput bridge, 0x5A\nsput bridge, 0x15B\nsget x, bridge\nhalt",
+                   f"mov x, 26\nw: djnz x, w\n{end if who else 'nop'}\nmov x, 24\nv: djnz x, v\n{read}", 140)
+        seen["the race ends with an object without room"] += not race.on
+        assert ls.emu.th[1].z == (0xC05A + 0x815B) & 0xFFFF, "both words have to arrive behind the race"
+    # the same object, and then nothing but edges: the next rules begin with an empty bridge
+    await play("sput race, RACE_ON | RACE_BRIDGE\nmov x, 19\na: sput do, x\ndjnz x, a\nb: jmp b", read, 2200, busy=15)
+    # the race ends in every clock around that of a win, by either thread
+    good = "sput race, RACE_ON | RACE_BRIDGE\nnop\n" + "sput do, 0x33\nsput race, RACE_GOOD\n" * 9
+    for k in range(12):
+        for who in range(2):
+            off = ["nop"] * k + ["sput race, RACE_OFF"]
+            mine = good.split("\n")
+            if not who:                                          # a report cannot be in the clock of the end, but the win comes behind it
+                mine = mine[:2 + 2 * 8] + off
+            await play("\n".join(mine + ["sget x, bridge", "sput bridge, 1", "sget x, bridge", "h: jmp h"]),
+                       "\n".join((["nop"] * 12 + off if who else ["nop"]) + ["mov x, 20", "w: djnz x, w", read]), 110)
+    # thread 1 begins the race while thread 0 says nothing; and what it says about a bridge without beginning one does not matter
+    for on, solo in (("RACE_ON | RACE_BRIDGE", 1), ("RACE_ON", 0), ("RACE_BRIDGE", 0)):
+        await play("nop\n" * 6 + ("sput race, RACE_ON\n" if on == "RACE_BRIDGE" else "") + "halt", "nop\n" * 6 + f"sput race, {on}\nhalt", 12)
+        assert (ls.emu.race.on, ls.emu.race.solo) == (1, solo), on
+        seen["thread 1 begins"] += solo
+    # words that were put in before a race without a bridge
+    await play("sput bridge, 1\nsput bridge, 2\nsput bridge, 0x103\nsput race, RACE_ON\nh: sget x, bridge\njmp h", "mov x, 12\nw: djnz x, w\nsget x, bridge\nsget y, bridge\nsget z, bridge\nh: jmp h", 60)
+    assert (ls.emu.th[1].x, ls.emu.th[1].y, ls.emu.th[1].z) == (0x8001, 0x8002, 0x8103)
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    missing = [k for k in ("the race ends with an object without room", "silence, with an object without room", "a win", "words from before a race without a bridge",
+                           "thread 0 reads the level during a race", "thread 1 begins") if not seen[k]]
     assert not missing, f"not exercised: {missing}"
 
 

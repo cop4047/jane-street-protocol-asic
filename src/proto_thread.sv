@@ -35,6 +35,7 @@ module proto_thread #(
     // signal units: registers of sget and sput, the second time base, and what `in` delivers
     output logic [4:0]    sig_r,
     output logic          sig_we,
+    output logic          sig_re,           // `sget` is done: a word of the bridge is taken
     output logic [15:0]   sig_d,
     input  wire  [15:0]   sig_q,
     input  wire           pll_tick,
@@ -266,6 +267,7 @@ module proto_thread #(
     // ------------------------------------------------------------------ signal units
     assign sig_r  = {instr[25], instr[19:16]};
     assign sig_we = done && is_sig && instr[27];
+    assign sig_re = done && is_sig && !instr[27];
     assign sig_d  = rb;
     assign bit_we = shift_rx;
     assign bit_d  = rx_dec;

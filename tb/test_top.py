@@ -10,7 +10,7 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 import host
 from host import ID, IDLE, POP, PUSH, STATUS, WPROG, Host
 import asm
-from board import Rule, Talk, i2c_read, i2c_write, uart_decode, words_of
+from board import Listener, Relay, Rule, Talk, Tap, can_bits, i2c_read, i2c_write, uart_decode, words_of
 from do_parser import Parser
 from emu_model import Emu
 
@@ -44,7 +44,7 @@ def outputs(dut):
 @cocotb.test()
 async def test_identity_and_status_after_reset(dut):
     h = await boot(dut)
-    assert await h.command(ID, 0, [0] * 5) == (0, [0x50, 0x45, 0x03, 0x63, 0x50])
+    assert await h.command(ID, 0, [0] * 5) == (0, [0x50, 0x45, 0x04, 0x63, 0x50])
     for t in range(2):
         assert set((await h.status(t)).values()) == {0}
     assert outputs(dut) == (0, 0, 0)
@@ -128,7 +128,7 @@ async def test_shortest_chip_select_times(dut):
     await h.run(2)
     for i in range(60):
         await Timer(CLK_PS + i * CLK_PS // 60, unit="ps")
-        assert await h.command(ID, i & 1, [0] * 4) == (0x30, [0x50, 0x45, 0x03, 0x63]), i
+        assert await h.command(ID, i & 1, [0] * 4) == (0x30, [0x50, 0x45, 0x04, 0x63]), i
         assert (await h.command(STATUS, 1, [0]))[1] == [0xC0], i
 
 
@@ -329,6 +329,7 @@ async def _examples(dut, programs, wires, push, want, clocks):
     words = [[], []]
     for name, defines in programs:
         words = [a or b for a, b in zip(words, words_of(name, defines))]
+    words = [w or [0xB0000020] for w in words]                   # halt: the store of a thread without a program is not initialised
     h = await boot(dut, SCK_4)
     ins, outs = [], []
 
@@ -483,3 +484,92 @@ async def test_example_race(dut):
     for f in frames:
         assert (f.slot, f.mode, f.lane, f.lost) == ((2, "single", 0, False) if f.do_id == 0x21 else (5, "clocked", 1, f.lost and f.won))
     dut._log.info("\n".join(map(str, frames)))
+
+
+@cocotb.test()
+async def test_example_can(dut):
+    """Both threads on a bus without anybody else: the frame comes back, and nobody has acknowledged it."""
+    bits = can_bits(0x7C3)                                       # five ones in the identifier: there are stuffed bits
+    data = [int("".join(map(str, r)), 2) for r in (bits[:3] + [0] * 5, bits[3:11], bits[11:])]
+    back = [int("".join(map(str, r)), 2) for r in (bits[:6], bits[6:14], bits[11:])]
+    await _examples(dut, [("can_bus.s", {"RATE": 1_000_000})], lambda uo, uio, oe: (0xFE | uo & 1, 0xFF), [[19] + data, []], [[1], [1, back[0], 1, back[1], 1, back[2], 2]], 3600)
+
+
+@cocotb.test()
+async def test_example_jtag(dut):
+    """The controller reads half of the IDCODE of the TAP."""
+    tms = [0, 1, 0, 0] + [0] * 12
+    tap, got = Tap(), []
+    for m in tms:
+        got.append(1 if tap.tdo is None else tap.tdo)
+        tap.rise(m, 1)
+        tap.fall()
+    want = [sum(v << k for k, v in enumerate(got[i:i + 8])) for i in (0, 8)]
+    assert want[0] == 0xDF and want[1] == 0x00, [hex(w) for w in want]
+    await _examples(dut, [("jtag_tap.s", {"RATE": 2_000_000})], lambda uo, uio, oe: ((uo & 7) << 1 | (uio >> 4 & 1 if oe >> 4 & 1 else 1), 0xFF),
+                    [[8, 0b0010, 0xFF, 8, 0, 0xFF], []], [want, []], 700)
+
+
+@cocotb.test()
+async def test_example_ps2(dut):
+    """Nobody is there: the host is told so.  The program takes the clock for a slow one, so that its 15 ms are short."""
+    await _examples(dut, [("ps2_host.s", {"CLK": 200_000})], lambda uo, uio, oe: (0xFF, 0xFC | ~oe & 3), [[0xED], []], [[4, 0xED], []], 3600)
+
+
+@cocotb.test()
+async def test_example_relay(dut):
+    """No host: frames go in, and come out with a time and a new CRC."""
+    s = Relay([("good", 5), ("crc", 3), ("good", 2)], half=9, gap=600, seed=1)
+    h = await boot(dut, SCK_4)
+    for t, words in enumerate(s.words):
+        await h.load(t, words)
+    h.set_user(s.idle[0])
+    await h.run(3)
+    s.line = [5] * 40
+    while int(dut.uo_out.value) & 7 != 5:
+        await FallingEdge(dut.clk)
+    while not s.finished():
+        await FallingEdge(dut.clk)
+        uo, uio, oe = outputs(dut)
+        h.set_user(s.wires(uo, uio, oe)[0])
+        s.c += 1
+    s.line = s.line[40:]
+    assert (await h.status(0))["rx"] == (await h.status(1))["rx"] == 0
+
+    class Nothing:
+        class race:
+            class bridge:
+                level = 0
+    s.check(Nothing)
+
+
+@cocotb.test()
+async def test_example_bridge(dut):
+    """The host fills the dictionary, starts both programs and does nothing any more: what a UART says leaves uo0 to uo2 as frames of a clocked link."""
+    bit, rng = 6, random.Random(8)
+    rules = {0: Rule(16.3, ("data",), 0x21), 1: Rule(5, ("data", "clock", "frame"), 0x35, "clocked", msb=True, clkinv=True)}
+    said = [[rng.getrandbits(8)] for _ in range(24)]
+    talk = Talk(rng, rules[0], said, 20)
+    events = sorted(talk.out)
+    h = await boot(dut, SCK_4)
+    await h.load(0, words_of("rules.s", {"BIT": bit})[0])
+    await h.run(1)
+    for slot, rule in rules.items():
+        await h.push(0, rule.to_bytes(slot)[:5])
+        await h.push(0, rule.to_bytes(slot)[5:])
+    await ClockCycles(dut.clk, 60)
+    assert (await h.status(0))["tx"] == 0
+    await h.run(0)
+    await h.load(0, words_of("race.s", {"BRIDGE": 1})[0])
+    await h.load(1, words_of("bridge.s", {"TO": 1})[1])
+    await h.run(3)
+    lines, levels = [], [1, 1, 1, 0]
+    for c in range(int(talk.end) + 2500):
+        await FallingEdge(dut.clk)
+        lines.append(int(dut.uo_out.value) & 15)
+        while events and events[0][0] < c + 1:
+            _, pin, v = events.pop(0)
+            levels[pin] = v
+        h.set_user(sum(v << i for i, v in enumerate(levels)))
+    got = [data for _, _, data in Listener(rules[1]).decode(lines[60:])]
+    assert len(got) >= len(said) - 9 and got == said[len(said) - len(got):], (got, said)

@@ -44,7 +44,7 @@ module proto_host_spi #(
     input  wire  [1:0]    overrun
 );
     localparam logic [3:0] C_STATUS = 4'd0, C_WPROG = 4'd1, C_RPROG = 4'd2, C_PUSH = 4'd3, C_POP = 4'd4, C_RUN = 4'd5, C_ID = 4'd6;
-    localparam logic [31:0] ID = {8'h50, 8'h45, 8'h03, 4'(AW), 4'(FAW)};      // "PE", version, sizes
+    localparam logic [31:0] ID = {8'h50, 8'h45, 8'h04, 4'(AW), 4'(FAW)};      // "PE", version, sizes
 
     logic [2:0]  bitcnt;
     logic [31:0] sh;                        // the last 32 bits received

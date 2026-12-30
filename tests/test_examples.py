@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tb"))
-from board import SCENARIOS, AutoUart, I2cBus, Ethernet, I2cController, SpiController, SpiLoop, SpiTarget, Uart, Usb, run_on_model, usb_packets  # noqa: E402
+from board import SCENARIOS, AutoUart, I2cBus, Ethernet, I2cController, SpiController, SpiLoop, SpiTarget, Uart, Usb, Jtag, Relay, can_mix, run_on_model, usb_packets  # noqa: E402
 
 SEEDS = int(os.environ.get("EXAMPLE_SEEDS", "3"))
 
@@ -47,6 +47,11 @@ def i2c_judged_by(rate, slower, seed):
     lambda s: Usb(usb_packets(random.Random(s), "dev", 9), jitter=12.0, seed=s),
     lambda s: Usb(usb_packets(random.Random(s), "dev", 9), lost=5, seed=s),
     lambda s: Usb(usb_packets(random.Random(s), "dev", 9), se0=20.0, seed=s),
+    lambda s: Relay([("good", 20)] * 3, 4, 700, seed=s),
+    lambda s: can_mix(s, 4, rate=1_000_000, delay=40),
+    lambda s: can_mix(s, 4, error=.12),
+    lambda s: Jtag("controller", rate=4_000_000, delay=5, seed=s),
+    lambda s: Jtag("tap", 5, visits=20, seed=s),
 ])
 def test_the_devices_notice_bus_timing_that_cannot_work(make):
     """Outside the documented limits something has to go wrong, or the devices would not be checking anything."""

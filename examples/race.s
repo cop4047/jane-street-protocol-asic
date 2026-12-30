@@ -8,9 +8,15 @@
 ; During the race the pins are named after their role: ui0 data, ui1 clock, ui2 frame, whatever pins these are on.
 
         .equ AUTO RACE_AUTO             ; 0: do not try rules that the learner has found (they would go to slot 7)
+        .equ BRIDGE 0                   ; 1: only thread 0 receives, with the even slots, and bridge.s in thread 1 sends what it gets
 
+        .if BRIDGE
+        .thread 0
+        sput race, RACE_ON | RACE_BRIDGE
+        .else
         .thread both
         sput race, RACE_ON | AUTO       ; does nothing if it is on
+        .endif
         sget cfg, r_cfg
         sget z, r_shift
         bbc cfg, 13, frame              ; without the time base: clocked

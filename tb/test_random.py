@@ -122,7 +122,7 @@ class HostModel:
         if op == POP:
             return self.rx[t][0] if self.rx[t] else 0
         if op == ID:
-            return (0x50, 0x45, 0x03, 0x63)[i % 4]
+            return (0x50, 0x45, 0x04, 0x63)[i % 4]
         return self.status() if op in (WPROG, PUSH, RUN) else None
 
     def first_bit(self, op, t):

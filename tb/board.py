@@ -1507,8 +1507,9 @@ def textbook_crc(bits, crc):
     return [(r >> i & 1) ^ ("inv" in how) for i in range(width - 1, -1, -1)]
 
 
-def in_order(data, rule):
-    return [b >> i & 1 for b in data for i in (range(rule.bits - 1, -1, -1) if rule.msb else range(rule.bits))]
+def in_order(data, rule, bits=0):
+    bits = bits or rule.bits
+    return [b >> i & 1 for b in data for i in (range(bits - 1, -1, -1) if rule.msb else range(bits))]
 
 
 class Talk:
@@ -1582,7 +1583,7 @@ class Talk:
         body += textbook_crc(body, self.rule.crc)
         if broken:
             body[self.rng.randrange(len(body))] ^= 1
-        for b in [1, 0] * 6 + in_order([self.rule.sync], self.rule) + body:
+        for b in [1, 0] * 6 + in_order([self.rule.sync], self.rule, 8) + body:
             for v in 1 - b, b:
                 self._to(self.data, v ^ self.rule.datainv)
                 self.t += self.unit
@@ -1797,6 +1798,1037 @@ def race_noise(seed):
                         (3, dict(objects=[[rng.getrandbits(8) for _ in range(rng.randrange(1, 9))] for _ in range(25)], damage=.15, clean=9, jitter=1.2, strict=True))], seed, auto=0, lost_ok=True, bit=4)
 
 
+# ================================================================== from one protocol to another
+class Listener:
+    """What a receiver that knows the rule makes of lines that somebody else drives.  Written from the protocols, not from the programs: it takes the levels of all
+    clocks and gives [(first clock, last clock, bytes)], and it checks that every symbol has its length."""
+
+    def __init__(self, rule, slack=1.01):
+        self.rule, self.unit, self.slack = rule, float(rule.clocks), slack
+        self.pin = {r: [i for i, p in enumerate(rule.pins) if p == r] for r in ("data", "clock", "frame")}
+
+    def level(self, w, role):
+        p = self.pin[role][0]
+        return w >> p & 1 ^ (self.rule.datainv if role == "data" else self.rule.clkinv if role == "clock" else 0)
+
+    def words(self, bits):
+        n = self.rule.bits
+        assert len(bits) % n == 0, f"{len(bits)} bits are no whole number of words"
+        return [sum(b << (n - 1 - k if self.rule.msb else k) for k, b in enumerate(bits[i:i + n])) for i in range(0, len(bits), n)]
+
+    def symbol(self, clocks, what):
+        """How many symbols that is."""
+        k = round(clocks / self.unit)
+        assert k and abs(clocks - k * self.unit) <= self.slack, f"{what} of {clocks} clocks, a symbol has {self.unit}"
+        return k
+
+    def decode(self, lines):
+        for i, w in enumerate(lines):
+            for p, r in enumerate(self.rule.pins):
+                assert r != "-" or not w >> p & 1, "a pin without a role is high"
+            if len(self.pin["data"]) == 2:
+                a, b = (w >> p & 1 for p in self.pin["data"])
+                assert a ^ b == (self.rule.mode == "differential"), f"clock {i}: the two data pins do not belong together"
+        return (self._clocked if self.rule.mode == "clocked" else self._bursts if self.rule.code == "manchester" else self._uart)(lines)
+
+    def _uart(self, lines):
+        line, out, t, n = [self.level(w, "data") for w in lines], [], 0, self.rule.bits
+        t = line.index(1)
+        while 0 in line[t:]:
+            t = line.index(0, t)
+            if t + (n + 2) * self.unit > len(line):
+                break
+            for c in range(t + 1, int(t + (n + 1.5) * self.unit)):
+                if line[c] != line[c - 1]:
+                    self.symbol(c - t, "an edge after the start bit")
+            s = [line[int(t + (i + .5) * self.unit)] for i in range(n + 2)]
+            assert not s[0] and s[-1], "start and stop bit"
+            assert not out or t - out[-1][0] >= (n + 2) * self.unit - self.slack, "the stop bit is too short"
+            out.append((t, int(t + (n + 2) * self.unit), self.words(s[1:-1])))
+            t = int(t + (n + 1.5) * self.unit)
+        return out
+
+    def _clocked(self, lines):
+        out, bits, start, last, moved = [], None, 0, {"clock": 0, "data": 0}, 0
+        old = {r: self.level(lines[0], r) for r in self.pin}
+        for c, w in enumerate(lines):
+            now = {r: self.level(w, r) for r in self.pin}
+            if now["frame"] != old["frame"]:
+                assert not now["clock"] and not old["clock"], "the clock has to rest when a frame begins or ends"
+                if not now["frame"]:
+                    assert not out or c - out[-1][1] >= 4 * self.unit, "the pause between two frames is too short"
+                    bits, start = [], c
+                else:
+                    assert bits is None or not bits or c - last["clock"] >= self.unit - self.slack, "the frame ends too soon behind the clock"
+                    out += [(start, c, self.words(bits))] if bits is not None else []
+                    bits = None
+            if now["clock"] != old["clock"] and bits is not None:
+                assert c - max(last["clock"], start) >= self.unit - self.slack, "half a period is too short"
+                if now["clock"]:
+                    assert c - last["data"] >= self.unit - self.slack and now["data"] == old["data"], "setup time"
+                    bits.append(now["data"])
+                last["clock"] = c
+            if now["data"] != old["data"]:
+                assert not now["clock"], "the data change while the clock is high"
+                last["data"] = c
+            old = now
+        return out
+
+    def _bursts(self, lines):
+        """Runs of one or two half bits; three or more are the end of a burst."""
+        line, out, c = [self.level(w, "data") for w in lines], [], 0
+        edges = [i for i in range(1, len(line)) if line[i] != line[i - 1]] + [len(line)]
+        while c < len(edges) - 1:
+            if not line[edges[c]]:                             # a burst begins with a rising edge from the level at rest
+                c += 1
+                continue
+            halves, start = [], edges[c]
+            while c < len(edges) - 1 and edges[c + 1] - edges[c] < 2.5 * self.unit:
+                halves += [line[edges[c]]] * self.symbol(edges[c + 1] - edges[c], "a run")
+                c += 1
+            if len(halves) < 8:                                # the high level that begins and ends everything
+                c += 1
+                continue
+            assert line[edges[c]] and edges[c + 1] - edges[c] > 4 * self.unit, "a burst ends with a high level"
+            assert edges[c + 1] < len(line), "behind that the line rests low"
+            end, halves = edges[c], halves + [1] * 2
+            # the preamble says where the bits begin: every bit has two different halves
+            halves = halves[1:] if any(halves[i] == halves[i + 1] for i in range(0, 14, 2)) else halves
+            bits = []
+            for a, b in zip(halves[::2], halves[1::2]):
+                if a == b:
+                    break
+                bits.append(b)
+            sync = in_order([self.rule.sync], self.rule, 8)
+            at = next(i for i in range(6, len(bits)) if bits[i:i + 8] == sync) + 8
+            assert all(a != b for a, b in zip(bits[:at - 8], bits[1:at - 8])), "the preamble"
+            body, n = bits[at:], len(textbook_crc([0], self.rule.crc))
+            if n:
+                assert textbook_crc(body[:-n], self.rule.crc) == body[-n:], f"the CRC of {body}"
+                body = body[:-n]
+            out.append((start, end, self.words(body)))
+            c += 1
+        return out
+
+
+class Bridge(Race):
+    """race.s in thread 0 and bridge.s in thread 1: what the devices say by the rules of the even slots has to leave uo0 to uo3 by those of another one.
+
+    to: [(slot, first clock for it)]; from the second one on the host says so.  whole: the objects stay whole, because both sides have frames.
+    skip: so many objects may be missing at the beginning of a device.  quiet: slots by which nothing leaves.  when: how the host chooses the moment for an order."""
+
+    def __init__(self, rules, talks, to, seed=0, bit=8, skip=9, slack=1.01, when=None, quiet=(), **kw):
+        super().__init__(rules, talks, seed, auto=0, bit=bit, **kw)
+        self.when, self.quiet = when, quiet
+        for name, defines in (("race.s", {"BRIDGE": 1}), ("bridge.s", {"TO": to[0][0]})):
+            for t, w in enumerate(words_of(name, defines)):
+                self.words[t] = w or self.words[t]
+        self.to, self.orders, self.skip, self.slack = to, deque(to[1:]), skip, slack
+        self.limit = 300_000
+        self.out, self.slot, self.spans = [], [], []
+
+    def observe(self, e):
+        super().observe(e)
+        self.now = e.race.lane[1].slot if e.race.solo else None
+        self.waits = e.race.bridge.level
+
+    def host(self, e):
+        if self.orders and self.c >= self.orders[0][1] and (not self.when or self.when(self, e)):
+            self.to_chip[1].append(self.orders.popleft()[0])
+        return super().host(e)
+
+    def in_a_byte(self, e):
+        """Away from slot 3, a UART on uo2: the first time just after an edge.  Later in the stop bit of a byte that came alone, when thread 1 has already seen that the bridge is empty."""
+        if self.slot[-1] != 3:
+            return True
+        unit, line = float(self.rules[3].clocks), [w >> 2 & 1 for w in self.out]
+        if len(self.orders) == len(self.to) - 1:
+            return line[-1] != line[-2]
+        start = len(line) - int(9 * unit + 8)
+        return not self.waits and all(line[start - int(10 * unit):start]) and not line[start] and line[-1]
+
+    def before_the_win(self, e):
+        """The word is in the bridge with whose report the first words will cross."""
+        return e.race.lane[0].score == 4 and e.race.bridge.new
+
+    def wires(self, uo, uio, oe):
+        self.out.append(uo & 15)
+        self.slot.append(self.now)
+        return super().wires(uo & 0x40, uio, oe)
+
+    def finished(self):
+        return super().finished() and not self.waits and not self.orders and len(set(self.out[-1500:])) == 1
+
+    def check(self, e):
+        super().check(e)
+        got = []                                                 # all that has left, whatever the rules were
+        for (slot, _), nxt in zip(self.to, [s for s, _ in self.to[1:]] + [None]):
+            a = self.slot.index(slot, got[-1][1] if got else 0)
+            b = next((i for i in range(a, len(self.slot)) if self.slot[i] != slot), len(self.slot))
+            assert nxt is None or self.slot[b] == nxt
+            if slot not in self.rules or slot in self.quiet:     # an empty one, or the host was faster than the device
+                assert len(set(self.out[a + 3:b])) == 1, "nothing can leave by an empty slot"
+                continue
+            ears = Listener(self.rules[slot], self.slack)
+            assert not got or self.rules[got[-1][3]].code == "manchester" or ears.level(self.out[a], "data"), "a change begins with the level at rest"
+            part = ears.decode(self.out[a:b])
+            self.spans.append((slot, len(part)))
+            got += [(a + s, a + t, data, slot) for s, t, data in part]
+        assert all(n for _, n in self.spans), self.spans
+        at, self.missing, self.after = 0, [], []
+        for t in self.talks:
+            sent = [o for i, o in enumerate(t.objects) if i not in t.bad]
+            to = [self.rules[s] for s, _ in self.to if s in self.rules and s not in self.quiet]
+            mask = min((1 << r.bits) - 1 for r in to)
+            framed = [self.rules[t.slot].mode == "clocked" or self.rules[t.slot].code == "manchester"]
+            frames = [g[2] for g in got]
+            if framed[0] and all(r.mode == "clocked" or r.code == "manchester" for r in to):
+                want = [[b & mask for b in o] for o in sent]
+                mine = [i for i in range(at, len(frames)) if frames[i] == want[-1]]
+                assert mine, f"the last object of slot {t.slot} has not left the chip: {frames[at:][:4]} {want[-1]}"
+                end = mine[-1]
+                n = next((k for k in range(len(want)) if k > end - at or frames[end - k] != want[-1 - k]), len(want))
+            else:
+                want, flat = bytes(b & mask for o in sent for b in o), bytes(b for f in frames[at:] for b in f)
+                n = next(k for k in range(len(want), -1, -1) if want[len(want) - k:] in flat)
+                assert n >= 4, f"nothing of slot {t.slot} has left the chip: {flat.hex()} {want.hex()}"
+                end = at + next(i for i, _ in enumerate(frames[at:]) if want[len(want) - n:] in bytes(b for f in frames[at:at + i + 1] for b in f))
+            self.missing.append(len(want) - n)
+            assert len(want) - n <= self.skip, f"slot {t.slot}: {len(want) - n} of {len(want)} are missing"
+            self.after.append(got[end][1] - t.end)
+            at = end + 1
+        rest = [f[2] for f in got[at:]]
+        assert not rest, f"nobody has sent {rest}"
+
+
+UART_8, SPI_IN = ("data",), ("clock", "data", "frame")
+
+
+def bridge_rules():
+    return {0: Rule(26.04, ("data",), 0x10), 2: Rule(12, SPI_IN, 0x11, "clocked", msb=True), 4: Rule(10, ("-", "data"), 0x12, code="manchester", sync=0xD5, crc="crc16+ones+inv"),
+            1: Rule(20, ("frame", "clock", "data"), 0x20, "clocked", msb=True, clkinv=True), 3: Rule(17.4, ("-", "-", "data", "data"), 0x21, "differential"),
+            5: Rule(9.5, ("-", "data"), 0x22, code="manchester", sync=0x3A, crc="crc8", msb=True), 7: Rule(9, ("data",), 0x23, code="manchester", sync=0xD5, crc="crc16+ones+inv")}
+
+
+def bridge_pair(seed, slot, to, n=24, size=1, gap=(0, 9), other=None, **kw):
+    """One device, one other protocol.  other: a rule for that slot instead of the usual one."""
+    rng, rules = random.Random(f"pair-{seed}-{slot}-{to}"), bridge_rules()
+    rules[to] = other or rules[to]
+    objects = [[rng.getrandbits(8) for _ in range(rng.randrange(1, size + 1))] for _ in range(n)]
+    return Bridge(rules, [(slot, dict(objects=objects, gap=gap, jitter=.3))], [(to, 0)], seed, **kw)
+
+
+def bridge_hot(seed):
+    """The device changes its protocol twice, and the host changes the other side in the middle: nobody stops, and nobody loads a program."""
+    rng, rules = random.Random(f"bridge-hot-{seed}"), bridge_rules()
+
+    def some(n, size):
+        return [[rng.getrandbits(8) for _ in range(rng.randrange(1, size + 1))] for _ in range(n)]
+    talks = [(0, dict(objects=some(60, 1), gap=(25, 40))), (2, dict(objects=some(30, 5), gap=(20, 60))), (4, dict(objects=some(30, 5), gap=(20, 60)))]
+    return Bridge(rules, talks, [(1, 0), (5, 26_000 + 1000 * seed), (3, 48_000)], seed, skip=70)
+
+
+def bridge_away(seed):
+    """The host changes the other side while bytes of a UART leave: in the middle of one, and twice in a stop bit."""
+    rng = random.Random(f"bridge-away-{seed}")
+    objects = [[rng.getrandbits(8) for _ in range(rng.randrange(1, 4))] for _ in range(60)]
+    return Bridge(bridge_rules(), [(2, dict(objects=objects, gap=(40, 60)))], [(3, 0)] + [(s, 14_000 + 4111 * i + 37 * seed) for i, s in enumerate((1, 3, 7, 3, 1))], seed, skip=18, when=Bridge.in_a_byte)
+
+
+def bridge_empty(seed):
+    """The host names slots without a rule, at the beginning and later, while the device goes on."""
+    rng = random.Random(f"bridge-empty-{seed}")
+    objects = [[rng.getrandbits(8) for _ in range(rng.randrange(1, 4))] for _ in range(60)]
+    return Bridge(bridge_rules(), [(2, dict(objects=objects, gap=(40, 60)))], [(6, 0), (3, 12_000 + 37 * seed), (6, 26_000), (1, 40_000)], seed, skip=100)
+
+
+def bridge_slow(seed):
+    """From a very slow line that has been idle for long to a fast one, just before the first words: nothing of the slow period may be left."""
+    rng, rules = random.Random(f"bridge-slow-{seed}"), bridge_rules()
+    rules[1] = Rule(20_000, ("data",), 0x20)
+    objects = [[rng.getrandbits(8)] for _ in range(30)]
+    return Bridge(rules, [(2, dict(objects=objects, gap=(20, 30)))], [(1, 0), (3, 20_000)], seed, quiet=(1,), start=33_000 + 1500 * seed, when=Bridge.before_the_win)
+
+
+# ================================================================== a relay in a clocked link
+def x25(bits):
+    """CRC-16/X.25 as the bits that follow the data on the wire."""
+    r = 0xFFFF
+    for b in bits:
+        r = (r << 1 ^ (0x1021 if r >> 15 ^ b else 0)) & 0xFFFF
+    return [(r ^ 0xFFFF) >> i & 1 for i in range(15, -1, -1)]
+
+
+def msb_first(data):
+    return [b >> i & 1 for b in data for i in range(7, -1, -1)]
+
+
+class Relay(Scenario):
+    """The two neighbours of examples/inline_stamp_relay.s.  frames: (kind, bytes of payload).  Kinds: good, crc (one bit is wrong), cut (the last 1 to 7 bits are
+    missing), short (whole bytes are missing), bare (only a CRC), empty (no clock at all), joined (it began before the chip was started), flood (as it comes:
+    whole or damaged), odd (the CRC is right, but the payload has 1 to 7 bits more), stuck (as cut, and the clock stays high until the next frame).  half: half a period of the clock that comes in; gap: clocks between two frames; out: the rate of the clock that goes out."""
+
+    def __init__(self, frames, half=8.0, gap=700, out=5_000_000, jitter=0.0, seed=0, **kw):
+        super().__init__([("inline_stamp_relay.s", {"RATE": out})], seed, **kw)
+        rng, self.half, self.unit = self.rng, half, CLK / out / 2
+        ev, t, self.sent = [], 40.0 + rng.random() * 20, []
+        for kind, n in frames:
+            data = [rng.getrandbits(8) for _ in range(n)]
+            bits = msb_first(data) + x25(msb_first(data)) if kind != "empty" else []
+            if kind == "crc":
+                bits[rng.randrange(len(bits))] ^= 1
+            if kind == "odd":
+                bits = msb_first(data) + [rng.getrandbits(1) for _ in range(rng.randrange(1, 8))]
+                bits += x25(bits)
+            if kind in ("cut", "stuck"):
+                del bits[len(bits) - rng.randrange(1, 8):]
+            if kind == "short":
+                del bits[len(bits) - 8 * rng.randrange(1, max(n, 2)):]
+            if kind == "joined":
+                t = -half * rng.randrange(20, 2 * len(bits) - 40)
+            start = t
+            ev.append((t, 2, 0))
+            for b in bits:
+                ev += [(t + rng.random() * jitter, 0, b), (t + half + rng.random() * jitter, 1, 1), (t + 2 * half, 1, 0)]
+                t += 2 * half
+            if kind == "stuck":
+                ev[-1] = (t + half + gap - 20, 1, 0)
+            t += half
+            ev.append((t, 2, 1))
+            whole = [sum(b << 7 - k for k, b in enumerate(bits[i:i + 8])) for i in range(0, len(bits) - 7, 8)]
+            if kind != "joined" and len(whole) > 2:
+                self.sent.append((kind, start, t, whole[:-2]))
+            t += gap
+        self.end, self.ev, self.pins = t, deque(sorted(ev, key=lambda x: x[0])), [1, 0, 1]
+        self._move(0)
+        self.idle = (self._ui(), 0xFF)
+        self.line = []
+        self.crowd = gap < 1000 and all(k == "flood" for k, _ in frames)
+        self.limit = 400_000
+
+    def _ui(self):
+        return 0xF8 | self.pins[2] << 2 | self.pins[1] << 1 | self.pins[0]
+
+    def _move(self, t):
+        while self.ev and self.ev[0][0] < t:
+            _, p, v = self.ev.popleft()
+            self.pins[p] = v
+
+    def wires(self, uo, uio, oe):
+        assert not oe and not uo & 0xF8
+        self.line.append(uo)
+        self._move(self.c + 1)
+        return self._ui(), 0xFF
+
+    def finished(self):
+        return self.c > self.end and all(w >> 2 & 1 for w in self.line[-1500:])
+
+    def check(self, e):
+        rule = Rule(self.unit, ("data", "clock", "frame"), 1, "clocked", msb=True)
+        got = Listener(rule).decode(self.line)
+        if self.crowd:                                           # frames may be missing, but what looks intact is
+            left = iter([d for *_, d in self.sent])
+            good = [out[:-4] for _, _, out in got if x25(msb_first(out[:-2])) == msb_first(out[-2:])]
+            assert all(g in left for g in good) and len(good) >= 2 and len(got) < len(self.sent), (good, self.sent)
+            return
+        assert len(got) == len(self.sent), f"{len(got)} frames came out, {len(self.sent)} went in"
+        self.poisoned, low, high, before = 0, -1e9, 1e9, 0
+        for (kind, start, end, data), (a, b, out) in zip(self.sent, got):
+            intact = x25(msb_first(out[:-2])) == msb_first(out[-2:])
+            assert len(out) >= 4
+            stamp = out[-4] << 8 | out[-3]
+            if kind == "flood":
+                self.poisoned += not intact
+                assert not intact or out[:-4] == data, "a frame with a hole looks intact"
+                continue
+            assert intact == (kind == "good"), f"{kind}: {bytes(out).hex()}"
+            if not intact:
+                want = [1 - b for b in x25(msb_first(out[:-2]))]
+                assert msb_first(out[-2:]) == want, "a poisoned CRC is the inverse of the right one"
+            assert out[:-4] == data, f"{kind}: {bytes(out).hex()} instead of {bytes(data).hex()} and four bytes"
+            assert a < max(start + 3 * 16 * self.half, before + 6 * self.unit) + 60, "it has waited for more than three bytes"
+            before = b
+            assert b < max(end, a + len(out) * (16 * self.unit + 20)) + 5 * 16 * self.unit + 300, "the end of the frame has to come soon"
+            low, high = max(low, 60 * stamp - start - 6), min(high, 60 * stamp + 60 - start)       # one phase of the microseconds has to explain all of them
+            assert low < high, "the time of its arrival"
+        assert self.from_chip == [[], []] and e.race.bridge.level == 0
+
+
+def relay_flood(seed):
+    """What comes in is three times as fast as what can go out."""
+    return Relay([("flood", 60), ("good", 9), ("flood", 45), ("good", 3)], 8, 30_000, 1_200_000, seed=seed)
+
+
+# ================================================================== CAN
+def can_crc(bits):
+    r = 0
+    for b in bits:
+        r = (r << 1 ^ (0x4599 if r >> 14 ^ b else 0)) & 0x7FFF
+    return [r >> i & 1 for i in range(14, -1, -1)]
+
+
+def can_bits(ident, data=(), ext=False, rtr=False, dlc=None):
+    """From SOF to the last bit of the data."""
+    def f(v, n):
+        return [v >> i & 1 for i in range(n - 1, -1, -1)]
+    dlc = len(data) if dlc is None else dlc
+    head = [0] + f(ident >> 18, 11) + [1, 1] + f(ident & 0x3FFFF, 18) + [int(rtr), 0, 0] if ext else [0] + f(ident, 11) + [int(rtr), 0, 0]
+    return head + f(dlc, 4) + msb_first(data)
+
+
+def can_length(bits):
+    """How many bits there are before the CRC, or None if that is not known yet."""
+    at = 35 if len(bits) > 13 and bits[13] else 15
+    if len(bits) < at + 4:
+        return None
+    dlc = int("".join(map(str, bits[at:at + 4])), 2)
+    return at + 4 + (0 if bits[at - 3] else 8 * min(dlc, 8))
+
+
+class CanNode:
+    """Another node on the bus: it sends, takes part in the arbitration, checks everything that it receives, and acknowledges it.  log: (what, bits)"""
+
+    def __init__(self, bit, sample=.8, acks=True):
+        self.bit, self.sample, self.acks = bit, sample, acks
+        self.queue, self.log = deque(), []
+        self.out, self.old, self.high, self.busy, self.sending, self.raw = 1, 1, 0, False, None, []
+        self.t0, self.sampled, self.ended = 0.0, True, -1e9
+
+    def _begin(self, t):
+        self.busy, self.bits, self.raw, self.phase, self.t0, self.sampled, self.high = True, [], [], "stuffed", t, False, 0
+        self.stuffed, self.lost, self.acked = False, False, None
+        self.next_out = 0
+
+    def _drive(self):
+        """The level for the bit that begins now."""
+        if self.phase == "stuffed" and self.sending:
+            kind, bits = self.sending[:2]
+            if len(self.raw) >= 5 and len(set(self.raw[-5:])) == 1:
+                wrong = kind == "stuff" and len(self.bits) > 22 or kind == "tail" and len(self.bits) == len(bits) + 15
+                return self.raw[-1] if wrong else 1 - self.raw[-1]
+            n = len(self.bits)
+            whole = bits + (can_crc(bits) if kind != "crc" else [b ^ 1 for b in can_crc(bits)])
+            return whole[n] if n < len(whole) else 1
+        if self.phase == "delimiter" and self.sending and self.sending[0] == "form":
+            return 0
+        return int(not (self.phase == "ack" and not self.sending and self.good and self.acks))
+
+    def step(self, t, level):
+        """One clock: the level of the bus before it.  Gives back what this node drives."""
+        fell, self.old = self.old and not level, level
+        if not self.busy:
+            if fell and self.high >= 9.5 * self.bit:
+                assert t - 1 - self.ended > 3.1 * self.bit, "less than three bits between two frames"
+                self.sending = None
+                self._begin(t - 1)
+            elif self.queue and self.high >= 11 * self.bit + 2 and self.queue[0][2] <= t:
+                self.sending = self.queue.popleft()
+                self._begin(t)
+                self.out = 0
+            self.high = self.high + 1 if level else 0
+            return self.out
+        if fell and self.out and abs(self.t0 - (t - 1) + (self.bit if self.sampled else 0)) > 1.5 and not self.sending:
+            late = t - 1 - self.t0 - (self.bit if self.sampled else 0)          # resynchronisation by at most a fifth of a bit
+            self.t0 += max(-self.bit / 5, min(self.bit / 5, late))
+        if not self.sampled and t >= self.t0 + self.sample * self.bit:
+            self.sampled = True
+            self._bit(t, level)
+        elif self.sampled and t >= self.t0 + self.bit:
+            self.t0, self.sampled = self.t0 + self.bit, False
+            self.out = self._drive()
+        return self.out
+
+    def _end(self, what):
+        self.log.append((what, self.bits, self.sending and self.sending[0], self.acked))
+        self.busy, self.out, self.high, self.sending = False, 1, 0, None
+
+    def _bit(self, t, v):
+        if self.sending and v != self.out and not (self.phase == "ack"):
+            assert self.out and len(self.bits) < 33, f"the bus is {v} and the node sends {self.out}"
+            self.queue.appendleft(self.sending)                # another one was stronger: later again
+            self.log.append(("lost", self.sending[1], True, None))
+            self.sending = None
+            self.lost, self.out = True, 1
+        if self.phase == "stuffed":
+            self.raw.append(v)
+            last = self.raw[-6:]
+            if len(last) == 6 and len(set(last)) == 1:
+                return self._end("stuff")
+            if not (len(last) == 6 and len(set(last[:5])) == 1):
+                self.bits.append(v)
+            n = can_length(self.bits)
+            if n is not None and len(self.bits) == n + 15 and len(set(self.raw[-5:])) > 1:
+                self.good = can_crc(self.bits[:n]) == self.bits[n:]
+                self.bits, self.phase = self.bits[:n], "delimiter"
+        elif self.phase == "delimiter":
+            if not v:
+                return self._end("form")
+            self.phase = "ack"
+        elif self.phase == "ack":
+            self.acked, self.phase, self.tail = not v, "tail", 0
+        else:
+            if not v:
+                return self._end("form")
+            self.tail += 1
+            if self.tail == 8:                                 # the delimiter of the acknowledge slot and EOF
+                self.ended = t
+                self._end("good" if self.good else "crc")
+                self.high = 8 * self.bit
+
+
+class Can(Scenario):
+    """examples/can_bus.s and another node.  plan: (who, kind, bits), one after the other.  who: chip, dev or both (at the same time; bits is then a pair).
+    Kinds of the chip: good, alone (nobody acknowledges), error (somebody pulls the bus low for six bits, in the data or in the CRC), open (it is not connected).  Kinds of the
+    node: good, crc, stuff (six equal bits in the middle), tail (the same behind a CRC that ends with five), form (a low CRC delimiter), early (the chip starts meanwhile),
+    deaf (the host does not fetch the reports, and there is no room for the one of the last frame of this list), full (the same, and only the last byte of a report has none), after (the chip is told to send, too: bits is a pair), train (two frames without a pause, also a pair).
+    delay: clocks from a node to the bus and back; error: how much faster the other node is."""
+
+    leftover_flags = 1
+
+    def __init__(self, plan, rate=500_000, error=0.0, delay=6, slow=None, seed=0, **kw):
+        super().__init__([("can_bus.s", {"RATE": rate})], seed, **kw)
+        self.slow, self.fast = slow, self.push_rate                # slow: how eager the host is with a frame that the chip will not get through with
+        self.bit, self.plan, self.delay = CLK / rate, deque(plan), delay
+        self.node = CanNode(self.bit / (1 + error))
+        self.lines, self.bus = deque([1] * (delay + 1)), 1
+        self.told, self.reports, self.quiet, self.log = [], [], 0, []
+        self.rival = None
+        self.later, self.jam, self.open, self.deaf, self.low = None, None, False, False, 0
+        if plan[0][1] == "early":
+            self.node.high = 1e9
+        self.tx, self.edges, self.wait = 1, [], 0
+        self.limit = 400_000
+
+    def _tell(self, bits):
+        n = len(bits)
+        first = n % 8 or 8
+        rows = [bits[:first] + [0] * (8 - first)] + [bits[i:i + 8] for i in range(first, n, 8)]
+        self.to_chip[0].extend([n] + [int("".join(map(str, r)), 2) for r in rows])
+
+    def _expect(self, bits, tag):
+        """What thread 1 has to say about these bits."""
+        rows = [[0, 0] + bits[:6], bits[6:14]]
+        at = 14
+        if bits[13]:
+            rows.append(bits[8:14][-7:] + bits[14:15])           # only its last bit is looked at
+            at = 15
+        else:
+            rows.append(bits[11:19])
+            at = 19
+        rows += [bits[i:i + 8] for i in range(at, len(bits), 8)]
+        data = [int("".join(map(str, r)), 2) for r in rows]
+        self.reports.append((data, tag, bool(bits[13])))
+
+    def _next(self):
+        if not self.plan or (self.quiet < self.wait and self.plan[0][1] != "early") or self.later or self.deaf or self.node.busy or self.node.queue or self.to_chip[0] or len(self.from_chip[0]) < len(self.told):
+            return
+        who, kind, bits = self.plan.popleft()
+        self.wait = self.bit * self.rng.uniform(12, 16)
+        self.node.acks = kind != "alone"
+        self.push_rate = self.slow if self.slow and who == "both" else self.fast
+        if who == "both":
+            mine, other = bits
+            self._tell(mine)
+            chip_first = next(a < b for a, b in zip(mine, other) if a != b)
+            self.rival = other, len(self.to_chip[0]) - 2         # the chip begins when it has two bytes
+            if chip_first:
+                self.told.append(0)
+                self._expect(mine, 2)
+                self._expect(other, 2)
+            else:
+                self.told.append(2)
+                self._expect(other, 2)
+            self.log += [mine, other] if chip_first else [other]
+        elif kind in ("error", "open"):
+            self._tell(bits)
+            self.told.append(2)
+            self.open = kind == "open"
+            if kind == "error":
+                self.jam = [self.rng.choice((14, len(bits) + 4)), 6 * self.bit]
+                self.reports.append((None, 3, False))
+        elif kind == "deaf":
+            self.deaf = True
+            for b in bits[:-1]:
+                self.node.queue.append(("good", b, self.c))
+                self._expect(b, 2)
+            self.node.queue.append(("deaf", bits[-1], self.c))
+            self.reports.append((None, 3, False))
+            self.log += bits
+        elif kind in ("after", "train"):
+            self.node.queue.append(("good", bits[0], self.c))
+            if kind == "after":
+                self.later = bits[1]
+                self.told.append(0)
+            else:
+                self.node.queue.append(("good", bits[1], self.c))
+            for b in bits:
+                self._expect(b, 2)
+                self.log.append(b)
+        elif who == "chip":
+            self._tell(bits)
+            self.told.append(int(kind == "alone"))
+            self._expect(bits, 2)
+            self.log.append(bits)
+        else:
+            self.deaf = kind == "full"
+            kind = "good" if self.deaf else kind
+            self.node.queue.append((kind, bits, self.c))
+            if kind in ("stuff", "tail", "form"):
+                self.reports.append((None, 3, False))
+            elif kind != "early":
+                self._expect(bits, 2 if kind == "good" else 3)
+            if kind not in ("stuff", "tail", "form"):
+                self.log.append(bits)
+        self.quiet = 0
+
+    def wires(self, uo, uio, oe):
+        assert not oe and (not uo & 0xFE)
+        self._next()
+        tx = uo & 1 if self.c > 3 else 1
+        if tx != self.tx and not self.open:
+            self.edges.append(self.c)
+        if tx < self.tx and self.node.sending and self.node.phase == "ack":
+            assert not self.node.sampled or self.c >= self.node.t0 + self.node.bit - 1, "it acknowledges before the slot"
+        self.tx, self.low = tx, 0 if tx else self.low + 1
+        assert self.low < 6.5 * self.bit, "it does not let go of the bus"
+        dev = self.node.step(self.c, self.bus)
+        node = self.node
+        if self.rival and len(self.to_chip[0]) <= self.rival[1]:
+            node.queue.append(("good", self.rival[0], self.c + 11.25 * self.bit + 6 + self.rng.uniform(-self.delay, self.delay)))
+            self.rival = None
+        if self.later and len(node.bits if node.busy else ()) > 12:
+            self._tell(self.later)
+            self.later = None
+        if self.jam and (self.jam[1] < 6 * self.bit or node.busy and node.phase == "stuffed" and len(node.bits) >= self.jam[0]):
+            dev, self.jam[1] = 0, self.jam[1] - 1
+            self.jam = self.jam if self.jam[1] > 0 else None
+        if self.open and len(self.from_chip[0]) == len(self.told):
+            assert tx, "a sender that has given up is silent"
+            self.open = False
+        if self.deaf and self.quiet > 14 * self.bit and not node.queue:
+            self.deaf, self.quiet = False, -20 * self.bit
+        self.lines.append((tx | self.open) & dev)
+        self.bus = self.lines.popleft()
+        self.quiet = self.quiet + 1 if self.bus else 0
+        return 0xFE | self.bus, 0xFF
+
+    def host(self, e):
+        threads, self.threads = self.threads, (0,) if self.deaf else self.threads
+        try:
+            return super().host(e)
+        finally:
+            self.threads = threads
+
+    def finished(self):
+        return not self.plan and not self.later and not self.deaf and not self.node.busy and not self.node.queue and self.quiet > 14 * self.bit and not self.to_chip[0] and len(self.from_chip[0]) == len(self.told)
+
+    def check(self, e):
+        assert self.from_chip[0] == self.told, (self.from_chip[0], self.told)
+        got, now, q = [], [], deque(self.from_chip[1])
+        while q:
+            tag = q.popleft()
+            assert tag in (1, 2, 3), f"{tag} is not the start of a report"
+            if tag == 1:
+                now.append(q.popleft())
+            else:
+                got.append((now, tag))
+                now = []
+        assert not now and len(got) == len(self.reports), (got, self.reports)
+        for (data, tag), (want, wanted, ext) in zip(got, self.reports):
+            assert tag == wanted, (data, tag, want, wanted)
+            if want is not None:
+                if ext:
+                    data, want = data[:2] + [data[2] & 1] + data[3:], want[:2] + [want[2] & 1] + want[3:]
+                assert data == want, (bytes(data).hex(), bytes(want).hex())
+        log = [x for x in self.node.log if x[0] != "lost"]
+        assert [x[1] for x in log if x[0] in ("good", "crc")] == self.log, log
+        for what, _, own, acked in log:
+            if own:
+                assert bool(acked) == (own == "good"), f"a frame of the node ({own}): acknowledged {acked}"
+            elif what != "stuff":
+                assert what == "good", f"a frame of the chip: {what}"
+        for a, b in zip(self.edges, self.edges[1:]):             # what the chip drives changes only between two of its bits
+            k = (b - a) / self.bit
+            assert k > 10 or abs(k - round(k)) * self.bit < 9 or k > 5.5, f"{b - a} clocks between two edges"
+
+
+def can_some(rng, ext=None, n=None):
+    ext = rng.random() < .4 if ext is None else ext
+    n = rng.randrange(9) if n is None else n
+    pool = (0x00, 0xFF, 0x0F, 0xF0, 0x1F, 0x83, rng.getrandbits(8), rng.getrandbits(8))
+    rtr = n and rng.random() < .15
+    return can_bits(rng.getrandbits(29 if ext else 11), () if rtr else [rng.choice(pool) for _ in range(n)], ext, rtr, n if rtr else rng.randrange(8, 16) if n == 8 else None)
+
+
+def can_tail(rng, level):
+    """A frame whose CRC ends with five equal bits, so that a stuffed one follows it."""
+    while True:
+        bits, raw = can_some(rng, n=rng.randrange(3)), []
+        for b in bits + can_crc(bits):
+            if raw[-5:] in ([0] * 5, [1] * 5):
+                raw.append(1 - raw[-1])
+            raw.append(b)
+        if raw[-5:] == [level] * 5:
+            return bits
+
+
+def can_mix(seed, n=6, kinds=("chip", "dev", "dev"), **kw):
+    rng = random.Random(f"can-{seed}")
+    return Can([(rng.choice(kinds), "good", can_some(rng)) for _ in range(n)], seed=seed, **kw)
+
+
+def can_rivals(seed, **kw):
+    """Both begin at the same time, and the lower identifier wins."""
+    rng = random.Random(f"rivals-{seed}")
+    plan = []
+    for i in range(5):
+        ident = rng.getrandbits(11)
+        plan.append(("both", "good", (can_bits(ident, [rng.getrandbits(8) for _ in range(rng.randrange(9))]),
+                                      can_bits(ident ^ 1 << rng.randrange(11), [rng.getrandbits(8) for _ in range(3)]))))
+        plan += [("chip", "good", can_some(rng, n=1))] * (i == 2)
+    return Can(plan, seed=seed, **kw)
+
+
+def can_faults(seed):
+    rng = random.Random(f"can-faults-{seed}")
+    full = can_bits(rng.getrandbits(11), [0, 0, 0xFF, rng.getrandbits(8)])
+    return Can([("dev", "good", can_some(rng)), ("dev", "crc", can_some(rng)), ("chip", "alone", can_some(rng)), ("dev", "stuff", full), ("dev", "good", can_some(rng)),
+                ("dev", "crc", can_some(rng, n=0)), ("chip", "good", can_some(rng, n=2)), ("chip", "alone", can_some(rng, n=0)), ("chip", "good", can_some(rng, n=0))], seed=seed)
+
+
+def can_ends(seed):
+    """Everything about the end of the CRC and the time behind a frame."""
+    rng = random.Random(f"can-ends-{seed}")
+    ones = can_bits(rng.getrandbits(11), [0x0F, 0xFF, 0xFF])
+    return Can([("dev", "early", can_some(rng, n=8)), ("dev", "good", can_tail(rng, 0)), ("dev", "tail", can_tail(rng, 1)), ("chip", "good", can_tail(rng, 1)), ("dev", "tail", can_tail(rng, 0)),
+                ("dev", "train", (can_some(rng, n=1), can_some(rng, n=1))), ("dev", "form", can_some(rng, n=1)), ("dev", "stuff", ones), ("dev", "after", (can_some(rng, n=8), can_some(rng, n=0))),
+                ("chip", "good", can_tail(rng, 0)), ("dev", "good", can_tail(rng, 1))], seed=seed)
+
+
+def can_trouble(seed):
+    """Somebody destroys what the chip sends, or its transceiver is not there, or nobody fetches what it has received."""
+    rng = random.Random(f"can-trouble-{seed}")
+    plan = [("chip", "error", can_some(rng, n=2 + i % 3)) for i in range(4)] + [("chip", "open", can_some(rng, n=8)), ("chip", "good", can_some(rng, n=1))]
+    rng.shuffle(plan)
+    return Can([("dev", "good", can_some(rng, n=1))] + plan + [
+        ("dev", "deaf", (can_some(rng, False, 0), can_bits(rng.getrandbits(11), [rng.getrandbits(8) for _ in range(8)]))), ("dev", "good", can_some(rng, n=2)),
+        ("dev", "deaf", (can_bits(rng.getrandbits(11), [rng.getrandbits(8) for _ in range(8)]),)), ("dev", "good", can_some(rng, n=1)),
+        ("dev", "full", can_bits(rng.getrandbits(11), [rng.getrandbits(8)])), ("dev", "good", can_some(rng, n=2))], seed=seed)
+
+
+def can_slow(seed):
+    """The host is slow, and the other node is always the stronger one."""
+    rng = random.Random(f"can-slow-{seed}")
+    plan = [("both", "good", (can_bits(1 << 10 | rng.getrandbits(10), [rng.getrandbits(8) for _ in range(8)]), can_bits(rng.getrandbits(10)))) for _ in range(2)]
+    return Can(plan + [("chip", "good", can_some(rng, n=0)), ("dev", "good", can_some(rng, n=2))], seed=seed, slow=.0022, pop_rate=.02)
+
+
+# ================================================================== JTAG
+TAP_STATES = {                                 # state: the next one for TMS = 0 and 1
+    "reset": ("idle", "reset"), "idle": ("idle", "select dr"),
+    "select dr": ("capture dr", "select ir"), "capture dr": ("shift dr", "exit1 dr"), "shift dr": ("shift dr", "exit1 dr"), "exit1 dr": ("pause dr", "update dr"),
+    "pause dr": ("pause dr", "exit2 dr"), "exit2 dr": ("shift dr", "update dr"), "update dr": ("idle", "select dr"),
+    "select ir": ("capture ir", "reset"), "capture ir": ("shift ir", "exit1 ir"), "shift ir": ("shift ir", "exit1 ir"), "exit1 ir": ("pause ir", "update ir"),
+    "pause ir": ("pause ir", "exit2 ir"), "exit2 ir": ("shift ir", "update ir"), "update ir": ("idle", "select dr")}
+IDCODE = 0x1CA5F00D
+
+
+class Tap:
+    """A TAP written from the standard, with the registers of examples/jtag_tap.s."""
+
+    def __init__(self, answers=()):
+        self.state, self.ir, self.answers, self.seen, self.tdo = "reset", 2, deque(answers), [], None
+        self.reg, self.n = 0, 1
+
+    def rise(self, tms, tdi):
+        if self.state in ("shift dr", "shift ir"):
+            self.reg = self.reg >> 1 | tdi << self.n - 1
+        if self.state == "capture ir":
+            self.reg, self.n = 1, 4
+        if self.state == "capture dr":
+            self.reg, self.n = (IDCODE, 32) if self.ir == 2 else (self.answers.popleft() if self.answers else 0, 8) if self.ir == 8 else (0, 1)
+        self.state = TAP_STATES[self.state][tms]
+        if self.state == "reset":
+            self.ir = 2
+        if self.state == "update ir":
+            self.ir = self.reg
+        if self.state == "update dr" and self.ir == 8:
+            self.seen.append(self.reg)
+
+    def fall(self):
+        self.tdo = self.reg & 1 if self.state in ("shift dr", "shift ir") else None
+
+
+def jtag_walk(rng, n):
+    """(TMS, TDI) for n visits of a register, with pauses, and with ways through the states that shift nothing."""
+    out = [(1, 1)] * 5 + [(0, 1)]
+
+    def go(*tms):
+        out.extend((t, rng.getrandbits(1)) for t in tms)
+
+    def visit(value, bits, ir):
+        go(1, *[1] * ir, 0)                                # from Run-Test/Idle to Capture
+        if not bits:
+            go(1, *rng.choice(((), (0, 0, 1))), 1)         # Exit1, perhaps Pause and Exit2, Update
+        else:
+            go(0)
+            for i in range(bits):
+                last = i == bits - 1
+                stop = last or rng.random() < .05
+                out.append((int(stop), value >> i & 1))
+                if stop and not last:
+                    go(*[0] * rng.randrange(1, 4), 1, 0)   # Pause, Exit2, and on
+            go(*rng.choice(((), (0, 1), (0, 0, 1))), 1)
+        go(*rng.choice(((), (0,), (0, 0), (0, 0, 0))))     # Update may be followed by Select-DR-Scan at once
+    for i in range(n):
+        kind = rng.random() if i else 1.0                  # the first one reads the register that a reset has chosen
+        if kind < .12:
+            go(1, 1, 1, *[1] * rng.randrange(3), 0)        # Test-Logic-Reset
+        if kind < .75:
+            visit(rng.choice((2, 8, 8, 8, 15, rng.getrandbits(4))), 4, 1)
+        elif kind < .8:
+            visit(0, 0, 1)                                 # what was captured, 1, becomes the instruction
+        bits = rng.choice((8, 8, 32, 40, rng.randrange(1, 12), 0)) if i else 40
+        visit(rng.getrandbits(40), bits, 0)
+    go(0)
+    return out
+
+
+class Jtag(Scenario):
+    """examples/jtag_tap.s.  who: controller (thread 0 and the TAP above), tap (thread 1 and a controller) or loop (both, wired together).
+    half: half a period of TCK if the device makes it; delay: clocks until TDO is there; deaf: the host fetches nothing before the end."""
+
+    def __init__(self, who, half=30.0, rate=1_000_000, visits=8, answers=10, delay=3, deaf=False, seed=0, **kw):
+        super().__init__([("jtag_tap.s", {"RATE": rate})], seed, **kw)
+        rng, self.who, self.half, self.delay = self.rng, who, half if who == "tap" else CLK / rate / 2, delay
+        self.count = 0
+        self.deaf, self.leftover, self.tdo_was = deaf, 0 if who == "controller" else 0x10, None
+        self.walk = jtag_walk(rng, visits)
+        self.answers = [rng.getrandbits(8) for _ in range(answers)]
+        self.tap = Tap(self.answers)                       # the device, or what the chip has to do
+        self.tdo, self.old, self.pins, self.changed, self.got, self.wanted = [], 0, [0, 1, 1], [-100, -100, -100], [], []
+        if who == "tap":
+            self.words[0] = []
+        else:
+            i = 0
+            while i < len(self.walk):
+                n = rng.choice((8, 8, rng.randrange(1, 9)))
+                part = self.walk[i:i + n]
+                self.to_chip[0].extend([len(part), sum(m << k for k, (m, _) in enumerate(part)), sum(d << k for k, (_, d) in enumerate(part))])
+                self.wanted.append(len(part))
+                i += n
+        if who == "controller":
+            self.words[1] = []
+        else:
+            self.to_chip[1].extend(self.answers)
+        self.at, self.end = 0, 60 + 2 * self.half * len(self.walk) + 60
+        self.lines = deque([1] * (delay + 1))
+        self.idle, self.limit = (0xF0 | 0xD, 0xFF), 400_000
+
+    def observe(self, e):
+        super().observe(e)
+        if self.who == "controller":                       # thread 1 runs something else
+            return
+        n = len(self.from_chip[1]) + len(e.rx[1].q)
+        assert n == self.count or not self.pins[0], "Update-DR works at the falling edge of TCK"
+        self.count = n
+
+    def _tck(self):
+        """TCK, TMS and TDI of the device."""
+        t = self.c - 60
+        k = int(t // (2 * self.half)) if t >= 0 else -1
+        if 0 <= k < len(self.walk):
+            t -= 2 * self.half * k
+            wild = int(t < .4 * self.half)                 # what TMS and TDI do long before the edge is nobody's business
+            return [int(t >= self.half), self.walk[k][0] ^ wild, self.walk[k][1] ^ wild]
+        return [0, 1, 1] if k < 0 else [0, 0, 1]
+
+    def wires(self, uo, uio, oe):
+        if self.c < 4:
+            uo, oe = 6, 0
+        assert not oe & 0xEF and (self.who != "tap" or self.c < 4 or not uo) and not uo & 0xF8
+        assert self.who != "controller" or not oe
+        pins = self._tck() if self.who == "tap" else [uo & 1, uo >> 1 & 1, uo >> 2 & 1]
+        own = (uio >> 4 & 1 if oe >> 4 & 1 else None) if self.who != "controller" else self.tap.tdo
+        if self.who != "controller" and self.c > 10:
+            assert own == self.tdo_was or not pins[0], "TDO changes only behind the falling edge"
+        self.tdo_was = own
+        for i, (a, b) in enumerate(zip(self.pins, pins)):
+            if a != b:
+                if i:
+                    assert not pins[0] or self.who == "tap", "TMS and TDI change only while TCK is low"
+                self.changed[i] = self.c
+        if pins[0] > self.pins[0]:                         # rising edge
+            assert self.who == "tap" or self.c - max(self.changed[1:]) >= self.half - 4, "setup time of TMS and TDI"
+            assert tuple(pins[1:]) == self.walk[len(self.got)], f"TMS and TDI of bit {len(self.got)}"
+            assert (own is None) == (self.tap.tdo is None), f"TDO is driven only while something is shifted: {self.tap.state}"
+            assert own == self.tap.tdo, f"TDO is {own} in {self.tap.state}, bit {len(self.got)}"
+            self.got.append(1 if own is None else own)
+            self.tap.rise(pins[1], pins[2])
+        if pins[0] < self.pins[0]:
+            self.tap.fall()
+        self.pins = pins
+        self.lines.append(1 if own is None else own)
+        return 0xF0 | pins[2] << 3 | pins[1] << 2 | pins[0] << 1 | self.lines.popleft(), 0xFF
+
+    def host(self, e):
+        self.pop_rate = 0.0 if self.deaf and self.c < self.end else self.pop_rate or 1.0
+        return super().host(e)
+
+    def finished(self):
+        return self.c > self.end if self.who == "tap" else len(self.from_chip[0]) == len(self.wanted)
+
+    def check(self, e):
+        assert len(self.got) == len(self.walk)
+        if self.who != "tap":
+            assert not self.pins[0], "TCK rests low"
+            i = 0
+            for n, b in zip(self.wanted, self.from_chip[0]):
+                assert b >> 8 - n == sum(v << k for k, v in enumerate(self.got[i:i + n])), "TDO as the host gets it"
+                i += n
+        if self.who != "controller":
+            seen = self.tap.seen[:8] if self.deaf else self.tap.seen
+            assert self.from_chip[1] == seen and (not self.deaf or len(self.tap.seen) > 8), (self.from_chip[1], self.tap.seen)
+            assert len(e.tx[1].q) + len(self.to_chip[1]) == len(self.tap.answers)
+
+
+# ================================================================== PS/2
+class Ps2(Scenario):
+    """A keyboard for examples/ps2_host.s.  plan: (what, byte).  dev: good, parity, stop, noise (a clock without a start bit), cut and low (after some bits the clock stays
+    high or low; the number can follow, as in cut3).  host: ack, late (the same, and the first clock comes after 5 ms), nak (the device does not acknowledge), dead (it makes
+    no clock), jam (it holds the clock low), wedge (it did so long before), halt and hold (it stops after some bits, with a high or a low clock).  clash: a good byte of the device and a command at the
+    same time.  deaf: the host fetches nothing before this clock.
+    clk: what the program takes for the clock of the chip; with less than 60 MHz everything is that much faster, and the test shorter."""
+    idle, leftover = (0xFF, 0xFF), 3
+
+    def __init__(self, plan, clk=6_000_000, khz=12.5, rise=4, deaf=0, seed=0, **kw):
+        super().__init__([("ps2_host.s", {"CLK": clk})], seed, **kw)
+        self.us, self.half, self.rise, self.plan, self.deaf = clk / 1e6, clk / khz / 2000, rise, deque(plan), deaf
+        self.lines, self.up = [1, 1], [100, 100]           # clock and data as they are; how long nobody has pulled them low
+        self.dev, self.want, self.old_host = [1, 1], [], (1, 1)
+        self.script, self.wait, self.low, self.command, self.again = None, 200, 0, None, None
+        self.limit = 2_500_000
+
+    # the device is a generator: it yields (clock, data, clocks to wait) and gets the levels of the lines back
+    def _send(self, kind, byte):
+        bits = [0] + [byte >> i & 1 for i in range(8)]
+        bits += [1 ^ sum(bits) & 1 ^ (kind == "parity"), int(kind != "stop")]
+        if kind == "noise":
+            yield 0, 1, self.half
+            yield 1, 1, self.half
+            return
+        n = int(kind[3:] or self.rng.randrange(1, 11)) if kind[:3] in ("cut", "low") else 11
+        for i, b in enumerate(bits[:n]):
+            clk, _ = yield 1, b, self.half / 2
+            if not clk:                                    # the host wants to say something: later again
+                self.again = (kind, byte)
+                return
+            if kind[:3] == "low" and i == n - 1:
+                yield 0, b, self.half
+                yield 0, self.rng.getrandbits(1), 1500 * self.us       # the data line may stay low, too
+                break
+            yield 0, b, self.half
+            clk, _ = yield 1, b, self.half / 2
+        yield 1, 1, 1
+        if kind[:3] == "low":
+            return
+        if kind[:3] == "cut":
+            yield 1, 1, 1100 * self.us
+        else:
+            self.want += [1 if kind == "good" else 3, byte]
+
+    def _wedge(self, byte):
+        yield 0, 1, 1200 * self.us
+        self.to_chip[0].append(byte)
+        self.command = ["jam", byte]
+        yield 0, 1, 1200 * self.us                         # the request of the host ends this
+        raise AssertionError("a clock that stays low must not keep the host from trying")
+
+    def _gave_up(self, byte):
+        self.want += [4, byte]
+        assert self.deaf or self.from_chip[0][-2:] == [4, byte], "the host has to be told soon"
+
+    def _receive(self, kind, byte):
+        if kind in ("dead", "jam"):
+            yield int(kind == "dead"), 1, (15_600 if kind == "dead" else 1200) * self.us
+            self._gave_up(byte)
+            return
+        yield 1, 1, 5000 * self.us if kind == "late" else self.half
+        got, stop = [], int(kind[4:] or self.rng.randrange(1, 11)) if kind[:4] in ("halt", "hold") else 99
+        for i in range(10):
+            if i == stop:                                  # after so many clocks
+                yield 1, 1, 1200 * self.us
+                self._gave_up(byte)
+                return
+            yield 0, 1, self.half
+            if i == stop - 1 and kind[:4] == "hold":
+                yield 0, 1, 1200 * self.us
+                self._gave_up(byte)
+                return
+            _, before = yield 1, 1, 1 + self.rise          # it looks at the rising edge, and once more at the end of the high level
+            _, after = yield 1, 1, self.half - 1 - self.rise
+            assert before == after, "the host changes the data while the clock is high"
+            got.append(after)
+        assert got == [byte >> i & 1 for i in range(8)] + [1 ^ byte.bit_count() & 1, 1], (got, byte)
+        ack = int(kind not in ("ack", "late"))
+        yield 1, ack, self.half / 3
+        yield 0, ack, self.half
+        yield 1, 1, self.half
+        self.want += [4 if ack else 2, byte]
+
+    def wires(self, uo, uio, oe):
+        assert not oe & 0xFC and not (uio & oe & 3) and not uo, "both lines are open drain"
+        host = tuple(1 - (oe >> i & 1) for i in range(2)) if self.c > 3 else (1, 1)      # before that they are still those of the program before
+        if self.script is None and self.wait <= 0 and all(self.lines) and host == (1, 1) and not self.command:
+            if self.again:
+                self.script, self.again = self._send(*self.again), None
+            elif self.plan and not self.to_chip[0]:
+                kind, byte = self.plan.popleft()
+                if kind == "clash":
+                    self.to_chip[0].append(byte ^ 0x5A)
+                    self.command = ["ack", byte ^ 0x5A]
+                    self.script, self.wait = self._send("good", byte), self.rng.randrange(1, 12)
+                elif kind in ("ack", "late", "nak", "dead", "jam") or kind[:4] in ("halt", "hold"):
+                    self.to_chip[0].append(byte)
+                    self.command = [kind, byte]
+                elif kind == "wedge":
+                    self.script = self._wedge(byte)
+                else:
+                    self.script = self._send(kind, byte)
+            self.arg = None
+        if not host[0]:
+            self.low += 1
+        elif self.low:                                     # the host lets go of the clock: it has to be a request
+            assert 100 * self.us <= self.low < 150 * self.us and not host[1], f"clock held low for {self.low} clocks, data {host[1]}"
+            assert self.command, "nobody has asked for that"
+            self.low, self.script, self.arg, self.wait, self.dev = 0, self._receive(*self.command), None, 0, [1, 1]
+            self.command = None
+        self.wait -= 1
+        if self.script and self.wait <= 0:
+            try:
+                clk, data, wait = self.script.send(self.arg)
+                self.arg = None
+                self.dev, self.wait, self.arg = [clk, data], self.wait + wait, True
+            except StopIteration:
+                self.script, self.wait, self.dev = None, self.half * self.rng.uniform(2, 6), [1, 1]
+        for i in range(2):
+            self.up[i] = self.up[i] + 1 if host[i] and self.dev[i] else 0
+            self.lines[i] = int(self.up[i] > self.rise)
+        if self.script and self.arg:
+            self.arg = tuple(self.lines)
+        return 0xFF, 0xFC | self.lines[1] << 1 | self.lines[0]
+
+    def host(self, e):
+        self.pop_rate = 0.0 if self.c < self.deaf else .02 if self.deaf else self.pop_rate
+        return super().host(e)
+
+    def finished(self):
+        return self.c > self.deaf and not (self.plan or self.script or self.again or self.command or self.to_chip[0]) and self.wait < -20 * self.half
+
+    def check(self, e):
+        assert self.from_chip[0] == self.want, (self.from_chip[0], self.want)
+
+
 # ================================================================== what the tests run
 ENDS_LIKE_SFD = [0xE9, 0xAE, 0x42, 0x21, 0xD3, 0xEE]     # the last 15 bits of the FCS and the high level behind it are 8 bits of preamble and the SFD
 SCENARIOS = {
@@ -1899,6 +2931,53 @@ SCENARIOS["race faults"] = {
     "damaged words": race_noise,
     "the end of a frame looks like a sync header": race_half_header,
     "started in the middle of a frame": race_middle,
+}
+SCENARIOS["bridge"] = {
+    "UART to an inverted clocked link, words of 6 bits": lambda s: bridge_pair(s, 0, 1, other=Rule(20, ("frame", "clock", "data"), 0x20, "clocked", bits=6, msb=True, clkinv=True)),
+    "clocked link to a differential UART": lambda s: bridge_pair(s, 2, 3, size=3, gap=(15, 40), skip=18),
+    "clocked link to Manchester, words of 5 bits and CRC-15": lambda s: bridge_pair(s, 2, 7, size=6, gap=(60, 90), other=Rule(9, ("data",), 0x23, code="manchester", bits=5, sync=0xD5, crc="crc15+ones", msb=True)),
+    "Manchester to a clocked link, lowest bit first": lambda s: bridge_pair(s, 4, 1, size=6, other=Rule(20, ("frame", "clock", "data"), 0x20, "clocked")),
+    "Manchester to Manchester with another CRC": lambda s: bridge_pair(s, 4, 5, size=6),
+    "UART to Manchester without a CRC": lambda s: bridge_pair(s, 0, 5, gap=(50, 70), other=Rule(9.5, ("-", "data"), 0x22, code="manchester", sync=0x3A, msb=True)),
+}
+SCENARIOS["bridge hot"] = {"both sides change while it runs": bridge_hot, "away from a UART in the middle of a byte": bridge_away, "empty slots": bridge_empty, "from a slow line to a fast one": bridge_slow}
+SCENARIOS["inline_stamp_relay"] = {
+    "good and damaged frames": lambda s: Relay([("good", 5), ("crc", 7), ("good", 1), ("cut", 6), ("bare", 0), ("empty", 0), ("good", 12), ("short", 9), ("odd", 4), ("stuck", 5), ("good", 30)], gap=1200, seed=s),
+    "the fastest clock, started during a frame": lambda s: Relay([("joined", 30), ("good", 20), ("cut", 4), ("good", 40)], 7.5, 450, jitter=.6, seed=s),
+    "a slow link": lambda s: Relay([("good", 4), ("crc", 7), ("good", 6), ("good", 2), ("crc", 1)], 60.3, 2000, seed=s),
+    "short pauses": lambda s: Relay([("good", n) for n in (6, 9, 7, 6, 12, 5, 8)], 8, 100, seed=s),
+    "more than can go out": relay_flood,
+    "much more than can go out, no pauses": lambda s: Relay([("flood", 5 + (7 * i + s) % 9) for i in range(24)], 8, 130, 1_200_000, seed=s),
+}
+SCENARIOS["can_bus"] = {
+    "500 kbit/s": can_mix,
+    "1 Mbit/s, long cable": lambda s: can_mix(s, 8, rate=1_000_000, delay=12),
+    "node 0.4 % fast": lambda s: can_mix(s, 6, error=.004),
+    "node 0.4 % slow": lambda s: can_mix(s, 6, error=-.004),
+    "two begin at the same time": can_rivals,
+    "two begin at the same time, 1 Mbit/s, long cable": lambda s: can_rivals(s, rate=1_000_000, delay=15),
+    "damaged frames, nobody acknowledges": can_faults,
+    "the end of a frame": can_ends,
+    "error flags, no transceiver, a host that does not listen": can_trouble,
+    "slow host": can_slow,
+}
+SCENARIOS["jtag_tap"] = {
+    "both, wired together": lambda s: Jtag("loop", visits=10, seed=s),
+    "controller, 1 MHz": lambda s: Jtag("controller", seed=s),
+    "controller, 4 MHz, slow host": lambda s: Jtag("controller", rate=4_000_000, push_rate=.02, pop_rate=.02, delay=2, seed=s),
+    "controller, answers fetched late": lambda s: Jtag("controller", rate=4_000_000, pop_rate=.002, delay=1, visits=6, seed=s),
+    "TAP, the host does not listen": lambda s: Jtag("tap", 14, visits=45, deaf=True, seed=s),
+    "TAP, 2.5 MHz": lambda s: Jtag("tap", 12, visits=25, seed=s),
+    "TAP, 1 MHz, no answers": lambda s: Jtag("tap", 30.3, visits=15, answers=0, seed=s),
+}
+SCENARIOS["ps2_host"] = {
+    "both directions": lambda s: Ps2([("good", 0x1C), ("ack", 0xED), ("good", 0xFA), ("ack", 2 + s), ("noise", 0), ("good", 0xF0), ("good", 0x80 + s)], khz=10, seed=s),
+    "damaged bytes": lambda s: Ps2([("parity", 0x33 + s), ("good", 0xFF), ("cut", 0x55), ("good", 0), ("stop", 0x81), ("nak", 0xF3), ("good", 0x12 + s)], khz=16.7, seed=s),
+    "no device, then one": lambda s: Ps2([("dead", 0xFF), ("late", 0xF4), ("good", 0xAA)], 2_000_000, 10, 2, seed=s),
+    "the device stops in a byte": lambda s: Ps2([p for n in ("cut1", "cut2", "cut9", "cut10", "low1", "low5", "low10") for p in ((n, 0x5A), ("good", 0x31 + s))], 2_000_000, 16.7, 2, seed=s),
+    "the device stops in a command": lambda s: Ps2([p for n in ("halt1", "halt8", "halt9", "halt10", "hold1", "hold4", "hold9", "jam", "wedge") for p in ((n, 0x5A), ("ack", 0x31 + s))], 2_000_000, 16.7, 2, seed=s),
+    "the host does not listen": lambda s: Ps2([("good", 0x10 + n) for n in range(5)], deaf=36_000, seed=s),
+    "both at the same time": lambda s: Ps2([("clash", 0x1C + s), ("clash", 0x5A), ("clash", 0xE0), ("good", 0x77)], seed=s),
 }
 for _m in range(4):
     SCENARIOS[f"spi_controller mode {_m}"] = {

@@ -51,7 +51,9 @@ def mutants(w):
 PROGRAMS = {"uart": ["uart"], "auto_uart": ["auto_uart"], "learn": ["learn"], "ethernet": ["ethernet"], "usb_ls": ["usb_ls"], "i2c_controller": ["i2c_controller"], "i2c_target": ["i2c_target"],
             "spi_controller": [f"spi_controller mode {m}" for m in range(4)],
             "spi_target CPHA 0": ["spi_target mode 0", "spi_target mode 2"], "spi_target CPHA 1": ["spi_target mode 1", "spi_target mode 3"],
-            "race": ["race faults", "race hot", "race unknown", "race in turn"], "rules": ["rules"]}
+            "race": ["race faults", "race hot", "race unknown", "race in turn"], "rules": ["rules"],
+            "bridge": ["bridge", "bridge hot"], "inline_stamp_relay": ["inline_stamp_relay"], "can_bus": ["can_bus"], "jtag_tap": ["jtag_tap"], "ps2_host": ["ps2_host"]}
+ONLY = {"bridge": 1}                          # the other thread runs race.s, which has scenarios of its own
 SAME = {"race"}                                # both threads run the same program: a change is made in both, or the other lane would hide it
 
 # (program, thread, address, change): why it makes no difference
@@ -125,6 +127,79 @@ EQUIVALENT = {
     ("race", 0, 47, "nop"): "it runs through empty frames instead of waiting, and a good report without a word counts for nothing",
     ("race", 0, 47, "no wait"): "it runs through empty frames instead of waiting, and a good report without a word counts for nothing",
     ("rules", 0, 3, "immediate +1"): "a good report counts for nothing outside of a race",
+    ("bridge", 1, 0, "immediate +1"): "the thread that sends has no reports: bit 0 does nothing",
+    ("bridge", 1, 10, "whole or half"): "any phase will do",
+    ("bridge", 1, 12, "immediate +1"): MARGIN,
+    ("bridge", 1, 12, "immediate -1"): MARGIN,
+    ("bridge", 1, 17, "immediate +1"): "the thread that sends has no reports: bit 0 does nothing",
+    ("bridge", 1, 28, "whole or half"): "the frame signal leads the clock by half a symbol less",
+    ("bridge", 1, 44, "immediate +1"): MARGIN,
+    ("bridge", 1, 44, "immediate -1"): MARGIN,
+    ("bridge", 1, 49, "whole or half"): "the level at rest in front of the preamble is half a symbol shorter",
+    ("bridge", 1, 60, "immediate +1"): NO_RX,
+    ("inline_stamp_relay", 0, 3, "no wait"): "it looks for a frame every few clocks instead of waiting",
+    ("inline_stamp_relay", 1, 0, "immediate -1"): "the level of the data between two frames",
+    ("inline_stamp_relay", 1, 1, "immediate +1"): MARGIN,
+    ("inline_stamp_relay", 1, 1, "immediate -1"): MARGIN,
+    ("inline_stamp_relay", 1, 2, "nop"): FRAC,
+    ("inline_stamp_relay", 1, 2, "immediate +1"): FRAC,
+    ("inline_stamp_relay", 1, 2, "immediate -1"): FRAC,
+    ("inline_stamp_relay", 1, 4, "immediate +1"): NO_RX,
+    ("inline_stamp_relay", 1, 6, "immediate +1"): "only bits 14 and 8 are looked at",
+    ("inline_stamp_relay", 1, 28, "immediate +1"): NO_RX,
+    ("inline_stamp_relay", 1, 28, "immediate -1"): "the receive pin is not used, and the CRC register has no bit order",
+    ("inline_stamp_relay", 1, 30, "immediate +1"): NO_RX,
+    ("inline_stamp_relay", 1, 30, "immediate -1"): "the receive pin is not used, and the CRC register has no bit order",
+    ("inline_stamp_relay", 1, 36, "immediate +1"): MARGIN,
+    ("inline_stamp_relay", 1, 36, "immediate -1"): MARGIN,
+    ("ps2_host", 0, 2, "immediate +1"): MARGIN,
+    ("ps2_host", 0, 2, "immediate -1"): MARGIN,
+    ("ps2_host", 0, 13, "whole or half"): MARGIN,
+    ("ps2_host", 0, 27, "blocking or not"): "there is one, or it would not be here",
+    ("ps2_host", 0, 30, "immediate +1"): MARGIN,
+    ("ps2_host", 0, 30, "immediate -1"): MARGIN,
+    ("ps2_host", 0, 34, "immediate +1"): MARGIN,
+    ("ps2_host", 0, 34, "immediate -1"): MARGIN,
+    ("ps2_host", 0, 35, "immediate +1"): NO_RX,
+    ("ps2_host", 0, 38, "nop"): "the line rises long before the tick",
+    ("ps2_host", 0, 38, "whole or half"): "the line rises long before the tick",
+    ("ps2_host", 0, 41, "immediate -1"): MARGIN,
+    ("ps2_host", 0, 42, "immediate +1"): MARGIN,
+    ("ps2_host", 0, 42, "immediate -1"): MARGIN,
+    ("ps2_host", 0, 47, "whole or half"): MARGIN,
+    ("ps2_host", 0, 51, "immediate +1"): NO_RX,
+    ("can_bus", 0, 4, "nop"): FRAC,
+    ("can_bus", 0, 4, "immediate +1"): FRAC,
+    ("can_bus", 0, 14, "without control bit 0"): "a tick has just passed: the first bit is 3 clocks shorter",
+    ("can_bus", 0, 32, "blocking or not"): "a byte that is not there now is too late in any case",
+    ("can_bus", 0, 37, "immediate +1"): MARGIN,
+    ("can_bus", 0, 37, "immediate -1"): MARGIN,
+    ("can_bus", 0, 39, "no wait"): MARGIN,
+    ("can_bus", 0, 41, "blocking or not"): "only behind eight results that nobody has fetched",
+    ("can_bus", 0, 52, "other half"): "the byte is thrown away",
+    ("can_bus", 1, 1, "immediate +1"): "every edge restarts the timer",
+    ("can_bus", 1, 1, "immediate -1"): "every edge restarts the timer",
+    ("can_bus", 1, 2, "nop"): FRAC,
+    ("can_bus", 1, 2, "immediate +1"): FRAC,
+    ("can_bus", 1, 2, "immediate -1"): FRAC,
+    ("can_bus", 1, 4, "immediate +1"): MARGIN,
+    ("can_bus", 1, 4, "immediate -1"): MARGIN,
+    ("can_bus", 1, 52, "immediate +1"): "one bit without an edge to follow",
+    ("can_bus", 1, 52, "immediate -1"): "one bit without an edge to follow",
+    ("can_bus", 1, 58, "immediate +1"): NO_RX,
+    ("can_bus", 1, 58, "immediate -1"): NO_RX,
+    ("can_bus", 1, 59, "immediate +1"): MARGIN,
+    ("can_bus", 1, 59, "immediate -1"): MARGIN,
+    ("can_bus", 1, 61, "immediate +1"): MARGIN,
+    ("can_bus", 1, 61, "immediate -1"): MARGIN,
+    ("jtag_tap", 0, 0, "nop"): "nobody looks at TMS and TDI before the first clock",
+    ("jtag_tap", 0, 0, "without slot B"): "nobody looks at TDI before the first clock",
+    ("jtag_tap", 0, 1, "nop"): "it is low after a reset",
+    ("jtag_tap", 0, 2, "nop"): "it is 0 already",
+    ("jtag_tap", 0, 3, "immediate +1"): MARGIN,
+    ("jtag_tap", 0, 4, "nop"): FRAC,
+    ("jtag_tap", 0, 4, "immediate +1"): FRAC,
+    ("jtag_tap", 0, 4, "immediate -1"): FRAC,
     ("spi_controller", 0, 3, "immediate +1"): "1/256 clock",
     ("spi_controller", 0, 4, "blocking or not"): "n stays 0, and the program asks again",
 }
@@ -147,7 +222,7 @@ def survives(job):
                     words[1 - t][a] = word
                 try:
                     run_on_model(s, words)
-                except AssertionError:
+                except Exception:              # an assertion of a device, or a device that got something it cannot make sense of
                     return None
     return job
 
@@ -159,7 +234,7 @@ def main(only=""):
             continue
         jobs += [(program, t, 0, "original") for t in range(2)]        # the control: this one has to survive
         for t, words in enumerate(next(iter(SCENARIOS[groups[0]].values()))(0).words[:1 if program in SAME else 2]):
-            for a, w in enumerate(words):
+            for a, w in enumerate(words if ONLY.get(program, t) == t else []):
                 text[program, t, a] = isa.disasm(w)
                 jobs += [(program, t, a, what) for what, m in mutants(w) if m != w]
     with ProcessPoolExecutor(int(os.environ.get("JOBS", max(os.cpu_count() - 4, 1)))) as pool:

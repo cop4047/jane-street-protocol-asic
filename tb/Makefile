@@ -16,9 +16,9 @@
 SHELL       := /bin/bash
 ROOT        := $(abspath $(CURDIR)/..)
 CORE_SHARDS ?= 8
-CORE_PROGRAMS ?= 120
+CORE_PROGRAMS ?= 180
 RTL := $(addprefix $(ROOT)/src/,proto_sync2.sv proto_rst_sync.sv proto_fifo.sv proto_imem.sv proto_dpll.sv proto_learner.sv crc_hunter.sv \
-         rule_dict.sv proto_race.sv do_stream.sv \
+         rule_dict.sv proto_race.sv do_stream.sv thread_bridge.sv \
          proto_thread.sv proto_core.sv proto_host_spi.sv tt_um_cop4047_proto_emu.v)
 SHARDS := $(addprefix core-,$(shell seq 1 $(CORE_SHARDS)))
 RUN     = cd $(ROOT)/tb && python3 run.py

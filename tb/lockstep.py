@@ -30,7 +30,7 @@ def pack_units(e):
     counts = sum(ln.m[i][j] << 8 * (4 * i + j) for i in range(4) for j in range(4)) << 48 | sum(n << 8 * i for i, n in enumerate(ln.q))
     counts = counts << 24 | ln.read(ROLES) << 16 | sum(b << i for i, b in enumerate(ln.diff)) << 10 | sum(b << i for i, b in enumerate(ln.same)) << 4
     race = 0
-    for value, width in ((e.race.on, 1), (e.race.auto, 1), (e.race.locked, 1), (e.race.leader, 1), (e.race.learning, 1), (e.race.flip, 1), (e.race.tried[1], 1), (e.race.tried[0], 1),
+    for value, width in ((e.race.solo, 1), (e.race.on, 1), (e.race.auto, 1), (e.race.locked, 1), (e.race.leader, 1), (e.race.learning, 1), (e.race.flip, 1), (e.race.tried[1], 1), (e.race.tried[0], 1),
                      *((getattr(e.race.lane[t], name), width) for name, width in (("slot", 3), ("score", 4), ("miss", 2), ("idle", 8), ("drain", 1)) for t in (1, 0))):
         race = race << width | int(value)
     race = race << 6 | e.race.begun[1] << 5 | e.race.begun[0] << 4 | e.race.first[1] << 2 | e.race.first[0]
@@ -44,7 +44,12 @@ def pack_units(e):
         for name, width in (("wp", 5), ("cp", 5), ("rp", 5), ("ts", 16), ("want", 1), ("first", 1), ("lost", 1), ("merged", 1), ("errs", 1), ("cut", 1)):
             rings = rings << width | int(getattr(n, name))
     words = sum(w << 16 * (4 * s + i) for s, slot in enumerate(e.rules.slots) for i, w in enumerate(slot))
-    return [t.pll_n << 33 | t.pll_d << 17 | t.pll_acc << 1 | t.pll_tick for t in th] + [v, counts, e.hunter.read(CRCS), e.hunter.read(HUNT), race, stream, rings, words]
+    b = e.race.bridge
+    bridge = 0
+    for v5 in (b.wp, b.cp, b.vp, b.rp):
+        bridge = bridge << 5 | v5
+    bridge = bridge << 18 | b.cut << 17 | b.hole << 16 | sum(v << i for i, v in enumerate(b.last))
+    return [t.pll_n << 33 | t.pll_d << 17 | t.pll_acc << 1 | t.pll_tick for t in th] + [v, counts, e.hunter.read(CRCS), e.hunter.read(HUNT), race, stream, rings, words, bridge]
 
 
 def unpack(v, fields=FIELDS):
@@ -60,7 +65,7 @@ class Lockstep:
         self.emu = Emu()
         self.dbg = [dut.g_thr[t].u_thread.dbg for t in range(N_THREADS)]
         self.units = [dut.g_thr[t].dbg for t in range(N_THREADS)] + [dut.u_learner.dbg, dut.u_learner.dbg_counts, dut.crcs, dut.hunt_q, dut.u_race.dbg,
-                                                                    dut.u_stream.dbg, dut.u_stream.dbg_rings, dut.u_dict.mem]
+                                                                    dut.u_stream.dbg, dut.u_stream.dbg_rings, dut.u_dict.mem, dut.u_bridge.dbg]
         self.ui = self.uio = 0
         self.compared = 0
         self._idle()
@@ -107,7 +112,7 @@ class Lockstep:
         want = pack_units(e)
         got = [int(s.value) for s in self.units]
         if got != want:
-            names = ("time base 0", "time base 1", "learner", "matrix", "CRC hypotheses", "hunt", "race", "data objects", "rings", "rules")
+            names = ("time base 0", "time base 1", "learner", "matrix", "CRC hypotheses", "hunt", "race", "data objects", "rings", "rules", "bridge")
             diff = {n: f"rtl {g:#x}, model {w:#x}" for n, g, w in zip(names, got, want) if g != w}
             if got[2] != want[2]:
                 g, w = (unpack(v[2], Learner.FIELDS) for v in (got, want))
@@ -175,7 +180,7 @@ def program(rng, depth):
         words[a:a + 3] = [0xC9000000 | rng.randrange(1, 9), 0xC9010000 | rng.randrange(1, 90), 0x81700000 | 1 << 13 | rng.getrandbits(13)]
     for a in rng.sample(range(2, 14), 3):                     # each signal register now and then, early enough to be reached
         put = rng.random() < .4
-        number = rng.choice((1, 2, 7, 10, 11, 16, 17, 18, 19) if put else (*range(12), *range(16, 27)))
+        number = rng.choice((1, 2, 7, 10, 11, 12, 12, 16, 17, 18, 19) if put else (*range(14), *range(16, 30)))
         words[a] = 0xC0000000 | put << 27 | (number >> 4) << 25 | (rng.getrandbits(1) << 24 if put else rng.randrange(5) << 20) | (number & 15) << 16 | rng.getrandbits(16)
     if rng.random() < 0.5:                                    # a CRC register that is not 0
         words[1] = 0x81800000 | rng.getrandbits(16)
@@ -216,9 +221,9 @@ def word(rng):
     if r < 0.88:                                              # signal units: mostly their registers, and fractions that give many ticks
         w = 0xC0000000 | w & 0x0FFFFFFF
         if rng.random() < 0.9:
-            put, number = w >> 27 & 1, rng.randrange(12) if rng.random() < 0.7 else rng.randrange(16, 27)
+            put, number = w >> 27 & 1, rng.randrange(14) if rng.random() < 0.7 else rng.randrange(16, 30)
             if put:
-                number = rng.choice((0, 1, 2, 7, 10, 11, 16, 17, 18, 19) if rng.random() < 0.97 else (9,))      # a race starts the threads again and again
+                number = rng.choice((0, 1, 2, 7, 10, 11, 12, 16, 17, 18, 19) if rng.random() < 0.97 else (9,))      # a race starts the threads again and again
             w = w & ~(1 << 25 | 15 << 16) | (number & 15) << 16 | (number >> 4) << 25
         if rng.random() < 0.7 and w >> 16 & 15 < 2 and not w >> 25 & 1:
             w = w & ~0xFFFF | rng.randrange(1, 40)
@@ -228,7 +233,7 @@ def word(rng):
     if r < 0.94:                                              # FIFO
         w = 0xA0000000 | w & 0x0FFFFFFF
         return w | 1 << 26 if rng.random() < 0.7 else w       # more that do not block: a FIFO can be empty or full for long
-    if r < 0.99:                                             # control
+    if r < 0.985:                                            # control
         w = 0xB0000000 | w & 0x0FFFFFFF
         if rng.random() < 0.9:
             w &= ~(1 << 5)                                    # rarely halt

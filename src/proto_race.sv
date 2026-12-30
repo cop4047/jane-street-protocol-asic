@@ -7,6 +7,7 @@
 // * The race goes on behind a leader: the other lane tries its slots on the same signal and takes over when it is ahead.
 // * The watchdog: a bad word costs the leader 8 of at most 15 points, and the lead if it does not have them; so do 64 edges on ui[3:0] without anything from it,
 //   or 256 behind 14 bytes without a report, so that neither a long frame nor one without an end is taken for something else.
+// * With a bridge only lane 0 receives.  Thread 1 sends what it has received (thread_bridge.sv), by the rules of any slot it likes, and is never started again.
 // * If both lanes have tried all of their slots, the learner measures the signal and its verdict becomes slot 7.
 `default_nettype none
 
@@ -16,9 +17,10 @@ module proto_race (
     input  wire  [1:0]       run,           // the race ends when one of the threads is stopped
     input  wire              edg,           // one of ui[3:0] has changed
     input  wire  [1:0]       we,            // a thread writes to `race`
-    input  wire  [1:0][15:0] d,             // 0 good, 1 good and the CRC fits, 2 bad, 3 on, 4 off, 5 take slot 10:8, 6 with the learner
+    input  wire  [1:0][15:0] d,             // 0 good, 1 good and the CRC fits, 2 bad, 3 on, 4 off, 5 take slot 10:8, 6 with the learner, 7 with a bridge
     output logic [1:0][15:0] q,             // 0 on, 1 there is a leader, 2 it is this lane, 6:4 slot, 11:8 score
     output logic             on,
+    output logic             solo,          // lane 0 receives, thread 1 sends
     output logic             off,           // this is the last clock of the race
     output logic [1:0][2:0]  slot,
     output logic             leader,        // the last one, if there is none now
@@ -39,6 +41,7 @@ module proto_race (
     output logic [1:0]       good,          // also if there is nothing that could be good
     output logic [1:0]       works,         // good, and there are bytes
     output logic [1:0][1:0]  strip,         // so many of them are the CRC
+    output logic [1:0][1:0]  crc_len,       // the same if none was lost
     output logic [1:0]       win,           // the lane becomes the leader
     output logic [1:0]       trip,          // the lane loses the lead
     output logic [1:0]       clear,         // the lane begins with other rules
@@ -64,16 +67,19 @@ module proto_race (
 
     assign off = (|we && ((we[0] && d[0][4]) || (we[1] && d[1][4]))) || (run != 2'b11);
     wire   start = !off && ((we[0] && d[0][3]) || (we[1] && d[1][3]));
+    wire   alone = (we[0] && d[0][3] && d[0][7]) || (we[1] && d[1][3] && d[1][7]);
 
     for (genvar l = 0; l < 2; l++) begin : g_lane
         localparam int O = 1 - l;
+        wire   sends    = solo && (l == 1);                         // not a receiver
         // ---------------------------------------------------------------- reports
-        assign bad[l]   = we[l] && d[l][2];
-        assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2];
+        assign bad[l]   = we[l] && d[l][2] && !sends;
+        assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2] && !sends;
         wire   proof    = d[l][1] && has_crc[l];
         assign proven[l] = clocked[l] || has_crc[l];                // whole words up to the end of a frame say more than a stop bit, too
         wire   sure     = proof || clocked[l];
         assign strip[l] = !proof ? 2'd0 : crc_id[l] == 2'd1 ? {1'b0, !cut[l]} : crc_id[l] == 2'd3 ? {!cut[l], cut[l]} : 2'd0;     // only a CRC of whole bytes; if the end is lost, the first half may be there
+        assign crc_len[l] = !proof ? 2'd0 : crc_id[l] == 2'd1 ? 2'd1 : crc_id[l] == 2'd3 ? 2'd2 : 2'd0;
         assign works[l] = good[l] && (level[l] > {3'd0, strip[l]});
         wire   full     = (level[l] >= 5'd14) || cut[l];            // a frame that is longer than the buffer, or one that never ends
         wire   alive    = works[l] || bad[l] || (good[l] && cut[l]) || (push[l] && !full);     // the words of a lost object were good, too
@@ -84,7 +90,7 @@ module proto_race (
         // ---------------------------------------------------------------- decisions
         assign lead[l]   = locked && (leader == 1'(l));
         assign enough[l] = ((score[l] >= AHEAD) && ({1'b0, score[l]} >= {1'b0, score[O]} + 5'd4)) || ((&score[l]) && proven[l] && !proven[O]);
-        assign out[l]    = on && !lead[l] && !drain[l] && ((bad[l] && (&miss[l])) || expire);
+        assign out[l]    = on && !sends && !lead[l] && !drain[l] && ((bad[l] && (&miss[l])) || expire);
         assign trip[l]   = lead[l] && ((bad[l] && score[l] < AHEAD) || expire || win[O]);
         assign kill[l]   = !off && (out[l] || trip[l] || drain[l] || (install && l == 1));
         assign clear[l]  = out[l] || drained[l] || (install && l == 1);
@@ -115,10 +121,11 @@ module proto_race (
                     end
                 end
                 if (!on) begin
-                    if (start)                 slot[l] <= {nxt[l], 1'(l)};
+                    if (start && !(alone && l == 1)) slot[l] <= {nxt[l], 1'(l)};
                     else if (we[l] && d[l][5]) slot[l] <= d[l][10:8];
                 end else if (!off) begin
                     if (install && l == 1)            slot[l] <= 3'd7;
+                    else if (sends && we[l] && d[l][5]) slot[l] <= d[l][10:8];
                     else if (out[l] || drained[l])    slot[l] <= {nxt[l], 1'(l)};
                 end
 
@@ -140,7 +147,7 @@ module proto_race (
     // Ahead by 4, or as good as it can be while nobody leads: if two sets of rules are equally right, there must be a decision, too.
     // (A lane whose rules fail in this clock is either bad or stale.)
     wire win0 = !lead[0] && !bad[0] && !stale[0] && (enough[0] || (!locked && (&score[0]) && !enough[1]));
-    wire win1 = !lead[1] && !bad[1] && !stale[1] && (enough[1] || (!locked && (&score[1]) && !win0));
+    wire win1 = !solo && !lead[1] && !bad[1] && !stale[1] && (enough[1] || (!locked && (&score[1]) && !win0));
     assign win = {win1, win0};
 
     // ------------------------------------------------------------------ the learner is asked when no lane has anything left to try
@@ -148,10 +155,11 @@ module proto_race (
     assign install = learning && !off && ln_done && ln_ok && !locked && !(|win) && !drain[1];
 
     always_ff @(posedge clk or negedge rst_n)
-        if (!rst_n) {on, auto, locked, leader, learning, flip, done} <= '0;
+        if (!rst_n) {on, solo, auto, locked, leader, learning, flip, done} <= '0;
         else if (off || !on) begin
             on   <= start;
-            auto <= start && ((we[0] && d[0][3] && d[0][6]) || (we[1] && d[1][3] && d[1][6]));
+            solo <= start && alone;
+            auto <= start && !alone && ((we[0] && d[0][3] && d[0][6]) || (we[1] && d[1][3] && d[1][6]));
             {locked, leader, learning, flip, done} <= '0;
         end else begin
             locked <= (|win) || (locked && !(|trip));
@@ -161,10 +169,10 @@ module proto_race (
             done     <= ln_arm || install || locked || (|win) ? 2'b00 : done | (out & wrap);
         end
 
-    wire _unused = &{1'b0, d[0][15:11], d[1][15:11], d[0][7], d[1][7]};
+    wire _unused = &{1'b0, d[0][15:11], d[1][15:11]};
 `ifndef SYNTHESIS
     // everything that the tests compare with the model, in the order of pack_units() in tb/lockstep.py
-    wire [49:0] dbg = {on, auto, locked, leader, learning, flip, done, slot, score, miss, idle, drain, begun, first};
+    wire [50:0] dbg = {solo, on, auto, locked, leader, learning, flip, done, slot, score, miss, idle, drain, begun, first};
     wire        unused_dbg = &{1'b0, dbg};
 `endif
 endmodule

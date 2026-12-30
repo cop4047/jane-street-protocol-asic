@@ -1,4 +1,4 @@
-# Pin-protocol processor: instruction set, version 3
+# Pin-protocol processor: instruction set, version 4
 
 Two independent threads each execute one 32-bit instruction per clock. An instruction waits for an event and then, in the
 clock in which the event is seen, does all of its work at once: drive up to two pins, shift a bit out, shift a bit in, update the
@@ -18,6 +18,7 @@ CRC, count a loop and branch. One protocol bit therefore costs one or two instru
 | Line codes work inside `out` and `in`, chosen by `cfg` | A 10BASE-T bit has 6 clocks: no time to compute half bits in software. The programs count bits and never see a stuffed one | 8 flip-flops per thread; an instruction can take a second pass, which is one more input of the next address |
 | Unknown signals are measured by circuits beside the threads, not by programs | All pins at once and every clock, while both threads go on with their work | About 580 flip-flops, 0.07 mm² (section 6) |
 | A thread that gets other rules starts again from the top | The hardware needs no list of what a program could be waiting for, and nothing old is left in a register | A program that races has to read its rules first (section 7) |
+| Words go from one thread to the other through a FIFO, not through the host | A protocol comes in and another one goes out without anybody else, and an object crosses whole or not at all | 182 flip-flops, 0.016 mm² (section 8) |
 | Pins named in the instruction, except the receive pin | Programs read like a waveform; two pins change in the same clock | 8 instruction bits for the output pins |
 
 State in flip-flops, counted from the definitions below (64 instructions per thread, FIFOs of 8 bytes). This is arithmetic, not a
@@ -34,10 +35,11 @@ synthesis result:
 | Learner 354, and its time base 17 | 371 |
 | CRC hunter 109, and its source 2 | 111 |
 | Rule dictionary, 8 × 4 × 16 | 512 |
-| Race 50; data objects 422, of which 256 are the buffers of the two lanes | 472 |
-| **Total** | **6472** |
+| Race 51; data objects 422, of which 256 are the buffers of the two lanes | 473 |
+| Bridge: 16 words of 9 bits, marks 16, pointers 20, 2 | 182 |
+| **Total** | **6655** |
 
-The program store is 63 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
+The program store is 62 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
 grow to 256 instructions without a change to the encoding.
 
 ## 2. Programmer's view
@@ -223,7 +225,7 @@ ones over the width of the polynomial. If both of a pair are set, `thalf` and `c
 
 ### Signal units (31:28 = 1100)
 
-`sget rd, sig` and `sput sig, reg` or `sput sig, imm16`: sections 6 and 7.
+`sget rd, sig` and `sput sig, reg` or `sput sig, imm16`: sections 6 to 8.
 
 31:28 = 1101 to 1111 are reserved. Bits shown as 0 are ignored by the hardware.
 
@@ -274,7 +276,7 @@ late:   halt
 * Event clauses: `wait …`, `lo` `hi` `z` `tgl` `out` `outod` `outdiff` with a pin, `in`, and one of `djnz L`, `jmp L`, `jtick L`. At most two pin operations; one of them must be
   `lo`, `hi` or `z`. `nop` does nothing for a clock.
 * Control clauses combine with each other and with a wait: `wait fall ui0 | thalf | crc1`.
-* `sget r, sig` and `sput sig, r` or `sput sig, expr`; the names of the signal registers and their constants are in sections 6 and 7.
+* `sget r, sig` and `sput sig, r` or `sput sig, expr`; the names of the signal registers and their constants are in sections 6 to 8.
 * `djnz L` counts `x` in an event instruction; `djnz r, L` is the branch instruction.
 * A subroutine is called with `mov y, back` and `jmp send`, and returns with `mov pc, y`.
 * `.equ NAME expr`, `.thread 0|1`, `.thread both` (the same instructions for both threads), `.word expr`.
@@ -307,7 +309,7 @@ and belong to both threads. A program reads and writes them with
 | | | read | 3:0 best hypothesis, 4 there is one, 5 it is the only one, 11:8 frames judged, up to 15 |
 | 8 | `crcs` | read | one bit per hypothesis that fits all frames so far |
 
-Registers 9 to 11 and 16 to 26 are in section 7. Other numbers read as 0, and a write to them or to a register that only reads does nothing. If both threads write `learn`, or `hunt`, in the same clock, thread 0 wins. The learner and the hunter are cleared
+Registers 9 to 11 and 16 to 26 are in section 7, 12, 13 and 27 to 29 in section 8. Other numbers read as 0, and a write to them or to a register that only reads does nothing. If both threads write `learn`, or `hunt`, in the same clock, thread 0 wins. The learner and the hunter are cleared
 by `rst_n` only, a time base also while its thread is stopped.
 
 ### Rational time base
@@ -381,7 +383,7 @@ the receiver and `examples/rules.s` fills the dictionary.
 
 | No. | Name | | Content |
 |---:|---|---|---|
-| 9 | `race` | write | bit 0 `RACE_GOOD` the bytes since the last report are good; 1 `RACE_PROOF` and their CRC fits; 2 `RACE_BAD` they are not, which counts more than 0 and 1; 3 `RACE_ON`; 4 `RACE_OFF`; 5 `RACE_SLOT` use slot 10:8, only outside of a race; 6 `RACE_AUTO`, together with `RACE_ON`: ask the learner, too |
+| 9 | `race` | write | bit 0 `RACE_GOOD` the bytes since the last report are good; 1 `RACE_PROOF` and their CRC fits; 2 `RACE_BAD` they are not, which counts more than 0 and 1; 3 `RACE_ON`; 4 `RACE_OFF`; 5 `RACE_SLOT` use slot 10:8, only outside of a race; 6 `RACE_AUTO`, together with `RACE_ON`: ask the learner, too; 7 `RACE_BRIDGE`, together with `RACE_ON`: section 8 |
 | | | read | 0 on, 1 there is a leader, 2 it is this thread, 6:4 slot, 11:8 score |
 | 10 | `do` | write | a byte that this thread has received, 7:0 |
 | 11 | `baud` | write | speed of the data objects, clocks per bit − 1; 19 after a reset, 3 Mbaud. Ignored during a race |
@@ -390,6 +392,7 @@ the receiver and `examples/rules.s` fills the dictionary.
 | 21–23 | `r_poly`, `r_init`, `r_left` | read | CRC: `polyl`, `crcl` before a frame and behind a good one |
 | 24, 25 | `r_len`, `r_shift` | read | bits per word; how far a word has to be shifted down in `isr` |
 | 26 | `r_n` | read | *n* alone, for `pll_n` |
+| 27–29 | `t_cfg`, `t_shift`, `t_crc` | read | the same for a sender, section 8 |
 
 ### Rules
 
@@ -439,3 +442,36 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
   its object. Bit 3 tells of both.
 * A frame has 9 bytes besides its payload. Its contents are fixed when SLOT begins; objects that arrive later go together into the next one.
 * If the race ends, a frame that is being sent breaks off. The parser finds the next one.
+
+## 8. The bridge between the threads
+
+A FIFO of 16 words from thread 0 to thread 1. With it one thread receives a protocol, the other one sends another, and no host is needed: `examples/bridge.s` translates from any even slot of the dictionary to any slot,
+`examples/inline_stamp_relay.s` changes frames while they pass.
+
+| No. | Name | | Content |
+|---:|---|---|---|
+| 12 | `bridge` | thread 0, write | one word: 7:0 byte, 8 `BRIDGE_LAST` last one of its object. Ignored during a race |
+| | | thread 0, read | how many words are in it, 0 to 16 |
+| | | thread 1, read | **takes** the next word: 15 there is one, 14 something is missing in front of it, 8 last one of its object, 7:0 byte. 0 if there is none |
+| | | thread 1, write | nothing |
+| 13 | `now` | read | microseconds at 60 MHz, modulo 2^16, the clock of the data objects |
+| 27 | `t_cfg` | read | what `cfg` has to be to send by the rules of this thread: `DPLL`; the line code; `CRC_TX` if there is a CRC, and `CRCINV` if it is sent inverted; `TXMSB`. Bit 5: the rules are clocked |
+| 28 | `t_shift` | read | how far a word has to be shifted up in `osr`: 16 minus its length if the highest bit goes first, else 0 |
+| 29 | `t_crc` | read | bits of the CRC, 0 if there is none |
+
+* Thread 1 can take a word in the clock after thread 0 has written it. Stopping either thread empties the bridge, a clock later.
+* A word that finds the bridge full is lost, also if one is taken in the same clock. The next one that has room has bit 14 set. So a program that checks bit 14 never takes two halves for a whole. Look at the level first if a word must not be lost.
+
+### A race with a bridge
+
+`RACE_ON | RACE_BRIDGE` begins a race in which **only thread 0 receives**. It runs `race.s` as before, with all the even slots, the watchdog and the restarts, and its data objects leave on `uo6` as before. Thread 1 sends.
+
+* What thread 0 receives (`do`) also goes into the bridge. **An object crosses as a whole or not at all**: a good report takes its CRC of 8 or 16 bits off and marks its last byte, a bad one takes the object back. What was found good waits until the slot leads, and is thrown away if the slot fails before that.
+* An object that has no room is lost as a whole, so it can have up to 16 bytes, with its CRC. The word behind anything that did not cross has bit 14.
+* After a win thread 1 sees all the good objects that are still in the bridge. The leader's later ones are seen in the clock after their report.
+* When the signal changes its protocol, thread 0 loses the lead and hunts through the even slots. What thread 1 has not taken yet stays, if it was sent under rules that led.
+* Thread 1 is never restarted. Its reports, `do` and `RACE_AUTO` do nothing. It can write `RACE_SLOT | n << 8` at any time, also in the clock of `RACE_ON`, to send by another slot, odd or even: `t_cfg` and the others follow in the next clock. A program should do so between two objects.
+* Thread 1 sees the plain pins, not those of the roles.
+* **Its outputs go by role instead.** `uo3` to `uo0` follow the pins of its slot, as `ui3` to `ui0` do for a receiver: the program drives data on `uo0`, a clock on `uo1`, a frame signal on `uo2`. The inversions of the rule are applied. A second data pin repeats the first one, or is
+  its inverse if the rule is differential. A pin without a role is 0. The change of a slot moves them at once, one clock before the program can.
+* It ends as any race does. Then `uo3` to `uo0` are plain pins again.

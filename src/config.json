@@ -12,6 +12,7 @@
     "dir::rule_dict.sv",
     "dir::proto_race.sv",
     "dir::do_stream.sv",
+    "dir::thread_bridge.sv",
     "dir::proto_fifo.sv",
     "dir::proto_host_spi.sv",
     "dir::proto_sync2.sv",

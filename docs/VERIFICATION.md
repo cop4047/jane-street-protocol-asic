@@ -8,8 +8,8 @@ and the RTL on purpose.
 | Command (in `tb/`) | Compares | With |
 |---|---|---|
 | `make core` | `proto_core` with random and directed programs | `model/emu_model.py`: all registers of both threads, pins, enables, flags and FIFO levels, in every clock |
-| `make units` | time base, learner, CRC hunter, dictionary, race and data objects in `proto_core` | the same; the signals and CRCs are made without the model |
-| `make protocols` | the programs of `examples/` on `proto_core`, 125 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
+| `make units` | time base, learner, CRC hunter, dictionary, race, bridge and data objects in `proto_core` | the same; the signals and CRCs are made without the model |
+| `make protocols` | the programs of `examples/` on `proto_core`, 165 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
@@ -116,6 +116,31 @@ data has to be admitted by flag 3. Some also limit how many words may be lost be
 
 Not changed, but written down in docs/ISA.md or docs/FIRMWARE.md: slot 7 belongs to the learner, the watchdog counts the edges of all four pins, and a CRC in rules other than Manchester is not checked by `race.s`.
 
+## The bridge and the new programs
+
+`Bridge` in `board.py` puts a device on the pins that speaks by one rule, and a `Listener` on `uo3` to `uo0` that knows only the other rule and checks the length of every symbol, setup times and pauses. What it hears has to be the
+tail of what the device has said, without a hole, and after that nothing. In "both sides change while it runs" the device goes from a UART to a clocked link to Manchester, and the host moves the other side from a clocked link to
+Manchester with another CRC to a differential UART in the middle of it. Other scenarios change it inside a byte and inside a stop bit, to empty slots, and from a line of 3 kbaud to one of 3.4 Mbaud. No program is loaded and no thread is stopped. All of it runs on the RTL in lockstep.
+
+* `test_bridge_soak` lets thread 0 say anything about anything and steers to 20 events: no room, a good object with a lost byte, a win with words that wait, other rules while words wait, and so on.
+* `test_bridge_between_two_programs` checks without the model that every hole is announced by the word behind it.
+* `test_bridge_corners` has what the second reviewer asked for, below.
+* CAN has a node that sends, arbitrates, acknowledges and resynchronises; JTAG a TAP and a controller written from the state diagram of the standard; PS/2 a keyboard that stops after any bit, with the clock high or low; the
+  relay two neighbours that check the time in a frame against its arrival. They are on the random boards, too.
+
+**What `make mutate` has found.** These programs were changed instruction by instruction while the devices were written. The first run let 21 of 45 changes of the JTAG controller pass, because the device never compared TMS and TDI
+with what the host had asked for. In PS/2 it showed five instructions that did nothing, and that no test had ever stopped the clock in the middle of a byte. The missing test then found a bug: the first edge of a late device was lost if
+it came in the one clock in which the program counted a millisecond.
+
+**What the devices have found.** The relay lost the first bit of a frame at its fastest clock. The acknowledgement of CAN came 21 clocks late, too late for 1 Mbit/s on a long cable; it is 4 now.
+
+**What the second reviewer has found.** In the RTL no bug. In the programs, all of them confirmed and fixed: the CAN receiver took any level for the stuffed bit behind a CRC, and the sender could begin a quarter of a bit before the
+end of the pause; the TAP updated its registers at the rising edge of TCK and not at the falling one; after an overflow the relay could begin in the middle of a frame. A second round looked at the repairs and found three more: a PS/2 device that stopped with both lines low
+spoiled its next byte, one that held the clock low for a millisecond made the host drop the start bit, which was new, and a change of the slot could cut off the stop bit of a UART. A third round found one that the author had just made: `make mutate` said that a `tstart` in `bridge.s` did nothing, so it was taken out, but
+without it the first byte behind a change from a slow line to a fast one is garbage. No test had such a pair of rates. Now one has, and the instruction is back. The round also said that no test sends words of other than 8 bits, or a CRC of 5 or 15 bits. The scenario for that found
+another bug at once: the sync header was shifted by the length of a word and lost its first bits. The random boards draw the word length, the bit order, the inversion and the CRC of the other side now. In the first round it also named four changes of the RTL that no test would notice, among them
+a race that ends while an object without room is on its way, after which the bridge would have stayed closed for good. `test_bridge_corners` goes to each of these places and fails if one was not reached.
+
 ## Random host traffic
 
 `test_host_link` sends random transactions through the SPI pins: every command, also undefined ones, with up to 258 data bytes, at SCK from clk / 50 to the documented limits and in any phase to the
@@ -169,5 +194,6 @@ Now the scenario fails without it.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
 * **No formal proof.** The host link and the FIFO would be small enough for one.
 * **No real devices.** The protocols are checked against models in Python, not against chips, transceivers or analysers.
+* **CAN is not a conforming node.** It has no error frames and no error counters, so it does not leave the bus when it is the one who is wrong.
 * **The race is not proved to be right, only likely.** Two sets of rules can fit the same words, and a UART has nothing but its stop bit. How often the wrong ones lead for a while was measured on random boards, not on recordings of real links.
 * **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units and the race (above), not the rest.

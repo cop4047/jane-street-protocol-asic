@@ -10,12 +10,19 @@ of each file says which bytes the host exchanges with it.
 | `learn.s` | 0 | 19 | `ui0`–`ui3`, listens only | tells the host what is on the pins: clock, data and frame, pairs, symbol length, line code (docs/ISA.md, section 6) |
 | `rules.s` | 0 | 22 | none | fills the rule dictionary with what the host sends (docs/ISA.md, section 7), and sets the speed of `uo6` |
 | `race.s` | 0 and 1 | 63, the same for both | `ui0`–`ui3` listens only, data objects on `uo6` | finds out which of eight rules a UART, a clocked link or Manchester bursts follow, and follows them when they change |
+| `bridge.s` | 1, with `race.s -D BRIDGE=1` in thread 0 | 63 | in `ui0`–`ui3`, out `uo0`–`uo3`, data objects on `uo6` | translates: sends what `race.s` receives by the rules of any other slot, which the host can change while it runs |
+| `inline_stamp_relay.s` | 0 and 1 | 32 + 39 | in `ui0`–`ui2`, out `uo0`–`uo2` | sits in a clocked link: each frame goes on with the time of its arrival and a new CRC, before all of it has arrived |
 | `spi_controller.s` | 0 | 23 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | modes 0–3, frames of 1–255 bytes |
 | `spi_target.s` | 1 | 25 (CPHA 0), 21 (CPHA 1) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | modes 0–3, MISO released while CS# is high |
 | `i2c_controller.s` | 0 | 33 | SDA `uio0`, SCL `uio1` | START, repeated START, STOP, ACK/NACK; waits for a target that stretches SCL |
 | `i2c_target.s` | 1 | 49 | SDA `uio2`, SCL `uio3` | 7-bit address, reads and writes; stretches SCL while the host is not ready |
 | `ethernet.s` | 0 and 1 | 44 + 29 | TX pair `uo0`, `uo1`, RX `ui0` (from a comparator), DV `uo2` | 10BASE-T frames, full duplex: preamble, FCS, frame gap, end of frame, link pulses |
 | `usb_ls.s` | 0 and 1 | 46 + 61 | DM `uio0`, DP `uio1` | USB low-speed packets, for either end: SYNC, stuffing, CRC5, CRC16, EOP, keep-alive |
+| `can_bus.s` | 0 and 1 | 54 + 64 | TX `uo0`, RX `ui0` (transceiver) | CAN 2.0A and B: data and remote frames, stuffing, CRC-15, arbitration, acknowledgement |
+| `jtag_tap.s` | 0 and 1 | 18 + 56 | controller TCK `uo0`, TMS `uo1`, TDI `uo2`, TDO `ui0`; TAP TCK `ui1`, TMS `ui2`, TDI `ui3`, TDO `uio4` | IEEE 1149.1, both ends; the TAP has all 16 states, IDCODE, BYPASS and a register that ends at the host |
+| `ps2_host.s` | 0 | 63 | CLK `uio0`, DATA `uio1` | host for a keyboard or mouse: receives with parity and timeouts, sends commands and checks their acknowledgement |
+
+Eight families of protocols, then: UART, SPI, I2C, Ethernet, USB, CAN, JTAG and PS/2.
 
 A controller and a target of the same bus fit into the chip together, because they are written for different threads and pins.
 
@@ -41,6 +48,23 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | after a change, some words of the new signal can still come out under the old rules, up to 11 from a UART on the random boards | Until a bad one finds less than 8 points. A CRC does not let them through; clocked rules only look for whole words |
 | | `ui0`–`ui3` carry one link | Edges of an unrelated signal would run down the watchdog |
 | | with `RACE_AUTO` slot 7 belongs to the learner | Give it only a DO_ID, for signals that nobody has described |
+| Bridge, `bridge.s` | it receives by the even slots only, within the limits of `race.s` | Thread 1 sends, so there is one receiver; it needs longer to find the right rules than two do |
+| | what comes before the rules of the device lead waits, as far as it fits into the 16 words. In the tests nothing of a UART was lost that begins after the chip, and up to 5 frames of 1 to 6 bytes of the others | Nothing crosses that could be wrong |
+| | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
+| | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole |
+| | behind Manchester, a change to a UART or a clocked link puts the data line for one clock (17 ns) to the level of a 0 before it goes to rest | The change moves the pins at once, the program sets their levels in the next clock |
+| | Manchester goes out with a CRC, UART and clocked links without, whatever their rules say | As `race.s` receives them |
+| Relay | clock in up to 4 MHz (found: 5 MHz), the clock out has to be faster; between two frames time for two more bytes | 8 instructions between two bytes. With less time frames are lost as a whole, or leave with a wrong CRC |
+| | a frame leaves some three bytes after it has come | The last two could be the CRC, which must not go on |
+| | a frame that came damaged goes out with a CRC that is wrong in every bit | Its beginning has left before anybody could know |
+| CAN | 1 Mbit/s with 300 ns from one node to the other, whose clock is 0.8 % off | It samples at 3/4 of a bit when it sends, in the middle when it receives. Its acknowledgement begins 4 clocks behind the edge of the slot, 3 of them for the synchroniser |
+| | no error frames, no error counters, no retry: it says what has happened | The receiver fills its 64 instructions. A node that must be able to stop others, or itself, needs more |
+| | the host has 8 bits of time for the next byte of a frame, and to fetch two bytes of the report | Else the frame is broken, and the other nodes see an error |
+| JTAG controller | TCK up to 4 MHz; TDO 2 clocks after the falling edge at 4 MHz, or half a period minus 5 | Synchroniser |
+| JTAG TAP | TCK up to clk / 24 = 2.5 MHz (found: 3.75 MHz) | The longest way is that of the 32 bits of IDCODE |
+| | TMS and TDI have to stay until the falling edge | It looks at them up to 10 clocks behind the rising one |
+| PS/2 | clock of the device 10 to 16.7 kHz, as the specification says | |
+| | a clock without a start bit is ignored, and a byte that stops in the middle is dropped within 1 ms, or reported if the host was sending | |
 | SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
 | | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
 | SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |
@@ -64,7 +88,7 @@ can compare. The host gets a thread out of any wait by stopping and starting it;
 
 ## Tests
 
-`tb/board.py` has the devices on the other end of the wires: UART, SPI and I2C controllers and targets, an Ethernet station and a USB port with an unrelated bit rate, delays, pauses, glitches, transfers that are broken off,
+`tb/board.py` has the devices on the other end of the wires: UART, SPI and I2C controllers and targets, an Ethernet station, a USB port, a CAN node, a JTAG controller and TAP and a PS/2 keyboard with an unrelated bit rate, delays, pauses, glitches, transfers that are broken off,
 traffic for others, slow edges and stretching. They are written from the protocols and check the timing on the wires, I2C against the minimum times of the I2C-bus
 specification for 100 kHz, 400 kHz and 1 MHz.
 

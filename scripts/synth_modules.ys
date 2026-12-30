@@ -2,7 +2,7 @@
 # Logic is not shared or simplified across modules here, so the sum differs a little from the area of the flat netlist.
 # Run by scripts/area_report.py; writes build/modules.json.
 read_liberty -lib build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib
-read_verilog -sv -DSYNTHESIS src/proto_sync2.sv src/proto_rst_sync.sv src/proto_fifo.sv src/proto_imem.sv src/proto_dpll.sv src/proto_learner.sv src/crc_hunter.sv src/rule_dict.sv src/proto_race.sv src/do_stream.sv src/proto_thread.sv src/proto_core.sv src/proto_host_spi.sv src/tt_um_cop4047_proto_emu.v
+read_verilog -sv -DSYNTHESIS src/proto_sync2.sv src/proto_rst_sync.sv src/proto_fifo.sv src/proto_imem.sv src/proto_dpll.sv src/proto_learner.sv src/crc_hunter.sv src/rule_dict.sv src/proto_race.sv src/do_stream.sv src/thread_bridge.sv src/proto_thread.sv src/proto_core.sv src/proto_host_spi.sv src/tt_um_cop4047_proto_emu.v
 hierarchy -check -top tt_um_cop4047_proto_emu
 synth -top tt_um_cop4047_proto_emu
 dfflibmap -liberty build/pdk/sg13cmos5l_stdcell_typ_1p20V_25C.lib

@@ -35,6 +35,7 @@ module do_stream (
     output logic [1:0][4:0]  level,
     output logic [1:0]       cut,
     output logic [1:0]       drained,
+    output logic [15:0]      now,           // microseconds at 60 MHz
     // UART
     input  wire              baud_we,
     input  wire  [7:0]       baud_d,        // clocks per bit, less one
@@ -42,7 +43,6 @@ module do_stream (
 );
     // ------------------------------------------------------------------ microseconds
     logic [5:0]  pre;
-    logic [15:0] now;
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) {now, pre} <= '0;
         else if (pre == 6'd59) begin

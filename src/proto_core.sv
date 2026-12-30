@@ -68,18 +68,21 @@ module proto_core #(
     logic [7:0]    t_rx_d   [0:1];
     logic [FAW:0]  t_txl    [0:1], t_rxl   [0:1];
     logic [4:0]    t_sig_r  [0:1];
-    logic [1:0]    t_sig_we, t_bit_we, t_bit_d;
+    logic [1:0]    t_sig_we, t_sig_re, t_bit_we, t_bit_d;
     logic [15:0]   t_sig_d  [0:1];
 
     // registers of the signal units
     localparam logic [4:0] S_PLL_N = 5'd0, S_PLL_D = 5'd1, S_LEARN = 5'd2, S_ROLES = 5'd3, S_UNIT_N = 5'd4, S_UNIT_D = 5'd5, S_PAIRS = 5'd6,
-                           S_HUNT = 5'd7, S_CRCS = 5'd8, S_RACE = 5'd9, S_DO = 5'd10, S_BAUD = 5'd11;      // 16 and more: rule_dict.sv
+                           S_HUNT = 5'd7, S_CRCS = 5'd8, S_RACE = 5'd9, S_DO = 5'd10, S_BAUD = 5'd11, S_BRIDGE = 5'd12,
+                           S_NOW = 5'd13;               // 16 and more: rule_dict.sv
     logic [15:0]   learn_q, pairs, unit_d, hunt_q, crcs;
     logic [7:0]    roles;
     logic [7:0]    unit_n;
     logic [1:0][15:0] race_q, rule_q;
     logic [1:0][63:0] rule;                 // of the slot of each lane
-    logic          race_on;
+    logic          race_on, solo;           // solo: with a bridge
+    logic [15:0]   now, bridge_q;
+    logic [4:0]    bridge_n;
     logic [1:0]    drain, kill;             // the race holds a thread; it starts it again
 
     for (genvar t = 0; t < 2; t++) begin : g_thr
@@ -98,7 +101,7 @@ module proto_core #(
 
         proto_imem #(.AW(AW)) u_imem (.clk, .we(h_prog_we && sel), .waddr(h_addr), .wdata(h_prog_d), .raddr, .rdata(t_instr[t]));
 
-        // During a race a program sees the pins by their role: ui0 is the data pin, ui1 the clock, ui2 the frame signal, ui3 the other data pin.
+        // During a race a receiver sees the pins by their role: ui0 is the data pin, ui1 the clock, ui2 the frame signal, ui3 the other data pin.
         wire  [3:0]    is_clock, is_data, is_frame;
         for (genvar p = 0; p < 4; p++) begin : g_role
             wire [1:0] role = rule[t][32 + 2*p +: 2];
@@ -112,7 +115,7 @@ module proto_core #(
         always_comb begin
             lvl = in_lvl;
             edg = in_edge;
-            if (race_on) begin
+            if (race_on && !(solo && t == 1)) begin
                 lvl[3:0] = {|(in_lvl[3:0] & more_data), |(in_lvl[3:0] & is_frame), (|(in_lvl[3:0] & is_clock)) ^ rule[t][62], (|(in_lvl[3:0] & first_data)) ^ rule[t][63]};
                 edg[3:0] = {|(in_edge[3:0] & more_data), |(in_edge[3:0] & is_frame), |(in_edge[3:0] & is_clock), |(in_edge[3:0] & first_data)};
             end
@@ -143,6 +146,8 @@ module proto_core #(
                 S_HUNT:   sig_q = hunt_q;
                 S_CRCS:   sig_q = crcs;
                 S_RACE:   sig_q = race_q[t];
+                S_BRIDGE: sig_q = (t == 1) ? bridge_q : {11'd0, bridge_n};
+                S_NOW:    sig_q = now;
                 default:  sig_q = t_sig_r[t][4] ? rule_q[t] : '0;
             endcase
 
@@ -152,7 +157,7 @@ module proto_core #(
             .out_we(t_out_we[t]), .out_d(t_out_d[t]), .oe_we(t_oe_we[t]), .oe_d(t_oe_d[t]),
             .tx_empty, .tx_data(tx_d), .tx_pop, .rx_full, .rx_data(rx_d), .rx_push,
             .flags, .flag_set(t_set[t]), .flag_clr(t_clr[t]),
-            .sig_r(t_sig_r[t]), .sig_we(t_sig_we[t]), .sig_d(t_sig_d[t]), .sig_q, .pll_tick, .pll_load, .pll_half,
+            .sig_r(t_sig_r[t]), .sig_we(t_sig_we[t]), .sig_re(t_sig_re[t]), .sig_d(t_sig_d[t]), .sig_q, .pll_tick, .pll_load, .pll_half,
             .bit_we(t_bit_we[t]), .bit_d(t_bit_d[t]),
             .pc(t_pc[t]), .halted(halted[t]), .illegal(illegal[t]), .rxovf(rxovf[t]), .overrun(overrun[t]));
 
@@ -204,7 +209,7 @@ module proto_core #(
     logic [1:0][3:0]  dict_a;
     logic [1:0][7:0]  do_d, do_id;
     logic [1:0][2:0]  slot;
-    logic [1:0][1:0]  crc_id, mode, strip;
+    logic [1:0][1:0]  crc_id, mode, strip, crc_len;
     logic [1:0]       clocked, has_crc, lead, bad, good, works, win, trip, clear, drained, cut;
     logic [1:0][4:0]  level;
     logic [7:0]       valid;
@@ -230,12 +235,17 @@ module proto_core #(
     rule_dict u_dict (.clk, .rst_n, .slot, .we(dict_we), .a(dict_a), .wd(sig_d), .q(rule_q), .rule, .valid,
                       .install, .flip, .unit_n, .unit_d, .line({learn_q[3:0], roles}));
 
-    proto_race u_race (.clk, .rst_n, .run, .edg(|in_edge[3:0]), .we(race_we), .d(sig_d), .q(race_q), .on(race_on), .off(race_off), .slot, .leader, .lead,
-                       .drain, .kill, .valid, .clocked, .has_crc, .crc_id, .push(do_we), .level, .cut, .drained, .bad, .good, .works, .strip, .win, .trip, .clear,
+    proto_race u_race (.clk, .rst_n, .run, .edg(|in_edge[3:0]), .we(race_we), .d(sig_d), .q(race_q), .on(race_on), .solo, .off(race_off), .slot, .leader, .lead,
+                       .drain, .kill, .valid, .clocked, .has_crc, .crc_id, .push(do_we), .level, .cut, .drained, .bad, .good, .works, .strip, .crc_len, .win, .trip, .clear,
                        .ln_done(learn_q[15]), .ln_ok, .ln_arm, .install, .flip);
 
     do_stream u_stream (.clk, .rst_n, .on(race_on), .off(race_off), .push(do_we), .push_d(do_d), .bad, .good, .works, .strip, .win, .trip, .clear, .lead, .drain,
-                        .leader, .slot, .do_id, .mode, .level, .cut, .drained, .baud_we(|baud_we), .baud_d(do_d[!baud_we[0]]), .tx(do_tx));
+                        .leader, .slot, .do_id, .mode, .level, .cut, .drained, .now, .baud_we(|baud_we), .baud_d(do_d[!baud_we[0]]), .tx(do_tx));
+
+    thread_bridge u_bridge (.clk, .rst_n, .clr(run != 2'b11), .we(t_sig_we[0] && t_sig_r[0] == S_BRIDGE && !race_on), .wd(t_sig_d[0][8:0]),
+                            .on(race_on && solo), .off(race_off), .push(do_we[0]), .good(good[0]), .bad(bad[0]), .crc_len(crc_len[0]),
+                            .lead(lead[0]), .win(win[0]), .trip(trip[0]), .clear(clear[0]), .re(t_sig_re[1] && t_sig_r[1] == S_BRIDGE), .q(bridge_q), .level(bridge_n));
+    wire _unused_bridge = &{1'b0, t_sig_re[0], crc_len[1]};
 
     // ------------------------------------------------------------------ output pins and flags; thread 0 wins a conflict
     wire [15:0] out_we = t_out_we[0] | t_out_we[1];
@@ -253,7 +263,14 @@ module proto_core #(
             flags <= (flags & ~(t_clr[0] | t_clr[1])) | t_set[0] | t_set[1];
         end
 
-    assign uo_out  = {out_q[7], race_on ? do_tx : out_q[6], out_q[5:0]};     // the data objects take uo6 during a race
+    // With a bridge uo3 to uo0 also go by the role that the rules of thread 1 give them, as ui3 to ui0 do for a receiver: it sends data on uo0, its clock on
+    // uo1 and the frame signal on uo2.  The second data pin repeats the first one, or is its inverse.
+    logic [3:0] by_role;
+    for (genvar p = 0; p < 4; p++) begin : g_out
+        assign by_role[p] = g_thr[1].is_clock[p] ? out_q[1] ^ rule[1][62] : g_thr[1].is_frame[p] ? out_q[2]
+                          : g_thr[1].is_data[p] && (out_q[0] ^ rule[1][63] ^ (g_thr[1].more_data[p] && mode[1] == 2'd2));
+    end
+    assign uo_out  = {out_q[7], race_on ? do_tx : out_q[6], out_q[5:4], (race_on && solo) ? by_role : out_q[3:0]};     // the data objects take uo6 during a race
     assign uio_out = out_q[15:8];
     assign uio_oe  = oe_q;
 

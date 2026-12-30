@@ -19,6 +19,7 @@ project:
     - "rule_dict.sv"
     - "proto_race.sv"
     - "do_stream.sv"
+    - "thread_bridge.sv"
     - "proto_fifo.sv"
     - "proto_host_spi.sv"
     - "proto_sync2.sv"

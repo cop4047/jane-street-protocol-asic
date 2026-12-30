@@ -29,12 +29,12 @@ CTL = {"tstart": 1 << 0, "thalf": 1 << 1, "crc0": 1 << 2, "crc1": 1 << 3, "clrer
 SETF_SHIFT, CLRF_SHIFT = 8, 12
 
 # registers of the signal units, for sget and sput
-SIGS = {name: i for i, name in enumerate(["pll_n", "pll_d", "learn", "roles", "unit_n", "unit_d", "pairs", "hunt", "crcs", "race", "do", "baud"])}
-SIGS.update({name: 16 + i for i, name in enumerate(["rule_d", "rule_n", "rule_line", "rule_frame", "r_cfg", "r_poly", "r_init", "r_left", "r_len", "r_shift", "r_n"])})
+SIGS = {name: i for i, name in enumerate(["pll_n", "pll_d", "learn", "roles", "unit_n", "unit_d", "pairs", "hunt", "crcs", "race", "do", "baud", "bridge", "now"])}
+SIGS.update({name: 16 + i for i, name in enumerate(["rule_d", "rule_n", "rule_line", "rule_frame", "r_cfg", "r_poly", "r_init", "r_left", "r_len", "r_shift", "r_n", "t_cfg", "t_shift", "t_crc"])})
 SIG_NAME = {code: name for name, code in SIGS.items()}
-SIG_WRITABLE = {"pll_n", "pll_d", "learn", "hunt", "race", "do", "baud", "rule_d", "rule_n", "rule_line", "rule_frame"}
+SIG_WRITABLE = {"pll_n", "pll_d", "learn", "hunt", "race", "do", "baud", "bridge", "rule_d", "rule_n", "rule_line", "rule_frame"}
 SIG_WRITE_ONLY = {"do", "baud"}
-SIG_BITS = {"RACE_GOOD": 1 << 0, "RACE_PROOF": 1 << 1, "RACE_BAD": 1 << 2, "RACE_ON": 1 << 3, "RACE_OFF": 1 << 4, "RACE_SLOT": 1 << 5, "RACE_AUTO": 1 << 6,
+SIG_BITS = {"RACE_GOOD": 1 << 0, "RACE_PROOF": 1 << 1, "RACE_BAD": 1 << 2, "RACE_ON": 1 << 3, "RACE_OFF": 1 << 4, "RACE_SLOT": 1 << 5, "RACE_AUTO": 1 << 6, "RACE_BRIDGE": 1 << 7, "BRIDGE_LAST": 1 << 8,
             "LEARN_ARM": 1 << 0, "LEARN_STOP": 1 << 1, "HUNT_START": 1 << 0, "HUNT_END": 1 << 1, "HUNT_ARM": 1 << 2, "HUNT_T1": 1 << 3, "HUNT_ON": 1 << 4}
 
 CFG = {"TXMSB": 1 << 4, "RXMSB": 1 << 5, "CRC_TX": 1 << 6, "CRC_RX": 2 << 6, "TXCRC": 1 << 8, "CRCINV": 1 << 9, "RESYNC": 1 << 10,

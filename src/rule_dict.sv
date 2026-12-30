@@ -67,6 +67,10 @@ module rule_dict (
                 4'd8:    q[l] = {11'd0, len == 4'd0, len};
                 4'd9:    q[l] = msb ? 16'd0 : {12'd0, 4'd0 - len};                  // a word that has come lowest bit first is so far up in isr
                 4'd10:   q[l] = {8'd0, r[23:16]};
+                // the same for a sender: DPLL, line code, CRCINV if the CRC is sent inverted, CRC over sent bits, bit order, and bit 5 if there is a clock
+                4'd11:   q[l] = {3'b001, code, 1'b0, has && r[56], 2'b00, has, r[41:40] == 2'd1, msb, 4'd0};
+                4'd12:   q[l] = msb ? {12'd0, 4'd0 - len} : '0;      // a word whose highest bit goes first has to begin so far up in osr
+                4'd13:   q[l] = !has ? '0 : p == 2'd0 ? 16'd5 : p == 2'd1 ? 16'd8 : p == 2'd2 ? 16'd15 : 16'd16;      // bits of the CRC
                 default: q[l] = '0;
             endcase
     end

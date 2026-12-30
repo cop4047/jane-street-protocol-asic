@@ -13,6 +13,4 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build Tiny Tapeout IHP GDS & Run Precheck
-        uses: TinyTapeout/tt-gds-action@ihp-cmos5l
-        with:
-          pdk: ihp-sg13cmos5l
+        uses: TinyTapeout/tt-gds-action@main

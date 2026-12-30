@@ -36,7 +36,8 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | UART without a bit rate | 9 to 130 clocks per bit (6.6 Mbaud to 460,800 baud) | At 7 clocks the sender leaves gaps between its bytes. Slower lines than this work in single tests, but the measured rate can be 1.3 % off |
 | | the first 50 bytes or so are lost, and so is everything until the line has been high for 11 bits | It learns from about 180 edges, then it has to find a start bit |
 | | after a change of the rate it learns again when a stop bit is low | At a rate that happens to give correct stop bits, wrong bytes can arrive before that: up to 20 in the tests |
-| | the measured rate is up to 1 % off | Pauses of any length between the bytes are in the average |
+| | the measured rate is right to 0.1 % if there are no pauses, or pauses of whole bits, between the bytes; a pause of *g* < ½ bit behind every byte makes the bit about *g*/10 too long, a longer one below 1 bit too short, up to 5 % | The learner rounds each run to whole bits, so the clocks of such a pause count and its bits do not. It still receives, but it sends with that rate |
+| | **1.5 stop bits, or pauses near half a bit behind every byte, are not supported:** it may learn again and again. 1 or 2 stop bits are | The same, at the edge of what a receiver stands: `tests/test_adversarial.py` |
 | Race, `race.s` | UART up to 5 Mbaud without pauses; clocked links up to 5 MHz with words of 8 bits, 4 MHz with 1 bit; Manchester up to 6 Mbit/s | Found: 11, 5.5, 7 and 5 clocks per bit, half period or half bit |
 | | clocked rules need a frame signal, low during the frame; Manchester needs a sync header and words of 8 bits | It has to know where a word begins |
 | | an unknown clocked link is taken at the rising edge of its clock | At the wrong edge the words are just as whole, so nothing here can tell. Say so in a rule if it is known |
@@ -48,6 +49,7 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | after a change, some words of the new signal can still come out under the old rules, up to 11 from a UART on the random boards | Until a bad one finds less than 8 points. A CRC does not let them through; clocked rules only look for whole words |
 | | `ui0`–`ui3` carry one link | Edges of an unrelated signal would run down the watchdog |
 | | with `RACE_AUTO` slot 7 belongs to the learner | Give it only a DO_ID, for signals that nobody has described |
+<<<<<<< HEAD
 | Bridge, `bridge.s` | it receives by the even slots only, within the limits of `race.s` | Thread 1 sends, so there is one receiver; it needs longer to find the right rules than two do |
 | | what comes before the rules of the device lead waits, as far as it fits into the 16 words. In the tests nothing of a UART was lost that begins after the chip, and up to 5 frames of 1 to 6 bytes of the others | Nothing crosses that could be wrong |
 | | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
@@ -65,6 +67,10 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | TMS and TDI have to stay until the falling edge | It looks at them up to 10 clocks behind the rising one |
 | PS/2 | clock of the device 10 to 16.7 kHz, as the specification says | |
 | | a clock without a start bit is ignored, and a byte that stops in the middle is dropped within 1 ms, or reported if the host was sending | |
+=======
+| | with `RACE_AUTO` the UART rules belong into the **odd** slots, the lane of slot 7 | What the learner makes of noise is mostly a UART, and if its bytes are all `00` with good stop bits it keeps the lead. A clocked rule in the same lane is then never tried; in the other one it wins |
+| | behind noise slot 7 can lead although a rule in the dictionary fits as well | The learner found the link first, and its words are as whole. Of a clocked link it cannot see the order of the bits: one with the lowest bit first comes out **with its bits reversed**. 3 of 300 races with noise in front of every device, 6 of 300 with the UART rules in the even slots. Who knows all rules leaves `RACE_AUTO` out |
+>>>>>>> e3b8050
 | SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
 | | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
 | SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |

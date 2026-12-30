@@ -1605,6 +1605,7 @@ class Race(Scenario):
     bit: clocks per bit of uo6."""
     before_clocks = 60
     limit = 3_000_000
+    LEARNED = 0                                # the DO_ID of slot 7
 
     def __init__(self, rules, talks, seed=0, auto=1, lost_ok=False, bit=20, start=50.0):
         super().__init__([("race.s", {"AUTO": "RACE_AUTO" if auto else 0})], seed)
@@ -1630,6 +1631,8 @@ class Race(Scenario):
         for slot, rule in self.rules.items():
             words = rule.words()
             src += [f"sput race, RACE_SLOT | {slot} << 8"] + [f"sput {name}, {w}" for name, w in zip(("rule_d", "rule_n", "rule_line", "rule_frame"), words)]
+        if self.LEARNED:
+            src += ["sput race, RACE_SLOT | 7 << 8", f"sput rule_n, {self.LEARNED} << 8"]
         return asm.assemble("\n".join(src + ["halt"])).words[0]
 
     def wires(self, uo, uio, oe):
@@ -1698,7 +1701,7 @@ class Race(Scenario):
             assert self.first is None or (t.missed, strange) == (self.first, 0), f"{t.missed} bytes missing, {strange} strange ones"
             assert not t.flawless or not any(f.errors for f in mine[0][1]), 'a good word was called bad'
             rule = self.rules.get(t.slot)
-            assert all(f.do_id == (rule.do_id if rule else 0) and (self.lost_ok or f.won or not f.lost) for f in mine[0][1]), 'lost bytes, or a wrong DO_ID'
+            assert all(f.do_id == (rule.do_id if rule else self.LEARNED) and (self.lost_ok or f.won or not f.lost) for f in mine[0][1]), 'lost bytes, or a wrong DO_ID'
 
 
 class Rules(Scenario):

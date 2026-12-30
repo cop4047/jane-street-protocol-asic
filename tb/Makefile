@@ -6,11 +6,13 @@
 #   make mutate          changes every instruction of examples/ and expects a failure (model only)
 #   make top             the Tiny Tapeout top level through its pins only
 #   make random          random boards of tb/fuzz.py on proto_core, and random SPI traffic on the pins of the top level
+#   make adversarial     what no limit promises: unknown rates, bouncing edges, noise, protocols that change in the middle of a bit, damaged frames
 #   make fuzz            many more random boards, on the model alone
 #   make mutate-rtl      changes every operator of the RTL and expects a failure; takes hours of processor time (MUTATION_FLAGS="--sample 40")
 #   make area            synthesis for the IHP cells, compared with the budget (YOSYS=path)
 #   make gates           the pin-level tests on build/netlist.v (scripts/fetch_cells.sh and scripts/synth_yosys.ys first)
 #   make lint            Verilator -Wall
+#   make formal          the proofs of formal/, and known mistakes that they have to notice (OSS CAD Suite on the PATH or in OSS_CAD_SUITE)
 # CORE_SHARDS=n CORE_PROGRAMS=n   how many independent random runs, and how many programs in each
 # RANDOM_SHARDS=n RANDOM_CLOCKS=n RANDOM_TRANSACTIONS=n FUZZ_BOARDS=n   the same for `make random` and `make fuzz`
 SHELL       := /bin/bash
@@ -24,8 +26,8 @@ SHARDS := $(addprefix core-,$(shell seq 1 $(CORE_SHARDS)))
 RUN     = cd $(ROOT)/tb && python3 run.py
 export CORE_PROGRAMS
 
-.PHONY: all core units protocols random fuzz mutate mutate-rtl area top gates lint directed $(SHARDS)
-all: lint core units protocols random top
+.PHONY: all core units protocols random adversarial formal fuzz mutate mutate-rtl area top gates lint directed $(SHARDS)
+all: lint core units protocols random adversarial top
 core: directed $(SHARDS)
 directed:
 	$(RUN) core 'directed.*' 0
@@ -51,6 +53,13 @@ link-%:
 	$(RUN) link test_host_link $*
 gates-link-%:
 	$(RUN) gates-link test_host_link $*
+ADVERSARIAL_SHARDS ?= 3
+ATTACKS := unknown_baud noisy_edges line_storm hostile_learner hot_shift malformed_do hostile_race stalled_host
+adversarial: $(foreach s,$(shell seq 1 $(ADVERSARIAL_SHARDS)),$(addsuffix .$(s),$(addprefix adversarial-,$(ATTACKS))))
+adversarial-%:
+	$(RUN) adversarial test_$(basename $*) $(subst .,,$(suffix $*))
+formal:
+	cd $(ROOT) && python3 formal/run.py && python3 formal/run.py --faults
 fuzz:
 	cd $(ROOT)/tb && python3 fuzz.py $(FUZZ_BOARDS)
 mutate-rtl:

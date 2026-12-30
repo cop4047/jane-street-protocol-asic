@@ -15,11 +15,15 @@ and the RTL on purpose.
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
+| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
+| `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed | the RTL tests have to notice |
 
 `python3 -m pytest tests` covers the assembler, the model and the programs on the model.
+
+The proofs, the hostile stimuli and what they have shown: [ARCHITECTURE_WHITEPAPER.md](ARCHITECTURE_WHITEPAPER.md).
 
 Three descriptions of the chip are independent of each other: the RTL, the model, which decodes the instructions from docs/ISA.md without the tables of the assembler, and the
 devices, which know the protocols and nothing of the programs. An error has to be made twice in the same way to pass. The model and the RTL have the same author, though, so a
@@ -192,8 +196,9 @@ Now the scenario fails without it.
 
 * **Nothing is placed and routed.** No clock tree, no wires, no hold check, no static timing analysis with real delays. The gate-level tests use unit delays; they show that synthesis has kept the function, not that it is fast enough.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
-* **No formal proof.** The host link and the FIFO would be small enough for one.
+* **Not everything is proven.** `make formal` covers every file of `src/`, for any program and any number of clocks, but of the learner it proves that its numbers are usable, not that they are right, and of the race that it keeps its rules, not that these find the right slot. Which properties there are, and what reviews found missing in them:
+  ARCHITECTURE_WHITEPAPER.md, section 4.
 * **No real devices.** The protocols are checked against models in Python, not against chips, transceivers or analysers.
 * **CAN is not a conforming node.** It has no error frames and no error counters, so it does not leave the bus when it is the one who is wrong.
 * **The race is not proved to be right, only likely.** Two sets of rules can fit the same words, and a UART has nothing but its stop bit. How often the wrong ones lead for a while was measured on random boards, not on recordings of real links.
-* **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units and the race (above), not the rest.
+* **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units and the race (above), the proofs and the hostile tests, not the rest.

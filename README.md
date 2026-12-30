@@ -171,6 +171,7 @@ cd tb && make -j16 gates
 | `src/` | the RTL; the top level is `tt_um_cop4047_proto_emu.v` |
 | `examples/` | the protocol programs |
 | `toolchain/`, `model/` | assembler, cycle-accurate golden model |
+| `formal/` | proofs, bound to the RTL: `python3 formal/run.py` |
 | `tb/`, `tests/` | cocotb testbenches and device models, tests of the Python code |
 | `scripts/` | synthesis, area check, cell library |
 | `docs/` | instruction set, host link, programs, verification |

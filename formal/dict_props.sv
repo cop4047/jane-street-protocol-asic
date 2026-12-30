@@ -1,0 +1,81 @@
+// rule_dict: a word that was written is read, by both lanes, until it is written again; and what a receiver reads instead of the words, from the table in docs/ISA.md, section 7.
+// One word, any, is followed.  It is every word at once, because the solver chooses.
+`default_nettype none
+`include "sva.svh"
+
+module dict_props (
+    input wire             clk, rst_n, install, flip,
+    input wire [1:0][2:0]  slot,
+    input wire [1:0]       we,
+    input wire [1:0][3:0]  a,
+    input wire [1:0][15:0] wd, q,
+    input wire [1:0][63:0] rule,
+    input wire [7:0]       valid, unit_n,
+    input wire [15:0]      unit_d,
+    input wire [11:0]      line,
+    input wire [511:0]     mem
+);
+    logic started = 1'b0;
+    always_ff @(posedge clk) started <= 1'b1;
+    wire ok = rst_n;
+    always_comb if (!started) assume (!rst_n);
+
+    logic [4:0]  pick, who;                  // slot and word
+    any_value #(.WIDTH(5)) u_pick (.Y(pick));
+    always_ff @(posedge clk) if (!started) who <= pick;
+    logic [15:0] word;
+    wire  [1:0]  hits = {we[1] && {slot[1], a[1][1:0]} == who && !we[0], we[0] && {slot[0], a[0][1:0]} == who};       // "If both threads write a word in the same clock, thread 0 wins"
+    wire         clocked = line[9:8] == 2'd1;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) word <= '0;              // "Reset clears the dictionary"
+        else if (install && who[4:2] == 3'd7)
+            case (who[1:0])                  // slot 7: "whose DO_ID stays", words of 8 bits, no CRC; clocked: highest bit first, and never inverted
+                2'd0:    word <= unit_d;
+                2'd1:    word <= {hits[0] ? wd[0][15:8] : hits[1] ? wd[1][15:8] : word[15:8], unit_n};
+                2'd2:    word <= {4'd8, line};
+                default: word <= {flip && !clocked, 1'b0, clocked, 13'd0};
+            endcase
+        else if (hits[0]) word <= wd[0];
+        else if (hits[1]) word <= wd[1];
+    `IF_THEN(a_mem, started, mem[{who, 4'd0} +: 16] == word)
+    `IF_THEN(a_valid, started && who[1:0] == 2'd0, valid[who[4:2]] == (word != 16'd0))
+    for (genvar l = 0; l < 2; l++) begin : g
+        `IF_THEN(a_rule, started && slot[l] == who[4:2], rule[l][{who[1:0], 4'd0} +: 16] == word)
+        `IF_THEN(a_read, started && {1'b0, slot[l], a[l]} == {1'b0, who[4:2], 2'b00, who[1:0]}, q[l] == word)
+        // a_rule holds for every word, so what follows can start from the rule
+        wire [15:0] head = rule[l][47:32], frame = rule[l][63:48];
+        wire        crc = frame[12], msb = frame[13], hard = head[9:8] == 2'd1;
+        wire [4:0]  bits = head[15:12] == 4'd0 ? 5'd16 : {1'b0, head[15:12]};
+        logic [15:0] poly, ones, left;       // as in section 6, "CRC hunter"
+        always_comb
+            case (frame[11:10])
+                2'd0:    {poly, ones, left} = {16'h0014, 16'h001F, 16'h0006};
+                2'd1:    {poly, ones, left} = {16'h00E0, 16'h00FF, 16'h00CF};
+                2'd2:    {poly, ones, left} = {16'h4CD1, 16'h7FFF, 16'h300B};
+                default: {poly, ones, left} = {16'h8408, 16'hFFFF, 16'hF0B8};
+            endcase
+        logic [15:0] cfg;                    // section 2: 13 DPLL, 12:11 line code, 10 RESYNC, 7:6 CRC over received bits, 5 RXMSB, 3:0 the data pin, ui0
+        always_comb begin
+            cfg = '0;
+            cfg[13]    = !hard;
+            cfg[12:11] = head[11:10];
+            cfg[10]    = head[11:10] != 2'd0;
+            cfg[7:6]   = crc ? 2'd2 : 2'd0;
+            cfg[5]     = msb;
+        end
+        `IF_THEN(a_cfg, a[l] == 4'd4, q[l] == cfg)
+        `IF_THEN(a_poly, a[l] == 4'd5, q[l] == (crc ? poly : 16'd0))
+        `IF_THEN(a_init, a[l] == 4'd6, q[l] == ((crc && frame[9]) ? ones : 16'd0))
+        `IF_THEN(a_left, a[l] == 4'd7, q[l] == ((crc && frame[8]) ? left : 16'd0))
+        `IF_THEN(a_len, a[l] == 4'd8, q[l] == 16'(bits))
+        `IF_THEN(a_shift, a[l] == 4'd9, q[l] == (msb ? 16'd0 : 16'd16 - 16'(bits)))
+        `IF_THEN(a_n, a[l] == 4'd10, q[l] == {8'd0, rule[l][23:16]})
+        `IF_THEN(a_none, a[l] > 4'd10, q[l] == 16'd0)
+    end
+    `REACH(c_both, word == 16'h1234 && we == 2'b11 && slot[0] != slot[1])
+    `REACH(c_learned, $past(install && !flip) && install && flip && !clocked && who == 5'd31)
+endmodule
+
+bind rule_dict dict_props u_dict_props (.*);
+
+`default_nettype wire

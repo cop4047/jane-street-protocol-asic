@@ -85,7 +85,7 @@ module host_props #(
             4'd0:    want = r_b == 2'd0 ? {halted[h_thr], illegal[h_thr], rxovf[h_thr], overrun[h_thr], h_flags} : r_b == 2'd1 ? 8'(h_rx_level) : r_b == 2'd2 ? 8'(h_tx_level) : 8'(h_pc);
             4'd2:    want = r_b == 2'd0 ? h_prog_q[31:24] : r_b == 2'd1 ? h_prog_q[23:16] : r_b == 2'd2 ? h_prog_q[15:8] : h_prog_q[7:0];
             4'd4:    want = rx_avail[h_thr] ? h_pop_d : 8'd0;
-            4'd6:    want = r_b == 2'd0 ? 8'h50 : r_b == 2'd1 ? 8'h45 : r_b == 2'd2 ? 8'h02 : 8'h63;
+            4'd6:    want = r_b == 2'd0 ? 8'h50 : r_b == 2'd1 ? 8'h45 : r_b == 2'd2 ? 8'h03 : 8'h63;
             default: want = picture;
         endcase
     logic [7:0] r_tx;
@@ -107,11 +107,11 @@ module host_props #(
     // fifo_props.sv proves that as long as nobody else pops, and a bridge of J8 has to respect just this time: bridge_contract.sv, host_claim.
     logic       cs_was = 1'b0;
     always_ff @(posedge clk) cs_was <= cs_n;
-    always_comb if (started) assume (!rst_n || cs_edge == (cs_n != cs_was));                        // a_edge in core_env.sv
+    `GIVEN(g_edge, !started || !rst_n || cs_edge == (cs_n != cs_was))                               // a_edge in core_env.sv
     logic       pop_was = 1'b0, thr_was = 1'b0, claim_was = 1'b0, rst_was = 1'b0;
     logic [7:0] head_was;
     always_ff @(posedge clk) {pop_was, thr_was, claim_was, rst_was, head_was} <= {h_pop, h_thr, armed || (load && cmd == 4'd4 && rx_avail[h_thr]), rst_n, h_pop_d};
-    always_comb if (rst_n && rst_was && claim_was && !pop_was && h_thr == thr_was) assume (rx_avail[h_thr] && h_pop_d == head_was);
+    `GIVEN(g_stays, !(rst_n && rst_was && claim_was && !pop_was && h_thr == thr_was) || (rx_avail[h_thr] && h_pop_d == head_was))
     `IF_THEN(a_apart, rst_n, (!byte_done || (bitcnt == 3'd0 && !armed)) && (!load || (bitcnt <= 3'd1 && !armed && !byte_done && !cs_was)) && !(cs_was && armed && started))      // makes a_copy inductive
     `IF_THEN(a_copy, armed && rst_n, tx == h_pop_d && rx_avail[h_thr])
     `REACH(c_word, load && r_cmd[7:4] == 4'd2 && r_go && r_b == 2'd1)

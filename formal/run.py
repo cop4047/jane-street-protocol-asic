@@ -37,14 +37,25 @@ class Proof:
 
 CORE = ["proto_sync2.sv", "proto_fifo.sv", "proto_thread.sv", "proto_core.sv"]
 OUTSIDE = {"proto_imem.sv", "proto_host_spi.sv", "proto_rst_sync.sv"}      # not in the core, or replaced; units that J7 and J8 add to it are taken along
+CHIP = "tt_um_cop4047_proto_emu"
 BRIDGE = ["bridge_contract.sv", "bridge_reference.sv", "fifo_props.sv"]
 PROOFS = {
     **{f"fifo_{2 ** a}": Proof("proto_fifo", ["proto_fifo.sv"], ["fifo_props.sv"], cover=2 ** (a + 1) + 6, params={"AW": a}, define="FIFO_ALONE") for a in (1, 2, 3, 4)},
     "timer": Proof("proto_thread", ["proto_thread.sv"], ["timer_props.sv"], cover=16),
     "handshake": Proof("proto_thread", ["proto_thread.sv"], ["handshake_props.sv"], cover=10),
     "alu": Proof("proto_thread", ["proto_thread.sv"], ["alu_props.sv"], cover=10),
+    "event": Proof("proto_thread", ["proto_thread.sv"], ["event_props.sv"], cover=12),
+    "hunter": Proof("crc_hunter", ["crc_hunter.sv"], ["hunter_props.sv"], cover=40),
+    "stream": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),
+    "stream_any": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=32, define="STREAM_ALONE"),      # the same proof; covers with any stimulus
+    "race": Proof("proto_race", ["proto_race.sv"], ["race_contract.sv", "race_props.sv"], cover=20, define="RACE_ALONE"),
+    # both units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
+    "joint": Proof("proto_core", CORE, ["core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv"], cover=24, define="IN_CORE -D IN_JOINT"),
+    "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8),
+    "imem": Proof("proto_imem", ["proto_imem.sv"], ["imem_props.sv"], cover=8),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE"),
+    "chip": Proof(CHIP, [CHIP + ".v", "proto_rst_sync.sv", "proto_host_spi.sv", *CORE], ["core_env.sv", "fifo_props.sv", "host_props.sv", "top_props.sv"], cover=56, define="IN_TOP"),
     "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24),
     "learner": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv"], cover=160, define="IN_LEARNER", witness="WITNESS", search=False),
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1, 2)},
@@ -58,14 +69,14 @@ PROOFS = {
 
 def sby(p, mode, src, work, props=None):
     """(verdict, detail) of one SymbiYosys run: PASS, FAIL or something else, which is never evidence."""
-    rtl = p.rtl + [f for f in sorted(os.listdir(src)) if p.top == "proto_core" and f.endswith(".sv") and f not in OUTSIDE | set(p.rtl)]
+    rtl = p.rtl + [f for f in sorted(os.listdir(src)) if p.top in ("proto_core", CHIP) and f.endswith(".sv") and f not in OUTSIDE | set(p.rtl)]
     files = [os.path.join(src, f) for f in rtl] + [os.path.join(HERE, f) for f in ["sva.svh", "any_value.sv", *(props or p.props)]]
     depth = p.k if mode == "prove" else p.cover
     params = " ".join(f"-G {k}={v}" for k, v in p.params.items())
     names = " ".join(os.path.basename(f) for f in files if not f.endswith(".svh"))
     define = p.define + " " + (p.witness if mode == "cover" else "")
     text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "btor btormc" if mode == "cover" else ENGINE,
-                      "[script]", f"read_slang {define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", "check -assert", "[files]", *files, ""])
+                      "[script]", f"read_slang --allow-use-before-declare {define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", "check -assert", "[files]", *files, ""])
     os.makedirs(work, exist_ok=True)
     cfg = os.path.join(work, f"{mode}.sby")
     with open(cfg, "w", encoding="utf-8") as f:
@@ -96,11 +107,11 @@ def prove(name, src, base):
 
 
 # ------------------------------------------------------------------ do the proofs notice a change?  The changes are those of tb/mutation_test.py.
-JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["alu", "timer", "handshake"]}
-# proto_thread.sv: only the lines that these three proofs are about, not what an event does to its pins, the line codes or the CRC.  proto_learner.sv: the lines that measure, count and take the steps, not
+JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["event", "alu", "timer", "handshake"],
+          "do_stream.sv": ["stream"], "proto_race.sv": ["race"], "rule_dict.sv": ["dict"], "crc_hunter.sv": ["hunter"], "proto_imem.sv": ["imem"]}
+# proto_learner.sv: only the lines that measure, count and take the steps, not
 # the comparisons that make the verdict
-SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|ticks|un|clocks|units|counting|restart|refind|synced|waited|w0|w1|hm|hg) *(<=|=[^=])|\bstate *<=|\bdone *<=|\bk *<=|m\[4\*i|q\[p\]",
-         "proto_thread.sv": r"\b(expire|ticks|avail|t_first|t_acc|t_lost|tcnt|tacc|tick|consume|restart|resync|tclr|ff_ready|ff_go|tx_pop|rx_push|rx_data|rxovf|overrun|alu|shr|mirror|opb|sub|lt|same|br_take|hold|stufferr|bit_we|bit_d)\b"}
+SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|ticks|un|clocks|units|counting|restart|refind|synced|waited|w0|w1|hm|hg) *(<=|=[^=])|\bstate *<=|\bdone *<=|\bk *<=|m\[4\*i|q\[p\]"}
 
 
 # Mistakes that reviews put to these proofs; earlier versions let nearly all of them pass.  Each of them has to break the proof that is named.
@@ -112,7 +123,7 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a waiting thread goes on": ("timer", "proto_thread.sv", "pc      <= npc;", "pc      <= (!is_fifo && !done) ? pc + 1'b1 : npc;"),
     "push of cfg, crc, pins sends 0": ("handshake", "proto_thread.sv", "assign rx_data  = ff_high", "assign rx_data  = (rsel > 4'd4) ? 8'd0 : ff_high"),
     "pull pc does not jump": ("handshake", "proto_thread.sv", "(wr_r == R_PC) && !is_br;", "(wr_r == R_PC) && !is_br && !is_fifo;"),
-    "n and d survive a reset": ("core", "proto_core.sv", "if (!run_next[t]) begin", "if (!run_next[t] && rst_n) begin"),
+    "n and d survive a reset": ("core", "proto_core.sv", "if (!go_next) begin", "if (!go_next && rst_n) begin"),
     "wrong byte from the FIFO to the thread": ("core", "proto_core.sv", ".tx_data(tx_d)", ".tx_data(~tx_d)"),
     "wrong byte from the thread to the FIFO": ("core", "proto_core.sv", ".wr_data(rx_d)", ".wr_data(~rx_d)"),
     "the run bits are swapped": ("core", "proto_core.sv", "h_run_we ? h_run : run", "h_run_we ? {h_run[0], h_run[1]} : run"),
@@ -140,13 +151,13 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a halt is reported for the other thread": ("core", "proto_core.sv", ".halted(halted[t])", ".halted(halted[1-t])"),
     "the ports are exchanged": ("core", "proto_core.sv", ".d({uio_in, ui_in})", ".d({ui_in, uio_in})"),
     "the host sees the pc of thread 0": ("core", "proto_core.sv", "t_pc[h_thr]", "t_pc[0]"),
-    "a thread misses edges while the other runs": ("core", "proto_core.sv", ".in_lvl, .in_edge, .out_q", ".in_lvl, .in_edge(run[1-t] ? 16'd0 : in_edge), .out_q"),
+    "a thread misses edges while the other runs": ("core", "proto_core.sv", ".in_edge(edg), .out_q", ".in_edge(run[1-t] ? 16'd0 : edg), .out_q"),
     "thread 1 wins a pin": ("core", "proto_core.sv", "(t_out_we[0] & t_out_d[0]) | (~t_out_we[0] & t_out_d[1])", "(t_out_we[1] & t_out_d[1]) | (~t_out_we[1] & t_out_d[0])"),
     "the host pops another byte than it has read": ("host", "proto_host_spi.sv", "armed <= (cmd == C_POP) && rx_avail[h_thr];", "armed <= (cmd == C_POP);"),
     "the host reads the bytes of the other thread": ("core", "proto_core.sv", ".rd_data(t_rx_d[t]),", ".rd_data(t_rx_d[1-t]),"),
     "every instruction is word 0": ("core", "proto_core.sv", ".raddr, .rdata(t_instr[t])", ".raddr('0), .rdata(t_instr[t])"),
     "sget reads 0": ("core", "proto_core.sv", ".sig_d(t_sig_d[t]), .sig_q, .pll_tick", ".sig_d(t_sig_d[t]), .sig_q(16'd0), .pll_tick"),
-    "edges of ui are seen on uio": ("core", "proto_core.sv", ".in_lvl, .in_edge, .out_q, .oe_q,", ".in_lvl, .in_edge({in_edge[7:0], in_edge[15:8]}), .out_q, .oe_q,"),
+    "edges of ui are seen on uio": ("core", "proto_core.sv", ".in_edge(edg), .out_q, .oe_q,", ".in_edge({edg[7:0], edg[15:8]}), .out_q, .oe_q,"),
     "a halted thread never starts again": ("timer", "proto_thread.sv", "            halted  <= 1'b0;", "            halted  <= halted;"),
     "sput writes a register as well": ("handshake", "proto_thread.sv", "(is_sig && !instr[27])", "is_sig"),
     "jtick never jumps": ("timer", "proto_thread.sv", "(ev_jtk && wkind == W_EDGE_OR_TICK && !w_edge)", "1'b0"),
@@ -166,9 +177,9 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a run is counted in two classes": ("learner", "proto_learner.sv", "if (odd)          hm <=", "if (odd || gap)   hm <="),
     "sget of the learner reads the hunter": ("core", "proto_core.sv", "S_LEARN:  sig_q = learn_q;", "S_LEARN:  sig_q = hunt_q;"),
     "sget of unit_n reads the roles": ("core", "proto_core.sv", "S_UNIT_N: sig_q = {8'd0, unit_n};", "S_UNIT_N: sig_q = {8'd0, roles};"),
-    "an unknown signal register is not 0": ("core", "proto_core.sv", "default:  sig_q = '0;", "default:  sig_q = '1;"),
+    "an unknown signal register is not 0": ("core", "proto_core.sv", "default:  sig_q = t_sig_r[t][4] ? rule_q[t] : '0;", "default:  sig_q = t_sig_r[t][4] ? rule_q[t] : '1;"),
     "the learner is told by the wrong thread": ("core", "proto_core.sv", "learn_d  = t_sig_d[!learn_we[0]];", "learn_d  = t_sig_d[learn_we[0]];"),
-    "arm and stop of the learner are exchanged": ("core", "proto_core.sv", ".arm(|learn_we && learn_d[0]), .stop(|learn_we && learn_d[1])", ".arm(|learn_we && learn_d[1]), .stop(|learn_we && learn_d[0])"),
+    "arm and stop of the learner are exchanged": ("core", "proto_core.sv", ".arm(ln_arm || (|learn_we && learn_d[0])), .stop(!ln_arm && |learn_we && learn_d[1])", ".arm(ln_arm || (|learn_we && learn_d[1])), .stop(!ln_arm && |learn_we && learn_d[0])"),
     "thread 1 cannot start the learner": ("core", "proto_core.sv", "wire [1:0]  learn_we = {t_sig_we[1] && ", "wire [1:0]  learn_we = {1'b0 && "),
     "the learner looks at ui7..4": ("core", "proto_core.sv", ".lvl(in_lvl[3:0])", ".lvl(in_lvl[7:4])"),
     "the hunter takes the bits of the other thread": ("core", "proto_core.sv", "t_bit_we[hunt_t])", "t_bit_we[!hunt_t])"),
@@ -196,6 +207,98 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "miso does not tell of a waiting byte": ("host", "proto_host_spi.sv", "tx    <= {|rx_avail, 7'd0};", "tx    <= '0;"),
     "pop of nothing gives FF": ("host", "proto_host_spi.sv", "rx_avail[h_thr] ? h_pop_d : 8'd0;", "rx_avail[h_thr] ? h_pop_d : 8'hFF;"),
     "the level to the host is 0": ("host", "proto_host_spi.sv", "answer = 8'(h_rx_level);", "answer = 8'd0;"),
+    # J7: the data objects
+    "a lost byte is not told": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || (lost[l] && !begins);"),
+    "a byte that is pushed out is not told": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= miss || (lost[l] && !begins);"),
+    "a loss during the flags is forgotten": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= !begins && (shed || miss || lost[l]);"),
+    "a loss behind the flags is not told": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || (miss && !fixed) || (lost[l] && !begins);"),
+    "good bytes that arrive during a frame wait for ever": ("stream", "do_stream.sv", "want[l]   <= win[l] || works[l] || (want[l] && !begins);", "want[l]   <= win[l] || (works[l] && !fixed) || (want[l] && !begins);"),
+    "a full ring is written over": ("stream", "do_stream.sv", "(keeps && held[4])", "(keeps && held[4] && !held[0])", "wire        miss = add && (cut[l] || ", "wire        miss = add && (cut[l] && "),
+    "the frame on the line loses a byte": ("stream", "do_stream.sv", "wire        shed = add && !miss && !keeps &&", "wire        shed = add && !miss && !fix &&"),
+    "a bad word of the leader is sent": ("stream", "do_stream.sv", "wp <= (good[l] || bad[l] || trip[l]) ? cp_n", "wp <= (good[l] || trip[l]) ? cp_n"),
+    "bytes that nobody has called good are sent": ("stream", "do_stream.sv", "left  <= ready[src];", "left  <= ready[src] + level[src];"),
+    "the crc is sent as data": ("stream", "do_stream.sv", "wire [4:0]  keep = wp - {3'd0, strip[l]};", "wire [4:0]  keep = wp;"),
+    "the rest of a cut object is kept": ("stream", "do_stream.sv", "cut[l]    <= miss || (cut[l] && !(good[l] || bad[l]));", "cut[l]    <= miss;"),
+    "the crc of a frame begins at SLOT": ("stream", "do_stream.sv", "if (idx >= 4'd2) crc <=", "if (idx >= 4'd3) crc <="),
+    "the crc of a frame has another polynomial": ("stream", "do_stream.sv", "8'h07 : 8'h00", "8'h31 : 8'h00"),
+    "the stop bit is half as long": ("stream", "do_stream.sv", "div <= step ? baud : div - 8'd1;", "div <= step ? (bits == 4'd1 ? baud >> 1 : baud) : div - 8'd1;"),
+    "the last frame is not marked": ("stream", "do_stream.sv", "src, drain[src], first[src]};", "src, 1'b0, first[src]};"),
+    "the new leader is served first": ("stream", "do_stream.sv", "assign pick = drain[!leader] ? !leader : leader;", "assign pick = (drain[!leader] && !lead[leader]) ? !leader : leader;"),
+    "the time is that of the last object": ("stream", "do_stream.sv", "(works[l] && (!want[l] || begins))", "works[l]"),
+    "a microsecond has 61 clocks": ("stream", "do_stream.sv", "pre == 6'd59", "pre == 6'd60"),
+    "the frame shows the time of the other lane": ("stream", "do_stream.sv", "stamp <= ts[src];", "stamp <= ts[!src];"),
+    # the race
+    "two lanes lead": ("race", "proto_race.sv", "assign trip[l]   = lead[l] && ((bad[l] && score[l] < AHEAD) || expire || win[O]);", "assign trip[l]   = lead[l] && ((bad[l] && score[l] < AHEAD) || expire);"),
+    "a silent lane wins": ("race", "proto_race.sv", "wire win1 = !lead[1] && !bad[1] && !stale[1] &&", "wire win1 = !lead[1] && !bad[1] &&"),
+    "a lane that waits for its last frame goes on": ("race", "proto_race.sv", "assign kill[l]   = !off && (out[l] || trip[l] || drain[l] || (install && l == 1));", "assign kill[l]   = !off && (out[l] || trip[l] || (install && l == 1));"),
+    "a crc of 16 bits is one byte": ("race", "proto_race.sv", "crc_id[l] == 2'd3 ? {!cut[l], cut[l]} : 2'd0;", "crc_id[l] == 2'd3 ? 2'd1 : 2'd0;"),
+    "an empty slot is tried": ("race", "proto_race.sv", "valid[{n2, 1'(l)}] ? n2 :", "valid[{n2, 1'(l)}] ? n1 :"),
+    "three bad words are enough": ("race", "proto_race.sv", "(bad[l] && (&miss[l]))", "(bad[l] && miss[l][1])"),
+    "the learner is asked after one lane": ("race", "proto_race.sv", "(&(done | (out & wrap) | none))", "(|(done | (out & wrap) | none))"),
+    "what a slot was in the middle of counts as a try": ("race", "proto_race.sv", "else if (drained[l] || (out[l] && !begun[l])) begin", "else if (!begun[l]) begin"),
+    "a verdict replaces a leader": ("race", "proto_race.sv", "ln_done && ln_ok && !locked && !(|win)", "ln_done && ln_ok && !(|win)", "(learning && !locked && !(|win) && !install", "(learning && !(|win) && !install"),      # each of the two alone is enough
+    "a verdict that is not credible is taken": ("race", "proto_race.sv", "ln_done && ln_ok && !locked", "ln_done && !locked"),
+    "bytes that are thrown away are a sign of life": ("race", "proto_race.sv", "(push[l] && !full);", "push[l];"),
+    # the dictionary
+    # J7, second review: what has to happen, not only what must not
+    "a byte is pushed out at 16": ("stream", "do_stream.sv", "(held >= 5'd14)", "(held >= 5'd16)"),
+    "a busy new leader is served first": ("stream", "do_stream.sv", "assign pick = drain[!leader] ? !leader : leader;", "assign pick = (drain[!leader] && !(lead[leader] && want[leader])) ? !leader : leader;"),
+    "no frame if all its bytes are lost": ("stream", "do_stream.sv", "(lead[pick] && want[pick]));", "(lead[pick] && want[pick] && (ready[pick] != '0)));"),
+    "every frame is the last one": ("stream", "do_stream.sv", "assign drained = {done && flags[1] && src, done && flags[1] && !src};",
+                                    "assign drained = (on && !off) ? {done && (flags[1] || lead[1]) && src, done && (flags[1] || lead[0]) && !src} : 2'b00;"),
+    "after a reset a thread sees another slot": ("race", "proto_race.sv", "                slot[l] <= '0;", "                slot[l] <= '1;"),
+    "no verdict is ever taken": ("race", "proto_race.sv", "ln_done && ln_ok && !locked && !(|win)", "ln_done && ln_ok && locked && !(|win)"),
+    "the learner is asked only once": ("race", "proto_race.sv", "(&(done | (out & wrap) | none));", "(&(done | (out & wrap) | none)) && !flip;"),
+    "the end of a lap is forgotten": ("race", "proto_race.sv", "? 2'b00 : done | (out & wrap);", "? 2'b00 : 2'b00;"),
+    "no lap begins behind a leader": ("race", "proto_race.sv", "else if (drained[l] || (out[l] && !begun[l])) begin", "else if (1'b0) begin"),
+    "any instruction ends a stuffed bit": ("event", "proto_thread.sv", "(phase && (man_go || usb_go))) phase <= 1'b0;", "(phase && (man_go || usb_go || (!is_ev && !man_rx)))) phase <= 1'b0;"),
+    "jtick fails behind five ones": ("event", "proto_thread.sv", "(ev_jtk && wkind == W_EDGE_OR_TICK && !w_edge);", "(ev_jtk && wkind == W_EDGE_OR_TICK && !w_edge && !(lc_usb && !phase && is_out && ones == 3'd5));"),
+    "uo6 stays high": ("core", "proto_core.sv", ".baud_d(do_d[!baud_we[0]]), .tx(do_tx));", ".baud_d(do_d[!baud_we[0]]), .tx()); assign do_tx = 1'b1;"),
+    "the race cannot ask the learner": ("core", "proto_core.sv", ".ln_ok, .ln_arm, .install, .flip);", ".ln_ok, .ln_arm(), .install, .flip); assign ln_arm = 1'b0;"),
+    "sget race reads 0": ("core", "proto_core.sv", ".d(sig_d), .q(race_q),", ".d(sig_d), .q(),", "    do_stream u_stream (", "    assign race_q = '0;\n    do_stream u_stream ("),
+    "sget of a rule reads 0": ("core", "proto_core.sv", ".wd(sig_d), .q(rule_q),", ".wd(sig_d), .q(),", "    do_stream u_stream (", "    assign rule_q = '0;\n    do_stream u_stream ("),
+    "the other thread starts again": ("core", "proto_core.sv", ".drain, .kill, .valid,", ".drain, .kill({kill[0], kill[1]}), .valid,"),
+    "the speed changes under the stream": ("joint", "proto_core.sv", "t_sig_r[t] == S_BAUD && !race_on;", "t_sig_r[t] == S_BAUD;"),
+    "a held thread reports": ("joint", "proto_core.sv", "wire           go      = run[t] && !drain[t];", "wire           go      = run[t];"),
+    "a verdict changes the slot that is being sent": ("joint", "proto_race.sv", "!(|win) && !drain[1];", "!(|win);"),
+    # J7, third review, of the repairs
+    "lane 0 never gets its last frame out": ("stream", "do_stream.sv", "assign drained = {done && flags[1] && src, done && flags[1] && !src};", "assign drained = {done && flags[1] && src, 1'b0};"),
+    "a frame is fixed too early": ("stream", "do_stream.sv", "assign fixed = busy && (idx >= 4'd4);", "assign fixed = busy && (idx >= 4'd4 || want[src]);"),
+    "bytes are taken between two bytes": ("stream", "do_stream.sv", "assign pop  = load && (idx == 4'd8) && (left != '0);", "assign pop  = busy && (idx == 4'd8) && (left != '0) && (load || (ready[src] > left));"),
+    "a loss during SLOT is forgotten": ("stream", "do_stream.sv", "assign fix   = load && (idx == 4'd3);", "assign fix   = (load && (idx == 4'd3)) || (!load && busy && (idx == 4'd4) && !want[src]);"),
+    "a second verdict is not taken": ("race", "proto_race.sv", "&& !locked && !(|win) && !drain[1];", "&& !locked && !(|win) && !drain[1] && !flip;"),
+    "a lap begins at an empty slot": ("race", "proto_race.sv", "first[l] <= nxt[l];", "first[l] <= valid[{2'(nxt[l] - 2'd1), 1'(l)}] ? nxt[l] : nxt[l] - 2'd1;"),
+    "the last leader is forgotten": ("race", "proto_race.sv", "if (|win) leader <= win[1];", "if (|win) leader <= win[1]; else if (|trip) leader <= !leader;"),
+    "the last clock of a race takes a slot": ("race", "proto_race.sv", "                end else if (!off) begin\n                    if (install && l == 1)", "                end else if (off && we[l] && d[l][5]) begin\n                    slot[l] <= d[l][10:8];\n                end else if (!off) begin\n                    if (install && l == 1)"),
+    "slots 3 and 7 are one": ("dict", "rule_dict.sv", "wire [63:0] r    = mem[{slot[l], 6'd0} +: 64];", "wire [63:0] r    = mem[{slot[l] & {!(&slot[l][1:0]), 2'b11}, 6'd0} +: 64];"),
+    "thread 1 writes first": ("dict", "rule_dict.sv", "wire  [15:0] w_d  = we[0] ? wd[0] : wd[1];", "wire  [15:0] w_d  = we[1] ? wd[1] : wd[0];"),
+    "the verdict takes the DO_ID away": ("dict", "rule_dict.sv", "mem[464 +: 8]  <= unit_n;", "mem[464 +: 16] <= {8'd0, unit_n};"),
+    "words of 16 bits have none": ("dict", "rule_dict.sv", "{11'd0, len == 4'd0, len}", "{12'd0, len}"),
+    "a clocked verdict is inverted": ("dict", "rule_dict.sv", "{flip && !clocked, 1'b0, clocked, 13'd0}", "{flip, 1'b0, clocked, 13'd0}"),
+    # and their wires
+    "a thread that starts again reads where it was": ("core", "proto_core.sv", "raddr = kill[t] ? '0 : npc;", "raddr = npc;"),
+    "a thread that starts again keeps its registers": ("core", "proto_core.sv", "wire           go_next = run_next[t] && !kill[t];", "wire           go_next = run_next[t];"),
+    "a held thread runs": ("core", "proto_core.sv", "wire           go      = run[t] && !drain[t];", "wire           go      = run[t];"),
+    "both threads see the pins of lane 0": ("core", "proto_core.sv", "wire [1:0] role = rule[t][32 + 2*p +: 2];", "wire [1:0] role = rule[0][32 + 2*p +: 2];"),
+    "the second data pin is lost": ("core", "proto_core.sv", "edg[3:0] = {|(in_edge[3:0] & more_data),", "edg[3:0] = {1'b0,"),
+    "uo6 belongs to the data objects all the time": ("core", "proto_core.sv", "race_on ? do_tx : out_q[6]", "do_tx"),
+    "the dictionary is open during a race": ("core", "proto_core.sv", "t_sig_r[t][4:2] == 3'b100 && !race_on;", "t_sig_r[t][4:2] == 3'b100;"),
+    "the speed changes in the middle of a frame": ("core", "proto_core.sv", "t_sig_r[t] == S_BAUD && !race_on;", "t_sig_r[t] == S_BAUD;"),
+    "a clocked verdict without a frame signal is taken": ("core", "proto_core.sv", "(learn_q[1:0] != 2'd1 || &roles[1:0] || &roles[3:2] || &roles[5:4] || &roles[7:6]);", "1'b1;"),
+    "the bytes of the lanes are exchanged": ("core", "proto_core.sv", "assign do_d[t]    = t_sig_d[t][7:0];", "assign do_d[t]    = t_sig_d[1-t][7:0];"),
+    # what an event does
+    "slot A does not pull down what slot B drives high": ("event", "proto_thread.sv", "out_d  = (out_d & ~dr_lo) | dr_hi", "out_d  = out_d | dr_hi"),
+    "slot A cannot release a pin of slot B": ("event", "proto_thread.sv", "oe_d   = (oe_d & ~rel[15:8])", "oe_d   = oe_d"),
+    "both pins of a pair have the same level": ("event", "proto_thread.sv", "dr_hi[ev_apin ^ 4'd1] = !tx_line;", "dr_hi[ev_apin ^ 4'd1] = tx_line;", "dr_lo[ev_apin ^ 4'd1] = tx_line;", "dr_lo[ev_apin ^ 4'd1] = !tx_line;"),
+    "the CRC goes on while it is sent": ("event", "proto_thread.sv", "wire crc_fb   = !cfg_txcrc && (", "wire crc_fb   = ("),
+    "a stuffed bit is no edge": ("event", "proto_thread.sv", "(!tx_bit || (lc_usb && phase))", "(!tx_bit)"),
+    "the halves of a Manchester bit are exchanged": ("event", "proto_thread.sv", "tx_bit ^ (man_tx && !phase);", "tx_bit ^ (man_tx && phase);"),
+    # the hunter, the store, the top level
+    "a crc that was sent inverted is given up": ("hunter", "crc_hunter.sv", "16'h300B", "16'h300A"),
+    "a write goes to the next word": ("imem", "proto_imem.sv", "mem[waddr] <= wdata", "mem[waddr ^ 1'b1] <= wdata"),
+    "sck and mosi are exchanged": ("chip", CHIP + ".v", ".sck(in_lvl[5])", ".sck(in_lvl[6])", ".mosi(in_lvl[6])", ".mosi(in_lvl[5])"),
+    "miso is on another pin": ("chip", CHIP + ".v", "{miso, uo[6:0]}", "{uo[6], miso, uo[5:0]}"),
+    "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }
 
 

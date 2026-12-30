@@ -9,6 +9,8 @@ specification allows, and says what still has to be true.
                     of a bit.  It may be wrong for a while, but it has to find the true rate by itself, and from then on everything is right, in both directions
     hot_shift       the host changes the protocol of thread 1 in the middle of a bit, again and again, and thread 0 must not move one edge
     malformed_do    binary frames AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | PAYLOAD | CRC8, damaged in every way; the chip has to judge each one right
+    hostile_race    examples/race.s, which has to find out what is on the pins, with a storm in front of every device, or another device that is cut off in the middle of a bit.  The right rules
+                    have to win all the same, and a hole in the data has to be admitted.  Then the data objects from uo6 are damaged on their way to toolchain/do_parser.py
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
 
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
@@ -17,8 +19,7 @@ tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/
     python3 adversary.py pauses [runs of each kind]        what the learner makes of a clean line with the same pause behind every byte
     python3 adversary.py damage [frames of each kind]      how much of the damage an 8-bit CRC lets through, and what a limit for LEN is worth
 
-The programs in here are part of the tests, not of examples/.  The frame format is that of BACKLOG.md, J7.  It does not say which CRC-8 is meant and what it covers;
-here it is the polynomial 0x07, least significant bit first like the UART, from 0, over everything between 55 and the CRC.
+The programs in here are part of the tests, not of examples/.  The frame format is that of docs/ISA.md, section 7: what one chip sends on uo6, another one can judge.
 """
 import bisect
 import math
@@ -27,8 +28,12 @@ import random
 import sys
 from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 
-from board import CLK, ILLEGAL, I2cTarget, Scenario, SpiTarget, Uart, run_on_model, uart_decode, uart_wave, words_of
+from board import CLK, ILLEGAL, I2cTarget, Race, Scenario, SpiTarget, Talk, Uart, in_order, run_on_model, uart_decode, uart_wave, words_of
+from do_parser import Parser
+from fuzz import race as draw_race
+from rules import Rule
 import asm
 
 asm_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples")
@@ -233,15 +238,17 @@ class LineStorm(Uart):
 
 
 # ================================================================== binary DO frames
-# To the host go DO_ID, SLOT, FLAGS, TS, LEN and the payload as they arrive, and then the verdict: 1 good, 0 not.  Every `in` feeds the CRC.  A byte with a wrong stop bit counts as
+# To the host go DO_ID, SLOT, FLAGS, TS, LEN and the payload as they arrive, and then the verdict: 1 good, 0 not.  The CRC takes the highest bit of a byte first and the UART sends the
+# lowest one first, so the CRC cannot be fed by `in`: each byte is shifted out once more, on a pin that nobody looks at, in 10 of the 60 clocks before its stop bit.  A byte with a wrong stop bit counts as
 # a byte, but it leaves flag 1 behind, and then the frame is not good, whatever its CRC says.  The length is used before the CRC has confirmed it.  So one above LONGEST ends the
 # frame at once with a 0, or a single wrong bit could swallow 255 bytes of good frames.
-LONGEST = 32
+LONGEST = 16                                   # what do_stream.sv sends at most
 DO_GATE = """
         .equ RATE 1000000
-        .equ LONGEST 32
+        .equ LONGEST 16
+        .equ SPARE uo5
         .thread 1
-        mov cfg, CRC_RX | inpin(ui0)
+        mov cfg, CRC_TX | TXMSB | inpin(ui0)
         mov per, period(60000000, RATE)
         mov frac, frac(60000000, RATE)
         mov polyl, 0xE0
@@ -287,6 +294,9 @@ byte:   wait fall ui0 | thalf
         bph ui0, byte
         mov x, 8
 bit:    wait tick | in | djnz bit
+        mov osr, isr
+        mov x, 8
+again:  out SPARE | djnz again
         wait tick
         bph ui0, back
         setf 1
@@ -297,9 +307,8 @@ back:   mov pc, y
 def crc8(data):
     crc = 0
     for b in data:
-        crc ^= b
-        for _ in range(8):
-            crc = crc >> 1 ^ (0xE0 if crc & 1 else 0)
+        for i in range(7, -1, -1):             # one bit after the other, the highest one first
+            crc = (crc << 1 & 0xFF) ^ (7 if (crc >> 7 ^ b >> i) & 1 else 0)
     return crc
 
 
@@ -506,6 +515,7 @@ class HostileLearner(Scenario):
         self.bit, self.blocks, self.slow, self.dense, self.gaps = bit, blocks, slow, dense, gaps
         wave, self.t, _ = storm(self.rng, attacks, bit, 3 * bit)
         self.calm, self.began, self.was = self.t, 0, (0, 0)
+        self.others, self.beside = random.Random(f"others-{seed}"), 0xE
         self.edges, self.window = [], None     # the clocks in which the line has changed; when the learner counted for its last credible answer
         self.wave = deque(wave)
         # a Manchester signal whose halves have the three clocks that docs/ISA.md asks for, and one for the sampling, is no UART
@@ -602,7 +612,9 @@ class HostileLearner(Scenario):
             self.rx = self.wave.popleft()[1]
         if self.rx != was:
             self.edges.append(self.c)
-        return 0xFE | self.rx, 0xFF
+        if self.others.random() < .4:         # the other pins of the learner carry something else, much busier, and it was told to look at RX only
+            self.beside ^= 2 << self.others.randrange(3)
+        return 0xF0 | self.beside | self.rx, 0xFF
 
     def finished(self):
         return self.say is not None and self.c > self.say + 60 * self.bit
@@ -744,6 +756,161 @@ class HotShift(Scenario):
         assert all(abs(t - starts[0] - 10 * i * grid) < 1 for i, t in enumerate(starts)), "thread 0 was disturbed"
 
 
+# ================================================================== the race in bad company
+WIRE = ("bit", "cut", "insert", "delete", "garbage", "sync", "twice")
+
+
+def damaged_wire(rng, frames, share=.3):
+    """The bytes of these frames, some of them damaged, and the frames that are not.  The end of the line is long enough for every wrong LEN."""
+    out, whole = bytearray(), []
+    open_ = None                               # the frame before, if it was cut off, and where it begins
+    for f in frames:
+        b = bytearray(f)
+        kind = rng.choice(WIRE) if rng.random() < share else None
+        if kind == "bit":
+            b[rng.randrange(len(b))] ^= 1 << rng.randrange(8)
+        elif kind == "cut":
+            del b[rng.randrange(1, len(b)):]
+        elif kind == "insert":
+            b.insert(rng.randrange(1, len(b)), rng.getrandbits(8))
+        elif kind == "delete":
+            del b[rng.randrange(len(b))]
+        elif kind == "garbage":                # in front of it, so the frame is whole
+            b[:0] = bytes(rng.getrandbits(8) for _ in range(rng.randrange(1, 30)))
+        elif kind == "sync":                   # the beginning of a frame that never comes
+            b[:0] = b"\xAA\x55" + bytes((rng.getrandbits(8), rng.randrange(8), rng.getrandbits(8)))[:rng.randrange(4)]
+        elif kind == "twice":                  # its first half and then all of it, as after a reset of the sender
+            b[:0] = b[:rng.randrange(2, len(b))]
+        if open_:
+            mend(out, whole, *open_, b)
+        open_ = (bytes(f), len(out)) if len(b) < len(f) and f.startswith(bytes(b)) else None
+        if bytes(b[-len(f):]) == bytes(f):
+            whole.append(bytes(f))
+        out += b
+    if open_:
+        mend(out, whole, *open_, bytes(30))
+    return bytes(out) + bytes(30), whole
+
+
+def mend(out, whole, frame, at, behind):
+    """A frame that was cut off, if what follows is just its missing end: nobody could say to which of the two that belongs, so it stays whole."""
+    if (bytes(out[at:]) + bytes(behind)).startswith(frame):
+        out[at:] = frame
+        whole.append(frame)
+
+
+def parsed(rng, data):
+    """In pieces of any size, as they come from a serial port."""
+    parser, got, i = Parser(), [], 0
+    while i < len(data):
+        n = rng.choice((1, 2, 7, 64))
+        got += parser.feed(data[i:i + n])
+        i += n
+    return [f.to_bytes() for f in got]
+
+
+def judge(sent, whole, got):
+    """Which frames were never sent, a matter of chance for a CRC of 8 bits.  Every whole one has to be there, in order, and none twice.  A strange one has up to 25 bytes, so it can hide three whole ones."""
+    strange, at, lost = [f for f in got if f not in sent], 0, 0
+    for f in whole:
+        try:
+            at = got.index(f, at) + 1
+        except ValueError:
+            lost += 1
+    assert lost <= 3 * len(strange), "a damaged frame has cost a whole one"
+    assert not Counter(f for f in got if f in sent) - Counter(sent), "a frame has come out twice"
+    return strange
+
+
+def as_learned(rule, objects):
+    """What the rules of the learner make of a device that follows `rule`: words of 8 bits, for a clocked link the highest bit first, taken at the rising edge.  None: it cannot be said, because the data
+    change just there, or because the stop bit is taken for data."""
+    if rule.mode == "clocked":
+        if rule.clkinv:
+            return None
+        lines = [[b ^ rule.datainv for b in in_order(o, rule)] for o in objects]
+        return [[int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)] for bits in lines if len(bits) % 8 == 0]       # else it is no whole number of words
+    if rule.code == "levels":
+        return objects if rule.bits == 8 and not rule.msb else None
+    return []                                  # it does not know the sync header, so it says nothing
+
+
+class HostileRace(Race):
+    """The storms are on some of the pins that the next device will use, so for the receivers they are part of the signal.  A device that is cut off leaves its pins as they are.
+    With RACE_AUTO the learner can be asked because of a storm, and then it can be the one who finds the rules of the next device.  Slot 7 leads then, and keeps the lead from the slot in the
+    dictionary that is right, too: its words are as whole.  What comes out may differ in the order of the bits.  `shadowed` counts it; docs/ARCHITECTURE_WHITEPAPER.md, section 5.5."""
+    REST = 12                                  # symbols between a storm and the next device
+    LEARNED = 0x5A
+
+    def __init__(self, rules, talks, attacks, seed=0, **kw):
+        """attacks: for each device what is on the line before it: ("device", rule, share of its time after which it is cut off), or (pin, [(kind, length in symbols)])"""
+        rng, waves = random.Random(f"race-{seed}"), []
+        for (slot, _), attack in zip(talks, attacks):
+            events, length, unit = [], 0.0, float(rules[slot].clocks)
+            for a in attack:
+                if a[0] == "device":
+                    _, rule, share = a
+                    talk = Talk(rng, rule, [[rng.getrandbits(rule.bits) for _ in range(3)] for _ in range(8)], 0.0)
+                    end = talk.end * share
+                    events += [(t, p, v) for t, p, v in talk.out if t < end]
+                else:
+                    wave, end, _ = storm(rng, a[1], unit, 0.0)
+                    events += [(t, a[0], v) for t, v in wave]
+                length = max(length, end)
+            waves.append((events, length + self.REST * unit))
+        talks = [(slot, dict(kw_, pause=waves[i + 1][1] if i + 1 < len(waves) else kw_.get("pause", 4000))) for i, (slot, kw_) in enumerate(talks)]
+        super().__init__(rules, talks, seed, start=50 + waves[0][1], lost_ok=True, **kw)
+        begins = [50.0] + [t.end for t in self.talks[:-1]]
+        self.events = deque(sorted([*self.events, *((t + b, p, v) for b, (events, _) in zip(begins, waves) for t, p, v in events)], key=lambda x: x[0]))
+        self.wire, self.auto = rng, kw.get("auto", 1)
+
+    def check(self, e):
+        frames = self.frames()                 # which are whole, whatever has happened on the pins
+        times = self.times(frames)
+        out = {slot: b"".join(f.payload for f in frames if f.slot == slot) for slot in range(8)}
+        self.shadowed = 0
+        for t in list(self.talks):
+            if self.auto and bytes(b for i, o in enumerate(t.objects) if i not in t.bad for b in o)[-6:] not in out[t.slot] and out[7]:
+                self.shadowed += 1
+                leads = [f.slot for f, us in zip(frames, times) if f.payload and us <= t.end / 60 + 2][-1:]
+                assert leads == [7], f"at the end of the device of slot {t.slot} not slot 7 leads, but {leads}"
+                whole = [o for i, o in enumerate(t.objects) if i not in t.bad]            # a frame that ends inside a word is no good for slot 7 either
+                t.slot, t.bad, objects = 7, [], as_learned(t.rule, whole)
+                if objects is None:
+                    self.talks.remove(t)
+                else:
+                    t.objects = objects
+        super().check(e)
+        for f in frames:
+            rule = self.rules.get(f.slot)
+            assert f.lane == f.slot % 2 and f.do_id == (rule.do_id if rule else self.LEARNED), f"lane or DO_ID of {f}"
+            assert f.mode == rule.mode if rule else f.mode in ("single", "clocked"), f"mode of {f}"
+        for t in self.talks:
+            _, holes, strange = self.follow(bytes(t.reign[2]), bytes(t.sent))
+            told = sum(f.lost and not f.won and not f.errors for f in t.reign[1])       # not in the data: what was lost before the lead was won, and what was called bad after that
+            assert told <= holes or strange, f"{told} frames of slot {t.slot} tell of a loss, but there are {holes} holes"
+        sent = [f.to_bytes() for f in frames]
+        data, whole = damaged_wire(self.wire, sent)
+        strange = judge(sent, whole, parsed(self.wire, data))
+        assert len(strange) <= 2 + (len(sent) - len(whole)) / 40, f"{len(strange)} frames that nobody has sent, of {len(sent) - len(whole)} damaged ones"      # the CRC allows 1 in 256
+
+    def times(self, frames):
+        """TS without the overflow, in microseconds.  Compared with the place of the frame on the line: what it tells of has happened after SLOT of the frame before was sent, and before its own.  A lead can
+        be won while the last frame of the other lane is still to come, but not before what that one tells of."""
+        begin = self.line.index(1)
+        _, starts = uart_decode(self.line[begin:], self.BIT)
+        at, out, before, slack = 0, [], 0.0, 3
+        for f in frames:
+            slot = (begin + starts[at + 3]) / 60
+            at += len(f.to_bytes())
+            us = f.ts + 65536 * math.floor((slot + slack - f.ts) / 65536)
+            least = (out[-1] if out else 0) if f.won else before
+            assert us >= least - slack, f"{f} is sent at {slot:.0f} us, and the one in front of it at {before:.0f}"
+            out.append(us)
+            before = slot
+        return out
+
+
 # ================================================================== from a seed
 def unknown_baud(rng, seed, wide):
     return UnknownBaud(round(log_uniform(rng, 9_600 if wide else 150_000, 3_000_000)), n=rng.randrange(3, 16), seed=seed, low=rng.random() < .4)
@@ -774,6 +941,67 @@ def malformed_do(rng, seed, wide):
     return MalformedDo(round(log_uniform(rng, 400_000 if wide else 800_000, 1_000_000)), kinds, longest, seed, rng.uniform(-.01, .01), rng.random() < .4, pop_rate=rng.choice((1.0, .005)))      # the second: 200 clocks for a byte, so that some wait in the FIFO
 
 
+def in_lanes(d, uarts):
+    """The same race with its UART rules in this lane, and those that say more, clocked ones and ones with a CRC, in the other one.  Slot 7 stays free."""
+    slots = {}
+    for weak in (True, False):
+        some = [s for s in sorted(d["rules"]) if weak == (d["rules"][s].mode != "clocked" and not d["rules"][s].crc)]
+        slots.update(zip(some, range(uarts if weak else 1 - uarts, 7, 2)))
+    return dict(d, rules={slots[s]: r for s, r in d["rules"].items()}, talks=[(slots[s], kw) for s, kw in d["talks"]])
+
+
+def long_enough(rng, rules, slot, objects, broken=0):
+    """More objects in front of these, if the chip may take that long to find them, and how many it may need.  broken: in front of the last ones there are so many with damaged ones among them.  docs/FIRMWARE.md gives every slot of the lane up to 256 edges, and behind a storm any of them can be the first one.  Then it needs 15 points, if the other lane has as many:
+    one for a word of a UART, four for a clocked object or one with a CRC; and the first one was not seen from its beginning.  On the random boards, without a storm, the devices are shorter."""
+    need = 256 * sum(s % 2 == slot % 2 for s in (*rules, 7))
+    edges = len(Talk(random.Random(0), rules[slot], objects, 0.0).out)
+    n = math.ceil(len(objects) * need / edges) + (6 if rules[slot].mode == "clocked" or rules[slot].crc else 17)
+    more = rng.choices(objects, k=max(n + broken - len(objects), 0))
+    return [[rng.getrandbits(rules[slot].bits) for _ in o] for o in more] + objects, n
+
+
+def fewer_bits(rng, d):
+    """The random boards have clocked rules with the highest bit first only for words of 8 bits."""
+    for slot, r in d["rules"].items():
+        if r.mode == "clocked" and r.msb and rng.random() < .5:
+            r = d["rules"][slot] = replace(r, bits=rng.randrange(4, 8))
+            for who, kw in d["talks"]:
+                if who == slot:
+                    kw["objects"] = [[w & (1 << r.bits) - 1 for w in o] for o in kw["objects"]]
+
+
+def hostile_race(rng, seed, wide, uarts=None, auto=None, behind=None):
+    """behind: not longer devices, but so many more objects at their ends.  uarts: the lane of the UART rules.  With RACE_AUTO it is lane 1, that of slot 7, as docs/FIRMWARE.md asks.  What the learner makes of a storm is mostly a UART, and in the lane of the known
+    UARTs it never keeps the rules of a clocked link waiting."""
+    d = draw_race(rng)[1]
+    d["auto"] = d["auto"] if auto is None else auto
+    if d["auto"] or uarts is not None:
+        d = in_lanes(d, 1 if uarts is None else uarts)
+    fewer_bits(random.Random(f"bits-{seed}"), d)
+    attacks = []
+    for slot, kw in d["talks"]:
+        r = d["rules"][slot]
+        pins = [i for i, role in enumerate(r.pins) if role != "-"]
+        some = []
+        for pin in rng.sample(pins, rng.randrange(1, len(pins) + 1)):
+            some.append((pin, [(rng.choice(STORMS + ("cut", "square", "manchester")), rng.uniform(10, 300 if wide else 60)) for _ in range(rng.randrange(1, 4))]))
+        if rng.random() < .4:                  # a protocol that nobody has described, broken off in the middle of a bit
+            some = [("device", Rule(rng.uniform(8, 40), tuple(rng.sample(("data", "clock", "frame", "-"), 4)), 0, "clocked", bits=rng.randrange(4, 9)) if rng.random() < .5 else
+                     Rule(rng.uniform(8, 40), tuple("data" if i == pins[0] else "-" for i in range(4)), 0, bits=rng.randrange(5, 9)), rng.uniform(.2, .95))]
+        attacks.append(some)
+        kw["error"] = rng.uniform(-.01, .01)
+        longer, as_drawn = random.Random(f"longer-{seed}-{slot}"), kw["objects"]
+        if r.crc or r.mode == "clocked":       # some of its objects are broken as well, and nothing of them may come out.  Two in a row cost the lead, so behind the last one there is time to find it again
+            damage = rng.choice((0, .1))
+            kw["objects"], n = long_enough(longer, d["rules"], slot, kw["objects"], 20 if damage else 0)
+            kw.update(damage=damage, clean=n, strict=True)
+        else:
+            kw["objects"], _ = long_enough(longer, d["rules"], slot, kw["objects"])
+        if behind is not None:
+            kw["objects"] = as_drawn + [[longer.getrandbits(r.bits) for _ in as_drawn[0]] for _ in range(behind)]
+    return HostileRace(d["rules"], d["talks"], attacks, seed, auto=d["auto"], bit=d["bit"])
+
+
 def stalled_host(rng, seed, wide):
     n = rng.randrange(6, 9)
     first = rng.randrange(n - 5)
@@ -802,7 +1030,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, stalled_host)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host)}
 
 
 def draw(kind, seed, wide=False):

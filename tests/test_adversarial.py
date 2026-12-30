@@ -11,6 +11,9 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tb"))
 import adversary as adv  # noqa: E402
 from board import run_on_model  # noqa: E402
+import do_parser  # noqa: E402
+import emu_model  # noqa: E402
+from rules import Rule  # noqa: E402
 
 SEEDS = int(os.environ.get("ADVERSARIAL_SEEDS", "8"))
 WORKERS = min(8, max((os.cpu_count() or 1) // 2, 1))
@@ -223,14 +226,17 @@ def test_the_limit_for_the_length_is_exact(limit, kind):
 
 
 def test_the_frame_parser_knows_a_crc():
-    """The check value of this CRC-8 (reflected 0x07, from 0) worked out bit by bit as a polynomial division, and one frame by hand."""
+    """The CRC-8 of docs/ISA.md, section 7, worked out as a polynomial division, its published check value, and one frame by hand.  And it is the format that toolchain/do_parser.py reads."""
     data = b"123456789"
-    bits = [b >> i & 1 for b in data for i in range(8)] + [0] * 8
+    bits = [b >> i & 1 for b in data for i in range(7, -1, -1)] + [0] * 8
     for i in range(len(bits) - 8):             # x^8 + x^2 + x + 1
         if bits[i]:
             for k in (0, 6, 7, 8):
                 bits[i + k] ^= 1
-    assert adv.crc8(data) == sum(b << i for i, b in enumerate(bits[-8:]))
+    assert adv.crc8(data) == int("".join(map(str, bits[-8:])), 2) == 0xF4
+    frame = bytes(adv.do_frame(random.Random(3), [7, 8, 9]))
+    (f,) = adv.Parser().feed(frame)
+    assert f.payload == bytes([7, 8, 9]) and f.to_bytes() == frame and adv.LONGEST == do_parser.MAX_PAYLOAD
     body = [1, 2, 3, 0, 4, 2, 0xAA, 0x55]
     too_long = [(b, 1) for b in [0xAA, 0x55, 1, 2, 3, 0, 4, adv.LONGEST + 1]]
     assert adv.do_parse(too_long + [(b, 1) for b in adv.do_frame(random.Random(0), [])])[0][1][0]      # nothing is swallowed
@@ -282,6 +288,86 @@ def test_every_instruction_matters(name):
     text = [line.split(";")[0].split(":", 1)[-1].strip() for line in source.split("\n")]
     text = [t for t in text if t and not t.startswith(".")]
     assert {text[a] for a in left} <= set(SPARE[name]), [(a, text[a]) for a in left]
+
+
+# ------------------------------------------------------------------ the race: with these mistakes some storm has to win
+def raced(seed, change=None):
+    """Why this race fails.  `change` breaks the chip or the receiver after it has been drawn."""
+    s = adv.draw("hostile_race", seed)
+    if change:
+        change(s)
+    return why(s)
+
+
+def race_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        return raced(seed, lambda s: BROKEN[name](s, m))
+
+
+def receiver(old, new):
+    with open(os.path.join(adv.asm_dir, "race.s"), encoding="utf-8") as f:
+        text = f.read()
+    assert text.count(old) == 1
+    return lambda s, m: setattr(s, "words", adv.asm.assemble(text.replace(old, new), defines={"AUTO": "RACE_AUTO" if s.auto else 0}).words)
+
+
+BROKEN = {
+    "a stop bit that is low is good": receiver("bpl ui0, stop", "nop"),
+    "a wrong CRC is good": receiver("bne y, 0, wrong", "nop"),
+    "a leader is never too silent": lambda s, m: m.setattr(emu_model.Race, "PATIENCE", (1 << 30, 1 << 30)),
+}
+
+
+@pytest.mark.parametrize("name", BROKEN)
+def test_a_broken_race_is_noticed(name):
+    assert any(parallel(race_fails, [(name, seed) for seed in range(16)])), name
+
+
+def test_what_the_learner_makes_of_a_known_link():
+    """It cannot see the order of the bits.  So a link whose lowest bit comes first, which a rule in the dictionary describes, can come out with its bits reversed behind a storm, from slot 7."""
+    rule = Rule(20, ("clock", "data", "frame"), 4, "clocked")
+    assert adv.as_learned(rule, [[0x01, 0xE4]]) == [[0x80, 0x27]]
+    assert adv.as_learned(Rule(20, ("clock", "data", "frame"), 4, "clocked", bits=4, msb=True, datainv=True), [[1, 2], [3]]) == [[0xED]]
+    s = in_lane(0, "lanes-3057")
+    run_on_model(s)
+    first = s.talks[0]
+    assert s.shadowed == 1 and first.slot == 7 and first.rule.mode == "clocked" and not first.rule.msb
+    assert {f.do_id for f in first.reign[1]} == {s.LEARNED}, "the verdict leaves the DO_ID of slot 7 alone"
+
+
+def in_lane(uarts, name, behind=None):
+    """A race with RACE_AUTO.  The signal is the same for both lanes, only the numbers of the slots are not."""
+    return adv.hostile_race(random.Random(name), int(name.split("-")[1]), False, uarts, 1, behind)
+
+
+def test_with_the_learner_the_uart_rules_belong_into_the_odd_slots():
+    """Behind a storm the learner found a UART on a pin of a clocked link.  Its bytes are all 00, but their stop bits are good, so slot 7 keeps the lead, and the right rules, in the same lane, are never tried."""
+    with pytest.raises(AssertionError, match="slot 7 has never led to the end"):
+        run_on_model(in_lane(0, "hostile_race-2049", 0))
+    run_on_model(in_lane(1, "hostile_race-2049", 0))
+
+
+# ------------------------------------------------------------------ the data objects on their way to the host
+def test_the_parser_loses_no_whole_frame():
+    """Thousands of damaged captures.  A CRC of 8 bits lets something through now and then; as long as it does not, every whole frame has to be found."""
+    rng, strange, damaged = random.Random(5), 0, 0
+    for _ in range(3000):
+        sent = [do_parser.DataObject(rng.getrandbits(8), rng.randrange(8), rng.getrandbits(8), rng.getrandbits(16), bytes(rng.choice((0xAA, 0x55, rng.getrandbits(8))) for _ in range(rng.randrange(17)))).to_bytes()
+                for _ in range(8)]
+        data, whole = adv.damaged_wire(rng, sent, .5)
+        damaged += len(sent) - len(whole)
+        strange += len(adv.judge(sent, whole, adv.parsed(rng, data)))
+    assert damaged > 5000 and strange < damaged / 100, (strange, damaged)
+
+
+def test_a_parser_that_skips_a_damaged_frame_is_noticed(monkeypatch):
+    """The easy mistake: to go on behind the end that a damaged header has claimed."""
+    def skip(self, n):
+        del self.buf[:9 if n == 1 and self.buf[:2] == do_parser.SYNC else n]
+    monkeypatch.setattr(do_parser.Parser, "_skip", skip)
+    with pytest.raises(AssertionError, match="has cost a whole one"):
+        test_the_parser_loses_no_whole_frame()
 
 
 def test_damage_is_what_it_says():

@@ -61,6 +61,7 @@ module learner_props (
     always_ff @(posedge clk) rst_was <= rst_n;
     `IF_THEN(a_reset, !rst_was, result == '0 && {unit_n, unit_d} == '0)                       // no answer before the first question
     `ALWAYS(a_status, result[15] == done && result[14] == (state != IDLE))
+    `IF_THEN(a_told, result[8], unit_d != '0)                        // slot 7 is never empty behind a verdict: race_props.sv
     `IF_THEN(a_ok, credible, done && unit_n != '0)
 
     // ------------------------------------------------------------------ it comes to an end when it is told to

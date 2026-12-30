@@ -32,7 +32,7 @@ module handshake_props #(
     end
     wire ok = started;
 `ifndef IN_CORE
-    always_comb if (!started) assume (!run_next);
+    always_comb if (!started) assume (!run && !run_next);                         // as in timer_props.sv, a_first
 `endif
 
     wire on     = run && !halted;

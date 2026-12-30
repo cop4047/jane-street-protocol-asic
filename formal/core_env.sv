@@ -31,6 +31,10 @@ module core_props #(
     input wire [1:0][7:0]    tx_wr_d,
     input wire [1:0][AW-1:0] raddr, npc,
     input wire [1:0]    tx_pop, rx_push,
+    input wire          race_on, do_tx,                                   // section 7: the pins have the names of their roles, uo6 belongs to the data objects,
+    input wire [1:0]    drain, kill,                                      // a thread is held, and it starts again
+    input wire [1:0][63:0] rule,
+    input wire [15:0]   out_q,
     input wire [1:0]    h_run,
     input wire          h_prog_we,
     input wire [AW-1:0] h_addr,
@@ -65,9 +69,9 @@ module core_props #(
     always_ff @(posedge clk) started <= 1'b1;
     wire ok = rst_n;
 
-    // What proto_host_spi guarantees; host_props.sv proves both.
-    always_comb assume (rst_n || !h_run_we);
-    always_comb assume (!(h_run_we && h_prog_re));
+    // What proto_host_spi guarantees; host_props.sv proves both, and top_props.sv that it is this host.
+    `GIVEN(g_no_run, rst_n || !h_run_we)
+    `GIVEN(g_no_read, !(h_run_we && h_prog_re))
 
     `ALWAYS(a_run_next, run_next == (h_run_we ? h_run : run))
     `IF_NEXT(a_run, 1'b1, run == $past(run_next))
@@ -89,10 +93,17 @@ module core_props #(
         if (!rst_n) {s1, s2} <= '0;
         else        {s1, s2} <= {uio_in, ui_in, s1};
     `ALWAYS(a_sync, in_lvl == s2 && sync_s1 == s1)                         // the second half makes the first one inductive
-    `ALWAYS(a_see, thr_lvl == {2{in_lvl}} && thr_edge == {2{in_edge}} && thr_flags == {2{flags}} && thr_out_q == {2{uio_out, uo_out}} && thr_oe_q == {2{uio_oe}})
+    `ALWAYS(a_see, thr_flags == {2{flags}} && thr_out_q == {2{out_q}} && thr_oe_q == {2{uio_oe}})
+    for (genvar t = 0; t < 2; t++) begin : g_see
+        logic [3:0] lvl4, edg4;
+        named_pins u_names (.lvl(in_lvl[3:0]), .edg(in_edge[3:0]), .rule(rule[t]), .n_lvl(lvl4), .n_edg(edg4));
+        `ALWAYS(a_names, thr_lvl[t] == {in_lvl[15:4], race_on ? lvl4 : in_lvl[3:0]} && thr_edge[t] == {in_edge[15:4], race_on ? edg4 : in_edge[3:0]})
+    end
+    // Only uo6 is not simply the register of the programs, and it only during a race
+    `ALWAYS(a_uo, {uio_out, uo_out} == {out_q[15:7], race_on ? do_tx : out_q[6], out_q[5:0]})
 
     // A pin changes only if a thread wants it to; if both do, thread 0 wins, separately for level and enable.  Of a flag, setting wins.
-    wire [15:0] level = {uio_out, uo_out};
+    wire [15:0] level = out_q;
     for (genvar i = 0; i < 16; i++) begin : g_pin
         `IF_NEXT(a_first, t_out_we[0][i], level[i] == $past(t_out_d[0][i]))
         `IF_NEXT(a_second, !t_out_we[0][i] && t_out_we[1][i], level[i] == $past(t_out_d[1][i]))
@@ -123,7 +134,8 @@ module core_props #(
         `IF_THEN(a_stopped, !run[t], !tx_pop[t] && !rx_push[t])
         // the store delivers word 0 for the first clock of a thread, and then what the thread asks for
         `IF_THEN(a_start, !run[t] && run_next[t], raddr[t] == '0)
-        `IF_THEN(a_next, run[t], raddr[t] == npc[t])
+        `IF_THEN(a_next, run[t] && !kill[t], raddr[t] == npc[t])
+        `IF_THEN(a_again, run[t] && kill[t], raddr[t] == '0)
         `IF_THEN(a_read, !run[t] && h_prog_re && sel, raddr[t] == h_addr)
         `ALWAYS(a_write, mem_we[t] == (h_prog_we && sel) && mem_waddr[t] == h_addr && mem_wdata[t] == h_prog_d)
         // with this the proofs of the FIFOs and of the threads are about the same bytes
@@ -131,9 +143,35 @@ module core_props #(
         `ALWAYS(a_ports, tx_wr[t] == (h_push && sel) && rx_rd[t] == (h_pop && sel))
         `ALWAYS(a_strobes, thr_tx_pop[t] == tx_rd[t] && thr_rx_push[t] == rx_wr[t] && tx_rd[t] == tx_pop[t] && rx_wr[t] == rx_push[t])
         `ALWAYS(a_wants, thr_wants[t] == {t_out_we[t], t_out_d[t], t_oe_we[t], t_oe_d[t], t_set[t], t_clr[t]})
-        `ALWAYS(a_thread, thr_run[t] == run[t] && thr_run_next[t] == run_next[t] && thr_instr[t] == t_instr[t])
+        `ALWAYS(a_thread, thr_run[t] == (run[t] && !drain[t]) && thr_run_next[t] == (run_next[t] && !kill[t]) && thr_instr[t] == t_instr[t])
         `ALWAYS(a_status, thr_tx_empty[t] == (t_txl[t] == '0) && thr_rx_full[t] == (t_rxl[t] == DEPTH))
         `REACH(c_swap, !run[t] && $past(run[t]) && t_txl[t] == DEPTH && t_rxl[t] != '0)
+    end
+endmodule
+
+// "During a race the pins have the names of their roles": ui0 is the first data pin, ui1 the clock, ui2 the frame signal, ui3 the other data pins; several pins of a role are
+// joined by OR, and an edge of any of them counts.  The inversions of the rule are on ui0 and ui1.  Here each pin asks what it is, one after the other.
+module named_pins (
+    input wire [3:0]    lvl, edg,
+    input wire [63:0]   rule,                                             // word 2, 7:0: 1 clock, 2 data, 3 frame; word 3: 14 clock inverted, 15 data inverted
+    output logic [3:0]  n_lvl, n_edg
+);
+    logic had;                                                            // a data pin was there already
+    always_comb begin
+        {n_lvl, n_edg, had} = '0;
+        for (int p = 0; p < 4; p++)
+            case ({rule[33 + 2*p], rule[32 + 2*p]})
+                2'd1:    begin n_lvl[1] |= lvl[p]; n_edg[1] |= edg[p]; end
+                2'd3:    begin n_lvl[2] |= lvl[p]; n_edg[2] |= edg[p]; end
+                2'd2:    begin
+                             if (had) begin n_lvl[3] |= lvl[p]; n_edg[3] |= edg[p]; end
+                             else     begin n_lvl[0] |= lvl[p]; n_edg[0] |= edg[p]; end
+                             had = 1'b1;
+                         end
+                default: ;
+            endcase
+        n_lvl[0] ^= rule[63];
+        n_lvl[1] ^= rule[62];
     end
 endmodule
 
@@ -146,7 +184,7 @@ module pll_glue_props (
     input wire        ask_load, ask_half, got_tick,                 // the ports of the thread
     input wire        clr, en, load, half, tick,                    // the ports of proto_dpll
     input wire [15:0] n, d,
-    input wire [3:0]  sig_r,                                        // sget
+    input wire [4:0]  sig_r,                                        // sget
     input wire [15:0] sig_q
 );
     logic started = 1'b0, run_was = 1'b0;
@@ -159,17 +197,100 @@ module pll_glue_props (
     wire [15:0] val  = instr[24] ? instr[15:0] : sig_d;
     `ALWAYS(a_ports, clr == !run_next && en == (run && !halted) && load == ask_load && half == ask_half && got_tick == tick)
     `IF_THEN(a_clear, started && !run_was, n == '0 && d == '0)          // also in the first clock after a reset
-    `ALWAYS(a_sget, sig_r == instr[19:16] && (sig_r != 4'd0 || sig_q == n) && (sig_r != 4'd1 || sig_q == d))
-    `IF_NEXT(a_n, run_next, n == (($past(sput) && $past(instr[19:16]) == 4'd0) ? $past(val) : $past(n)))
-    `IF_NEXT(a_d, run_next, d == (($past(sput) && $past(instr[19:16]) == 4'd1) ? $past(val) : $past(d)))
+    wire [4:0]  number = {instr[25], instr[19:16]};
+    `ALWAYS(a_sget, sig_r == number && (number != 5'd0 || sig_q == n) && (number != 5'd1 || sig_q == d))
+    `IF_NEXT(a_n, run_next, n == (($past(sput) && $past(number) == 5'd0) ? $past(val) : $past(n)))
+    `IF_NEXT(a_d, run_next, d == (($past(sput) && $past(number) == 5'd1) ? $past(val) : $past(d)))
     `REACH(c_tick, got_tick && en && n == 16'd2 && d == 16'd5)
 endmodule
+
+// The dictionary, the race and the data objects: from docs/ISA.md, section 7, what a program reads and writes, and the wires between the three units.  What each of them does
+// with it: dict_props.sv, race_props.sv, stream_props.sv.
+module race_glue_props (
+    input wire             clk, rst_n, race_on,
+    input wire [1:0]       run, go, halted,                         // go: and not held by the race
+    input wire [1:0][31:0] instr,
+    input wire [1:0][15:0] operand,
+    input wire [3:0]       in_edge,
+    input wire [15:0]      learn_q,                                 // of the learner
+    input wire [7:0]       roles, unit_n,
+    input wire [15:0]      unit_d,
+    input wire [1:0][63:0] rule,
+    // the ports: r_ proto_race, d_ rule_dict, s_ do_stream
+    input wire [1:0]       r_run, r_we, r_clocked, r_has_crc, r_push,
+    input wire             r_edg, r_ln_done, r_ln_ok,
+    input wire [1:0][15:0] r_d,
+    input wire [1:0][1:0]  r_crc_id,
+    input wire [1:0]       d_we,
+    input wire [1:0][3:0]  d_a,
+    input wire [1:0][15:0] d_wd,
+    input wire [35:0]      d_verdict,                               // unit_n, unit_d, line
+    input wire [1:0]       s_push,
+    input wire [1:0][7:0]  s_push_d, s_do_id,
+    input wire [1:0][1:0]  s_mode,
+    input wire             s_baud_we,
+    input wire [7:0]       s_baud_d,
+    // both ends of all other wires between the three
+    input wire [39:0]      race_out, dict_stream_in,
+    input wire [13:0]      stream_out, race_in,
+    input wire [7:0]       valid_out, valid_in,
+    input wire [5:0]       slot_out, slot_in,
+    input wire [201:0]     unit_says, core_hears                    // the outputs that leave the three units, and the wires on which proto_core listens to them
+);
+    logic started = 1'b0;
+    always_ff @(posedge clk) started <= 1'b1;
+    wire ok = rst_n;
+    logic [1:0][4:0] number;
+    logic [1:0]      sput;
+    for (genvar t = 0; t < 2; t++) begin : g
+        assign sput[t]   = go[t] && !halted[t] && instr[t][31:27] == 5'b11001;
+        assign number[t] = {instr[t][25], instr[t][19:16]};
+        `ALWAYS(a_race, r_we[t] == (sput[t] && number[t] == 5'd9) && (!r_we[t] || r_d[t] == operand[t]))
+        `ALWAYS(a_do, s_push[t] == (sput[t] && number[t] == 5'd10) && r_push[t] == s_push[t] && (!s_push[t] || s_push_d[t] == operand[t][7:0]))
+        `ALWAYS(a_dict, d_we[t] == (sput[t] && number[t][4:2] == 3'b100 && !race_on) && (!d_we[t] || d_wd[t] == operand[t]))
+        `IF_THEN(a_place, number[t][4], d_a[t] == number[t][3:0])
+        // word 1: 15:8 DO_ID; word 2: 9:8 mode; word 3: 12 there is a CRC, 11:10 the polynomial of its hypothesis
+        `ALWAYS(a_rule, s_do_id[t] == rule[t][31:24] && s_mode[t] == rule[t][41:40] && r_clocked[t] == (rule[t][41:40] == 2'd1) && r_has_crc[t] == rule[t][60] && r_crc_id[t] == rule[t][59:58])
+    end
+    wire [1:0] to_baud = {2{!race_on}} & sput & {number[1] == 5'd11, number[0] == 5'd11};
+    `ALWAYS(a_baud, s_baud_we == (to_baud != '0) && (!s_baud_we || s_baud_d == (to_baud[0] ? operand[0][7:0] : operand[1][7:0])))
+    // The verdict of the learner.  "Not taken: one that is not credible, one with a line code, and a clocked one without a frame signal"
+    logic frame;
+    always_comb begin
+        frame = 1'b0;
+        for (int p = 0; p < 4; p++) if (2'(roles >> 2*p) == 2'd3) frame = 1'b1;
+    end
+    `ALWAYS(a_verdict, r_ln_done == learn_q[15] && r_ln_ok == (learn_q[8] && learn_q[3:2] == 2'd0 && !(learn_q[1:0] == 2'd1 && !frame)) && d_verdict == {unit_n, unit_d, learn_q[3:0], roles})
+    `ALWAYS(a_wires, r_run == run && r_edg == (in_edge != '0) && race_out == dict_stream_in && stream_out == race_in && valid_out == valid_in && slot_out == slot_in)
+    `ALWAYS(a_heard, unit_says == core_hears)
+`ifdef IN_JOINT
+    always_comb assume (!rst_n || !learn_q[8] || unit_d != '0);               // the only thing that `joint` takes from outside: learner_props.sv, a_told
+`endif
+    `REACH(c_both, race_on && sput == 2'b11 && number[0] == 5'd10 && number[1] == 5'd9)
+    `REACH(c_late, race_on && sput[0] && number[0] == 5'd16)
+endmodule
+
+bind proto_core race_glue_props u_race_glue (
+    .clk, .rst_n, .race_on, .run, .go(run & ~drain), .halted, .instr({t_instr[1], t_instr[0]}), .operand({g_thr[1].u_thread.sig_d, g_thr[0].u_thread.sig_d}),
+    .in_edge(in_edge[3:0]), .learn_q(u_learner.result), .roles(u_learner.roles), .unit_n(u_learner.unit_n), .unit_d(u_learner.unit_d), .rule(u_dict.rule),
+    .r_run(u_race.run), .r_we(u_race.we), .r_clocked(u_race.clocked), .r_has_crc(u_race.has_crc), .r_push(u_race.push), .r_edg(u_race.edg), .r_ln_done(u_race.ln_done),
+    .r_ln_ok(u_race.ln_ok), .r_d(u_race.d), .r_crc_id(u_race.crc_id),
+    .d_we(u_dict.we), .d_a(u_dict.a), .d_wd(u_dict.wd), .d_verdict({u_dict.unit_n, u_dict.unit_d, u_dict.line}),
+    .s_push(u_stream.push), .s_push_d(u_stream.push_d), .s_do_id(u_stream.do_id), .s_mode(u_stream.mode), .s_baud_we(u_stream.baud_we), .s_baud_d(u_stream.baud_d),
+    .race_out({u_race.on, u_race.off, u_race.slot, u_race.leader, u_race.lead, u_race.drain, u_race.bad, u_race.good, u_race.works, u_race.strip, u_race.win, u_race.trip, u_race.clear,
+               u_race.install, u_race.flip, 9'd0}),
+    .dict_stream_in({u_stream.on, u_stream.off, u_stream.slot, u_stream.leader, u_stream.lead, u_stream.drain, u_stream.bad, u_stream.good, u_stream.works, u_stream.strip, u_stream.win,
+                     u_stream.trip, u_stream.clear, u_dict.install, u_dict.flip, 9'd0}),
+    .stream_out({u_stream.level, u_stream.cut, u_stream.drained}), .race_in({u_race.level, u_race.cut, u_race.drained}), .valid_out(u_dict.valid), .valid_in(u_race.valid),
+    .slot_out(u_race.slot), .slot_in(u_dict.slot),
+    .unit_says({u_stream.tx, u_race.ln_arm, u_race.on, u_race.drain, u_race.kill, u_race.q, u_dict.q, u_dict.rule, 3'd0}),
+    .core_hears({do_tx, ln_arm, race_on, drain, kill, race_q, rule_q, rule, 3'd0}));
 
 // The learner and the CRC hunter exist once and belong to both threads.  From docs/ISA.md, section 6: what a program reads and writes with sget and sput, and what the
 // two units see.  What they make of it is another matter: learner_props.sv, and for the hunter only the lockstep tests.
 module unit_glue_props (
     input wire             clk, rst_n,
-    input wire [1:0]       run, halted,
+    input wire [1:0]       run, halted,                             // run: and not held by the race
     input wire [1:0][31:0] instr,
     input wire [1:0][15:0] operand, got,                            // of sput; what sget delivers
     input wire [15:0]      in_lvl, in_edge,
@@ -184,23 +305,25 @@ module unit_glue_props (
     input wire [3:0]       h_frames,
     input wire [1:0]       bit_we, bit_d,
     input wire             hunt_on, hunt_t,                         // where the RTL keeps the two
-    input wire [8:0]       resets                                   // of every unit that has one
+    input wire             ln_arm,                                  // the race asks the learner, and then it wins against both threads
+    input wire [1:0][15:0] race_q, rule_q,                          // race_glue_props
+    input wire [11:0]      resets                                   // of every unit that has one
 );
     logic started = 1'b0;
     always_ff @(posedge clk) started <= 1'b1;
     wire ok = rst_n;
 
-    a_resets: assert property (@(posedge clk) resets == {9{rst_n}});        // the proofs of the units begin with a reset, so each of them has to get it
+    a_resets: assert property (@(posedge clk) resets == {12{rst_n}});        // the proofs of the units begin with a reset, so each of them has to get it
 
     logic [1:0] to_learn, to_hunt;
     always_comb
         for (int t = 0; t < 2; t++) begin
-            to_learn[t] = run[t] && !halted[t] && instr[t][31:27] == 5'b11001 && instr[t][19:16] == 4'd2;
-            to_hunt[t]  = run[t] && !halted[t] && instr[t][31:27] == 5'b11001 && instr[t][19:16] == 4'd7;
+            to_learn[t] = run[t] && !halted[t] && instr[t][31:27] == 5'b11001 && {instr[t][25], instr[t][19:16]} == 5'd2;
+            to_hunt[t]  = run[t] && !halted[t] && instr[t][31:27] == 5'b11001 && {instr[t][25], instr[t][19:16]} == 5'd7;
         end
     wire [15:0] learn = to_learn[0] ? operand[0] : to_learn[1] ? operand[1] : 16'd0;        // thread 0 wins
     wire [15:0] hunt  = to_hunt[0]  ? operand[0] : to_hunt[1]  ? operand[1] : 16'd0;
-    `ALWAYS(a_learn, l_arm == learn[0] && l_stop == learn[1] && (!l_arm || l_mask == learn[7:4]))
+    `ALWAYS(a_learn, l_arm == (learn[0] || ln_arm) && l_stop == (learn[1] && !ln_arm) && (!l_arm || l_mask == (ln_arm ? 4'd0 : learn[7:4])))
     `ALWAYS(a_pins, l_lvl == in_lvl[3:0] && l_edg == in_edge[3:0])
     `ALWAYS(a_hunt, h_start == hunt[0] && h_stop == hunt[1] && h_arm == hunt[2])
 
@@ -225,17 +348,18 @@ module unit_glue_props (
     for (genvar t = 0; t < 2; t++) begin : g
         logic [15:0] want;
         always_comb
-            case (instr[t][19:16])
-                4'd2:    want = l_result;
-                4'd3:    want = {8'd0, l_roles};
-                4'd4:    want = {8'd0, l_unit_n};
-                4'd5:    want = l_unit_d;
-                4'd6:    want = l_pairs;
-                4'd7:    want = {4'd0, h_frames, 2'd0, left == 5'd1, left != '0, best};
-                4'd8:    want = h_alive;
-                default: want = 16'd0;
+            case ({instr[t][25], instr[t][19:16]})
+                5'd2:    want = l_result;
+                5'd3:    want = {8'd0, l_roles};
+                5'd4:    want = {8'd0, l_unit_n};
+                5'd5:    want = l_unit_d;
+                5'd6:    want = l_pairs;
+                5'd7:    want = {4'd0, h_frames, 2'd0, left == 5'd1, left != '0, best};
+                5'd8:    want = h_alive;
+                5'd9:    want = race_q[t];
+                default: want = instr[t][25] ? rule_q[t] : 16'd0;
             endcase
-        `IF_THEN(a_sget, instr[t][19:16] > 4'd1, got[t] == want)     // 0 and 1: pll_glue_props
+        `IF_THEN(a_sget, instr[t][25] || instr[t][19:16] > 4'd1, got[t] == want)     // 0 and 1: pll_glue_props
     end
     `REACH(c_conflict, &to_learn && operand[0][1:0] == 2'd2 && operand[1][1:0] == 2'd1)
     `REACH(c_other, h_bit_we && who && bit_we[0] && bit_d[0] != bit_d[1])
@@ -243,24 +367,24 @@ module unit_glue_props (
 endmodule
 
 bind proto_core unit_glue_props u_unit_glue (
-    .clk, .rst_n, .run, .halted, .instr({t_instr[1], t_instr[0]}), .operand({g_thr[1].u_thread.sig_d, g_thr[0].u_thread.sig_d}),
+    .clk, .rst_n, .run(run & ~drain), .halted, .ln_arm, .race_q, .rule_q, .instr({t_instr[1], t_instr[0]}), .operand({g_thr[1].u_thread.sig_d, g_thr[0].u_thread.sig_d}),
     .got({g_thr[1].u_thread.sig_q, g_thr[0].u_thread.sig_q}), .in_lvl, .in_edge,
     .l_lvl(u_learner.lvl), .l_edg(u_learner.edg), .l_mask(u_learner.arm_mask), .l_arm(u_learner.arm), .l_stop(u_learner.stop),
     .l_result(u_learner.result), .l_pairs(u_learner.pairs), .l_unit_d(u_learner.unit_d), .l_roles(u_learner.roles), .l_unit_n(u_learner.unit_n),
     .h_bit_we(u_hunter.bit_we), .h_bit_d(u_hunter.bit_d), .h_start(u_hunter.start), .h_stop(u_hunter.stop), .h_arm(u_hunter.arm),
     .h_alive(u_hunter.alive), .h_frames(u_hunter.frames),
     .bit_we({g_thr[1].u_thread.bit_we, g_thr[0].u_thread.bit_we}), .bit_d({g_thr[1].u_thread.bit_d, g_thr[0].u_thread.bit_d}), .hunt_on, .hunt_t,
-    .resets({u_sync.rst_n, u_learner.rst_n, u_hunter.rst_n, g_thr[1].u_pll.rst_n, g_thr[0].u_pll.rst_n, g_thr[1].u_tx.rst_n, g_thr[0].u_tx.rst_n, g_thr[1].u_rx.rst_n, g_thr[0].u_rx.rst_n}));
+    .resets({u_dict.rst_n, u_race.rst_n, u_stream.rst_n, u_sync.rst_n, u_learner.rst_n, u_hunter.rst_n, g_thr[1].u_pll.rst_n, g_thr[0].u_pll.rst_n, g_thr[1].u_tx.rst_n, g_thr[0].u_tx.rst_n, g_thr[1].u_rx.rst_n, g_thr[0].u_rx.rst_n}));
 
 bind proto_core pll_glue_props u_pll_glue0 (
-    .clk, .rst_n, .run(run[0]), .run_next(run_next[0]), .halted(halted[0]), .instr(t_instr[0]), .sig_d(g_thr[0].u_thread.sig_d),
+    .clk, .rst_n, .run(run[0] && !drain[0]), .run_next(run_next[0] && !kill[0]), .halted(halted[0]), .instr(t_instr[0]), .sig_d(g_thr[0].u_thread.sig_d),
     .ask_load(g_thr[0].u_thread.pll_load), .ask_half(g_thr[0].u_thread.pll_half), .got_tick(g_thr[0].u_thread.pll_tick),
     .clr(g_thr[0].u_pll.clr), .en(g_thr[0].u_pll.en), .load(g_thr[0].u_pll.load), .half(g_thr[0].u_pll.half), .tick(g_thr[0].u_pll.tick),
     .n(g_thr[0].u_pll.n), .d(g_thr[0].u_pll.d),
     .sig_r(t_sig_r[0]), .sig_q(g_thr[0].u_thread.sig_q));
 
 bind proto_core pll_glue_props u_pll_glue1 (
-    .clk, .rst_n, .run(run[1]), .run_next(run_next[1]), .halted(halted[1]), .instr(t_instr[1]), .sig_d(g_thr[1].u_thread.sig_d),
+    .clk, .rst_n, .run(run[1] && !drain[1]), .run_next(run_next[1] && !kill[1]), .halted(halted[1]), .instr(t_instr[1]), .sig_d(g_thr[1].u_thread.sig_d),
     .ask_load(g_thr[1].u_thread.pll_load), .ask_half(g_thr[1].u_thread.pll_half), .got_tick(g_thr[1].u_thread.pll_tick),
     .clr(g_thr[1].u_pll.clr), .en(g_thr[1].u_pll.en), .load(g_thr[1].u_pll.load), .half(g_thr[1].u_pll.half), .tick(g_thr[1].u_pll.tick),
     .n(g_thr[1].u_pll.n), .d(g_thr[1].u_pll.d),

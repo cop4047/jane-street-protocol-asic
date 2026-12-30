@@ -27,13 +27,12 @@ module timer_props #(
         run_was <= run_next;
     end
     wire ok = started;
-    // A thread never runs without having been cleared before: proven in proto_core, assumed for a thread alone.  Not `run == run_was`: in the first clock of a reset
-    // `run` is 0 at once, and the registers follow at the end of that clock.
+    // Nothing runs in the first clock of all, when no register has a value yet: proven in proto_core, assumed for a thread alone.  That is all.  A thread that runs in the very clock
+    // behind the one in which it was cleared is no mistake: the race of J7 starts a thread again in this way, c_again.  a_reset says that it finds nothing of what was before.
 `ifdef IN_CORE
-    `IF_THEN(a_run, run, run_was)
+    a_first: assert property (@(posedge clk) (started || (!run && !run_next)));
 `else
-    always_comb assume (!run || run_was);
-    always_comb if (!started) assume (!run_next);
+    always_comb if (!started) assume (!run && !run_next);
 `endif
 
     // ------------------------------------------------------------------ from docs/ISA.md, not from the RTL
@@ -139,6 +138,7 @@ module timer_props #(
     `IF_NEXT(a_frozen, run_next && !active, $stable(tcnt) && $stable(tacc) && $stable(tick) && $stable(phase) && $stable(overrun) && $stable(pc) && $stable(halted) && $stable(illegal))
     `IF_THEN(a_reset, !run_was, tcnt == '0 && tacc == '0 && !tick && !overrun && per == '0 && !had && !phase && !halted && !illegal)
 
+    `REACH(c_again, active && !run_was && $past(run && tcnt != '0))
     `REACH(c_twice, $past(event_did && again && instr[9:8] == 2'd2) && event_on && instr[9:8] == 2'd2 && man_tx)
     `REACH(c_carry, run && had && expire && gap == {1'b0, per_was} + 17'd1 && per_was == 16'd2)
     `REACH(c_lost, run && overrun)

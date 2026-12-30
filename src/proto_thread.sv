@@ -32,6 +32,16 @@ module proto_thread #(
     input  wire  [3:0]    flags,
     output logic [3:0]    flag_set,
     output logic [3:0]    flag_clr,
+    // signal units: registers of sget and sput, the second time base, and what `in` delivers
+    output logic [3:0]    sig_r,
+    output logic          sig_we,
+    output logic [15:0]   sig_d,
+    input  wire  [15:0]   sig_q,
+    input  wire           pll_tick,
+    output logic          pll_load,         // restart the time base, with half a period if pll_half
+    output logic          pll_half,
+    output logic          bit_we,
+    output logic          bit_d,
     // status for the host
     output logic [AW-1:0] pc,
     output logic          halted,
@@ -52,7 +62,7 @@ module proto_thread #(
     // ------------------------------------------------------------------ state
     logic [15:0] x, y, z, osr, isr, per;
     logic [7:0]  frac;
-    logic [12:0] cfg;                       // the reserved bits do not exist
+    logic [13:0] cfg;                       // the reserved bits do not exist
     logic [31:0] crc, poly;
     logic [15:0] tcnt;                      // timer: clocks to go
     logic [7:0]  tacc;                      // accumulated fraction
@@ -69,6 +79,7 @@ module proto_thread #(
     wire       cfg_txcrc  = cfg[8];
     wire       cfg_crcinv = cfg[9];
     wire       cfg_resync = cfg[10];
+    wire       cfg_pll    = cfg[13];
     wire       lc_nrzi    = cfg[11];                    // line codes 1 (NRZI) and 3 (NRZI with bit stuffing: USB)
     wire       lc_usb     = (cfg[12:11] == 2'd3);
     wire       man_tx     = (cfg[12:11] == 2'd2) && !cfg_resync;
@@ -81,7 +92,8 @@ module proto_thread #(
     wire is_br   = (instr[31:28] == 4'b1001) && (instr[27:24] != BR_RESERVED);
     wire is_fifo = (instr[31:28] == 4'b1010);
     wire is_ctl  = (instr[31:28] == 4'b1011);
-    wire is_ill  = !(is_ev || is_alu || is_br || is_fifo || is_ctl);
+    wire is_sig  = (instr[31:28] == 4'b1100);
+    wire is_ill  = !(is_ev || is_alu || is_br || is_fifo || is_ctl || is_sig);
 
     wire [2:0] ev_aop  = instr[23:21];
     wire [3:0] ev_apin = instr[20:17];
@@ -102,7 +114,8 @@ module proto_thread #(
     // A Manchester receiver ignores edges until the timer has expired once since the last edge; that expiry is not a tick.
     wire       shut    = man_rx && !phase;
     wire       expire  = (per != '0) && (tcnt == '0);
-    wire       ticks   = expire && !shut;
+    wire       due     = cfg_pll ? pll_tick : expire;
+    wire       ticks   = due && !shut;
     wire       avail   = tick || ticks;
     wire [2:0] wkind   = is_ev ? instr[30:28] : is_ctl ? instr[23:21] : W_NONE;
     wire       w_lvl   = in_lvl[instr[27:24]];
@@ -132,7 +145,7 @@ module proto_thread #(
     // One packed view of all registers, highest number first.  (Not a function: in a continuous assignment a function is only
     // evaluated again when its arguments change, not when a register does.)
     wire [15:0][15:0] rf = {{oe_q, out_q[15:8]}, {8'd0, out_q[7:0]}, in_lvl, 16'(pc), poly[31:16], poly[15:0], crc[31:16], crc[15:0],
-                            {3'd0, cfg}, {8'd0, frac}, per, isr, osr, z, y, x};
+                            {2'd0, cfg}, {8'd0, frac}, per, isr, osr, z, y, x};
     wire [15:0] ra = rf[is_ev ? R_X : is_alu ? instr[19:16] : rsel];
     wire [15:0] rb = instr[24] ? instr[15:0] : rf[instr[3:0]];
 
@@ -161,9 +174,9 @@ module proto_thread #(
             default:    alu = shr;
         endcase
 
-    wire        wr_en = fin && (is_alu || br_djnz || ev_djnz || (is_fifo && !ff_push && ff_ready));
+    wire        wr_en = fin && (is_alu || (is_sig && !instr[27]) || br_djnz || ev_djnz || (is_fifo && !ff_push && ff_ready));
     wire [3:0]  wr_r  = is_ev ? R_X : rsel;
-    wire [15:0] wr_d  = is_alu ? alu : is_fifo ? (ff_high ? {tx_data, 8'd0} : {8'd0, tx_data}) : sum[15:0];
+    wire [15:0] wr_d  = is_alu ? alu : is_sig ? sig_q : is_fifo ? (ff_high ? {tx_data, 8'd0} : {8'd0, tx_data}) : sum[15:0];
 
     // ------------------------------------------------------------------ serial data path
     wire is_out   = (ev_aop == A_OUT) || (ev_aop == A_OUTOD) || (ev_aop == A_OUTDIFF);
@@ -250,6 +263,13 @@ module proto_thread #(
     assign flag_set = ctl_go ? instr[11:8]  : 4'd0;
     assign flag_clr = ctl_go ? instr[15:12] : 4'd0;
 
+    // ------------------------------------------------------------------ signal units
+    assign sig_r  = instr[19:16];
+    assign sig_we = done && is_sig && instr[27];
+    assign sig_d  = rb;
+    assign bit_we = shift_rx;
+    assign bit_d  = rx_dec;
+
     // ------------------------------------------------------------------ next address
     logic br_take;
     always_comb
@@ -285,7 +305,9 @@ module proto_thread #(
     wire        restart = ctl_go && (instr[1:0] != 2'b00);
     wire        resync  = cfg_resync && in_edge[cfg[3:0]] && !shut;
     wire        tclr    = ctl_go && instr[6];
-    wire [15:0] t_first = (restart ? !instr[1] : man_rx) ? per : {1'b0, per[15:1]};
+    assign      pll_load = restart || resync;
+    assign      pll_half = restart ? instr[1] : !man_rx;
+    wire [15:0] t_first = pll_half ? {1'b0, per[15:1]} : per;
     wire [8:0]  t_acc   = {1'b0, tacc} + {1'b0, frac};
     wire        t_lost  = tick && ticks && !consume && !tclr && !restart && !resync;
 
@@ -295,7 +317,7 @@ module proto_thread #(
             tacc <= '0;
             tick <= 1'b0;
         end else if (active) begin
-            if (restart || resync) begin
+            if (pll_load) begin
                 tcnt <= (t_first == '0) ? '0 : t_first - 16'd1;
                 tacc <= '0;
                 tick <= 1'b0;
@@ -333,7 +355,7 @@ module proto_thread #(
             overrun <= (overrun && !(ctl_go && instr[4])) || t_lost;
             rxovf   <= (rxovf && !(ctl_go && instr[4])) || (is_fifo && ff_push && ff_nb && rx_full);
             if (restart || (man_rx && resync) || (phase && (man_go || usb_go))) phase <= 1'b0;
-            else if (man_go || (usb_go && sixth) || (man_rx && expire)) phase <= 1'b1;
+            else if (man_go || (usb_go && sixth) || (man_rx && due)) phase <= 1'b1;
             if (usb_go) ones <= (!usb_bit || sixth || phase) ? '0 : ones + 1'b1;
             if (ev_go && ev_in) rx_last <= rx_lvl;
             stufferr <= (stufferr && !(ctl_go && instr[4])) || (usb_go && !is_out && phase && rx_dec);
@@ -351,7 +373,7 @@ module proto_thread #(
                     R_ISR:   isr         <= wr_d;
                     R_PER:   per         <= wr_d;
                     R_FRAC:  frac        <= wr_d[7:0];
-                    R_CFG:   cfg         <= wr_d[12:0];
+                    R_CFG:   cfg         <= wr_d[13:0];
                     R_CRCL:  crc[15:0]   <= wr_d;
                     R_CRCH:  crc[31:16]  <= wr_d;
                     R_POLYL: poly[15:0]  <= wr_d;
@@ -363,7 +385,7 @@ module proto_thread #(
 `ifndef SYNTHESIS
     // everything that tb/test_core.py compares with the model, as one word because reading many signals is slow
     wire [15:0]  dbg_pc = 16'(pc);
-    wire [235:0] dbg = {x, y, z, osr, isr, per, frac, 3'd0, cfg, crc, poly, dbg_pc, tcnt, tacc, tick, overrun, rxovf, illegal, halted,
+    wire [235:0] dbg = {x, y, z, osr, isr, per, frac, 2'd0, cfg, crc, poly, dbg_pc, tcnt, tacc, tick, overrun, rxovf, illegal, halted,
                          phase, ones, rx_last, stufferr, 1'b0};
     wire         unused_dbg = &{1'b0, dbg};
 `endif

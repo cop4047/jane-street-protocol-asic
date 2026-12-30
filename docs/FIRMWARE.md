@@ -6,6 +6,8 @@ of each file says which bytes the host exchanges with it.
 | File | Thread | Instructions | Pins | What it does |
 |---|---:|---:|---|---|
 | `uart.s` | 0 and 1 | 11 + 12 | TX `uo0`, RX `ui0` | 8N1 in both directions at once |
+| `auto_uart.s` | 0 and 1 | 19 + 28 | TX `uo0`, RX `ui0` | the same without a bit rate: it measures the one of the other side and follows it when it changes |
+| `learn.s` | 0 | 19 | `ui0`–`ui3`, listens only | tells the host what is on the pins: clock, data and frame, pairs, symbol length, line code (docs/ISA.md, section 6) |
 | `spi_controller.s` | 0 | 23 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | modes 0–3, frames of 1–255 bytes |
 | `spi_target.s` | 1 | 25 (CPHA 0), 21 (CPHA 1) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | modes 0–3, MISO released while CS# is high |
 | `i2c_controller.s` | 0 | 33 | SDA `uio0`, SCL `uio1` | START, repeated START, STOP, ACK/NACK; waits for a target that stretches SCL |
@@ -22,6 +24,10 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | Program | Limit | Reason |
 |---|---|---|
 | UART | the other side may be 3 % off in either direction up to 3 Mbaud | At 3 Mbaud a bit has 20 clocks. The receiver is ready for the next start bit 3 clocks after the middle of the stop bit. |
+| UART without a bit rate | 9 to 130 clocks per bit (6.6 Mbaud to 460,800 baud) | At 7 clocks the sender leaves gaps between its bytes. Slower lines than this work in single tests, but the measured rate can be 1.3 % off |
+| | the first 50 bytes or so are lost, and so is everything until the line has been high for 11 bits | It learns from about 180 edges, then it has to find a start bit |
+| | after a change of the rate it learns again when a stop bit is low | At a rate that happens to give correct stop bits, wrong bytes can arrive before that: up to 20 in the tests |
+| | the measured rate is up to 1 % off | Pauses of any length between the bytes are in the average |
 | SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
 | | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
 | SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |

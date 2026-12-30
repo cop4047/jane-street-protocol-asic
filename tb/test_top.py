@@ -43,7 +43,7 @@ def outputs(dut):
 @cocotb.test()
 async def test_identity_and_status_after_reset(dut):
     h = await boot(dut)
-    assert await h.command(ID, 0, [0] * 5) == (0, [0x50, 0x45, 0x01, 0x63, 0x50])
+    assert await h.command(ID, 0, [0] * 5) == (0, [0x50, 0x45, 0x02, 0x63, 0x50])
     for t in range(2):
         assert set((await h.status(t)).values()) == {0}
     assert outputs(dut) == (0, 0, 0)
@@ -127,7 +127,7 @@ async def test_shortest_chip_select_times(dut):
     await h.run(2)
     for i in range(60):
         await Timer(CLK_PS + i * CLK_PS // 60, unit="ps")
-        assert await h.command(ID, i & 1, [0] * 4) == (0x30, [0x50, 0x45, 0x01, 0x63]), i
+        assert await h.command(ID, i & 1, [0] * 4) == (0x30, [0x50, 0x45, 0x02, 0x63]), i
         assert (await h.command(STATUS, 1, [0]))[1] == [0xC0], i
 
 

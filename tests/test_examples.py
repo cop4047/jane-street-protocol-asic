@@ -6,7 +6,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tb"))
-from board import SCENARIOS, I2cBus, Ethernet, I2cController, SpiController, SpiLoop, SpiTarget, Uart, Usb, run_on_model, usb_packets  # noqa: E402
+from board import SCENARIOS, AutoUart, I2cBus, Ethernet, I2cController, SpiController, SpiLoop, SpiTarget, Uart, Usb, run_on_model, usb_packets  # noqa: E402
 
 SEEDS = int(os.environ.get("EXAMPLE_SEEDS", "3"))
 
@@ -20,6 +20,11 @@ def test_scenario(group, name):
             raise AssertionError(f"seed {seed}: {e}") from e
 
 
+@pytest.mark.parametrize("seed", range(6))
+def test_the_fastest_line_without_a_bit_rate(seed):
+    run_on_model(AutoUart((9,), seed=seed))
+
+
 def i2c_judged_by(rate, slower, seed):
     s = I2cController(rate, seed=seed)
     s.bus = I2cBus(0, slower)
@@ -28,6 +33,7 @@ def i2c_judged_by(rate, slower, seed):
 
 @pytest.mark.parametrize("make", [
     lambda s: Uart(3_000_000, .08, n=20, seed=s),
+    lambda s: AutoUart((7,), seed=s),
     lambda s: SpiController(0, 6_000_000, delay=3, seed=s),
     lambda s: SpiController(1, 6_000_000, delay=3, seed=s),
     lambda s: SpiTarget(0, 10, (16, 16), lead=3, seed=s),

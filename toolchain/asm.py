@@ -113,7 +113,7 @@ def evaluate(text, names):
 # ------------------------------------------------------------------ statements
 IDENT = r"[A-Za-z_]\w*"
 KEYWORDS = (set(isa.REGS) | set(isa.ALU) | set(isa.CONDS) | set(isa.CTL) | set(isa.AOPS) | set(isa.EV_BRANCH) | set(FUNCS) | set(isa.CFG)
-            | {"wait", "in", "pull", "push", "setf", "clrf", "nop", "drive", "bpin"})
+            | {"wait", "in", "pull", "push", "setf", "clrf", "nop", "drive", "bpin", "sget", "sput"} | set(isa.SIG_BITS))
 
 
 def _args(text, n, mnem):
@@ -174,6 +174,18 @@ def encode(stmt, names, depth):
         hi = r.lower().endswith(".h")
         push = mnem.startswith("push")
         return isa.enc_fifo(push, mnem.endswith(".nb"), hi, _reg(r[:-2] if hi else r, not push))
+    if mnem in ("sget", "sput"):
+        a, b = _args(rest, 2, mnem)
+        sig = (b if mnem == "sget" else a).lower()
+        if sig not in isa.SIGS:
+            raise AsmError(f"'{sig}' is not a signal register")
+        if mnem == "sget":
+            return isa.enc_sig(False, _reg(a, True), isa.SIGS.index(sig))
+        if sig not in isa.SIG_WRITABLE:
+            raise AsmError(f"signal register '{sig}' is read-only")
+        if b.lower() in isa.REGS:
+            return isa.enc_sig(True, 0, isa.SIGS.index(sig), _reg(b))
+        return isa.enc_sig(True, 0, isa.SIGS.index(sig), _int(b, names, -0x8000, 0xFFFF, "immediate") & 0xFFFF, True)
     if mnem == "bpin":                 # bph or bpl, chosen by a constant
         p, level, target = _args(rest, 3, mnem)
         mnem, rest = "bph" if _int(level, names, 0, 1, "level") else "bpl", f"{p}, {target}"
@@ -275,7 +287,7 @@ def assemble(source, depth=DEFAULT_DEPTH, defines=None):
     """`defines` replaces the values of .equ constants: {name: number or expression}."""
     if not 1 <= depth <= MAX_DEPTH:
         raise AsmError(f"depth must be 1..{MAX_DEPTH}")
-    prog, consts, todo, thread = Program(), dict(isa.CFG), [], 0
+    prog, consts, todo, thread = Program(), {**isa.CFG, **isa.SIG_BITS}, [], 0
     defines, used = {k: str(v) for k, v in (defines or {}).items()}, set()
     blocks = []                                   # open .if: [line number, this part is assembled, .else seen, enclosing part is]
 

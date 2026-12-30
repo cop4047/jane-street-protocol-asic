@@ -28,10 +28,21 @@ TIMEOUT_S = int(os.environ.get("MUTATION_TIMEOUT", "1200"))
 # The tests for a file, those that find most first: arguments of run.py
 RANDOM = [("core", "random_programs", str(i)) for i in range(1, 5)]
 CORE = [RANDOM[0], ("core", "directed.*", "0"), *RANDOM[1:], ("random", "test_boards", "1")]
+
+
+def units(*names):
+    return [("units", f"test_{t}", s) for s in "12" for t in names]
+
+
+LEARNER, HUNTER = units("corner_values", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
+DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once")
 PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
 TESTS = {
     "proto_thread.sv": CORE,
-    "proto_core.sv": CORE + PINS,
+    "proto_learner.sv": LEARNER + SHARED,
+    "crc_hunter.sv": HUNTER + SHARED,
+    "proto_dpll.sv": DPLL + LEARNER + CORE,
+    "proto_core.sv": CORE + SHARED + HUNTER + LEARNER + DPLL + PINS,
     "proto_fifo.sv": CORE + PINS,
     "proto_imem.sv": CORE + PINS,
     "proto_sync2.sv": CORE + PINS,
@@ -45,7 +56,24 @@ NO_THREAD = "only seen in the first clock after a reset, when no thread runs and
 SET_FIRST = "every command sets it before anything looks at it"
 ZERO = "right after a reset this loads the status of thread 0, which is 0, as the register is"
 EMPTY = "after a reset the FIFOs are empty, so that there is nothing to pop, and the first edge of SCK clears it"
+COPY = "it copies the pins in every clock, also while nobody has begun to measure"
+IDLE = "the learner is idle after a reset, which sets this to 0 in the next clock"
+NO_HYPOTHESIS = "after a reset no hypothesis is left, and the command that brings them back sets the registers"
+CLEARED = "its user holds it at 0 with `clr` after a reset: the thread is stopped, the learner is idle"
 EQUIVALENT = {
+    ("proto_learner.sv", "if (!rst_n) f <= ["): COPY,
+    ("proto_learner.sv", "if (!rst_n) [f <="): COPY,
+    ("proto_learner.sv", "u <= ['0"): IDLE,
+    ("proto_learner.sv", "[u <= '0"): IDLE,
+    ("proto_learner.sv", "e1 <= ['0 -> '1]; (1 of 3)"): IDLE,
+    ("proto_learner.sv", "[e1 <= '0; -> ;] (1 of 3)"): IDLE,
+    ("crc_hunter.sv", "zeros <= ['0 -> '1]; (1 of 2)"): NO_HYPOTHESIS,
+    ("crc_hunter.sv", "[zeros <= '0; -> ;] (1 of 2)"): NO_HYPOTHESIS,
+    ("crc_hunter.sv", "[ones <= '1; -> ;] (1 of 2)"): NO_HYPOTHESIS,
+    ("proto_dpll.sv", "acc <= ['0 -> '1]; (1 of 2)"): CLEARED,
+    ("proto_dpll.sv", "[acc <= '0; -> ;] (1 of 2)"): CLEARED,
+    ("proto_dpll.sv", "tick <= [1'b0 -> 1'b1]; (1 of 2)"): CLEARED,
+    ("proto_dpll.sv", "[tick <= 1'b0; -> ;] (1 of 2)"): CLEARED,
     ("proto_core.sv", "if (!rst_n) s3 <= ["): NO_THREAD,
     ("proto_core.sv", "if (!rst_n) [s3 <="): NO_THREAD,
     ("proto_host_spi.sv", "[cmd <= C_STATUS"): SET_FIRST,

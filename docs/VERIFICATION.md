@@ -8,14 +8,15 @@ and the RTL on purpose.
 | Command (in `tb/`) | Compares | With |
 |---|---|---|
 | `make core` | `proto_core` with random and directed programs | `model/emu_model.py`: all registers of both threads, pins, enables, flags and FIFO levels, in every clock |
-| `make protocols` | the programs of `examples/` on `proto_core`, 97 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
+| `make units` | time base, learner and CRC hunter in `proto_core` | the same; the signals and CRCs are made without the model |
+| `make protocols` | the programs of `examples/` on `proto_core`, 113 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, bouncing edges, noise, a protocol change in the middle of a bit, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
-| `make formal` | FIFO, timer, waits and handshakes, for any program | properties written from docs/ISA.md, by induction; `formal/run.py` |
+| `make formal` | FIFO, timer, rational time base, waits and handshakes, for any program | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed | the RTL tests have to notice |
@@ -62,6 +63,30 @@ Changing a program can make a test blind. With 16 bits compared, `make mutate` r
 like a preamble by chance. Two more scenarios now contain what these instructions are there for: data with a preamble and an SFD in it when the thread starts in the middle of a frame, and a frame whose
 FCS ends like an SFD.
 
+`auto_uart.s` and `learn.s` are not on the random boards; they have their own scenarios with random data, rates and pauses.
+
+## Unknown signals
+
+`tb/signals.py` makes nine kinds of signals on random pins: UART, RS-485, a redundant pair, SPI, I2C, USB, Manchester, CAN, and two links at once. It knows which pin is what, how long the symbol is and
+which line code it uses, and `make units` and `tests/test_units.py` compare that with the verdict of the learner. The limits in docs/ISA.md, section 6, come from sweeps over some 16,000 such boards on the model.
+
+* **The limits of the decisions need a test of their own.** Real signals are far from them, which is what they were chosen for: the first mutation run showed that `≤` with another constant changed no verdict. `test_corner_values`
+  puts counters on both sides of every limit into the RTL and the model and lets both decide. It alone notices 496 of the 615 changes that are noticed in the three new files.
+* `test_very_slow_signals` has symbols of up to 200,000 clocks and leaves out the clocks in which nothing happens, in the RTL and in the model alike.
+* The CRC frames are built by textbook, highest power first in a register that shifts left, not with the function of the model.
+
+**What a second reviewer found.** A language model from another vendor (Gemini) got the RTL, the model, the programs and the tests, with the order to find faults, twice. Everything it reported was checked by hand; about half was
+right, or right in part:
+
+* `auto_uart.s` could stop for ever: if a new rate became known between two instructions of the sender, it waited for ticks of a time base that stood still, or took *n* of one rate and *d* of another. The program now has
+  a flag for a new rate and looks again after reading. New scenario: everything in the same few clocks. The old program fails with all four seeds tried.
+* A line so slow that no run fits into 16 bits was called credible, with a wrong length.
+* A run a little shorter than half the average counted as no symbol at all.
+* A pin that began late and was busier could send the learner back to its first step again and again.
+* Section 6 of docs/ISA.md was less exact than the RTL in seven places.
+
+It has read the design, not proved it, and it did not see any of this running.
+
 ## Random host traffic
 
 `test_host_link` sends random transactions through the SPI pins: every command, also undefined ones, with up to 258 data bytes, at SCK from clk / 50 to the documented limits and in any phase to the
@@ -78,14 +103,15 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
 
 | File | Changes | Noticed | Make no difference | Missed |
 |---|---:|---:|---:|---:|
-| `proto_thread.sv` | 579 | 579 | 0 | 0 |
-| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 105 | 103 | 2 | 0 |
+| `proto_thread.sv` | 594 | 594 | 0 | 0 |
+| `proto_learner.sv`, `crc_hunter.sv`, `proto_dpll.sv` | 628 | 615 | 13 | 0 |
+| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 182 | 180 | 2 | 0 |
 | `proto_host_spi.sv`, `proto_rst_sync.sv`, top level | 164 | 152 | 12 | 0 |
-| Sum | 848 | 834 | 14 | 0 |
+| Sum | 1,568 | 1,541 | 27 | 0 |
 
-* The unchanged design has to pass the same tests first, a change that does not compile is counted by itself, and a run without a result is never counted as noticed.
-* The first shard of random programs alone finds 578 of the 579 changes of `proto_thread.sv`: a comparison of all registers in every clock leaves little room to hide.
-* The 14 without a difference are listed in `EQUIVALENT`, each with its reason: 11 are reset values that are written before anybody can see them, two are bits of the answer register that never reach a
+* The unchanged design has to pass the same tests first, a change that does not compile is counted by itself (7 more, not in the table), and a run without a result is never counted as noticed.
+* The first shard of random programs alone finds 735 of the 743 changes of `proto_thread.sv` and `proto_core.sv`: a comparison of all registers in every clock leaves little room to hide.
+* The 27 without a difference are listed in `EQUIVALENT`, each with its reason: 24 are reset values that are written before anybody can see them, two are bits of the answer register that never reach a
   sampling edge, and one is a read of the program store whose result nobody looks at.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
@@ -94,7 +120,10 @@ Every test raised CS# after a reset, which clears them, too, but on a board noth
 the chip in the middle of transactions, often in the few clocks after the last bit of a byte, and often leaves CS# low. And a reset synchroniser with one flip-flop less passed everything, because nothing is
 metastable in a simulation; `test_reset_goes_through_two_flip_flops` now looks at the reset inside the chip.
 
-The programs, `make mutate`: 810 of 856 changes are noticed. The other 46, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
+In the signal units it found that nothing tested the limits of the decisions, and that nobody would have noticed a CRC hunter that is on after a reset: the bits received before the first command would have
+counted as a frame. Both have a test now.
+
+The programs, `make mutate`: 940 of 994 changes are noticed. The other 54, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
 
 ## What is not covered
 
@@ -103,4 +132,4 @@ The programs, `make mutate`: 810 of 856 changes are noticed. The other 46, mostl
 * **Not everything is proven.** `make formal` proves the FIFO, the timer, the waits and the byte handshakes for any program and any number of clocks. The ALU, the CRC, the line codes and the commands of the host link have
   only the comparison with the model.
 * **No real devices.** The protocols are checked against models in Python, not against chips, transceivers or analysers.
-* **No second person.** The RTL, the model and the first tests have one author. The proofs and the hostile tests had a review by a second AI model, not by an engineer.
+* **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units (above), the proofs and the hostile tests, not the rest.

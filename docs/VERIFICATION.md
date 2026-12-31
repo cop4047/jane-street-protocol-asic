@@ -15,8 +15,8 @@ and the RTL on purpose.
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
-| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
-| `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
+| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
+| `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects, the bridge; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed | the RTL tests have to notice |
@@ -145,6 +145,13 @@ without it the first byte behind a change from a slow line to a fast one is garb
 another bug at once: the sync header was shifted by the length of a word and lost its first bits. The random boards draw the word length, the bit order, the inversion and the CRC of the other side now. In the first round it also named four changes of the RTL that no test would notice, among them
 a race that ends while an object without room is on its way, after which the bridge would have stayed closed for good. `test_bridge_corners` goes to each of these places and fails if one was not reached.
 
+**Behind a hostile line.** `hostile_bridge` in `tb/adversary.py` puts storms and devices that are cut off in front of each device, damages some of its objects, and lets the host change the other side near the end of the second device. What may be missing in front of the first whole object is worked out from the scoring in docs/ISA.md, and is
+not a number that happened to pass. What crosses is judged where it crosses, so a slow sender does not hide a wrong object. The controls are six bridges that are broken in the model, one at a time (`test_a_broken_bridge_is_noticed`). Two of them went unnoticed at first: one that never shows the words from before the win, and one that shows words before the rules lead.
+The attack now also checks *when* a word becomes visible.
+
+**The proofs had to follow.** They came from a branch without the bridge, and after the merge six of 35 failed: `race`, `joint`, `dict`, `host`, `core`, `chip`. None of the six had found a bug in the RTL. They did not know the lane that only sends, what a sender reads, the pins that go by role, and the new version number. That is written into the properties now, and
+`thread_bridge` has a proof of its own: ARCHITECTURE_WHITEPAPER.md, section 4.4.
+
 ## Random host traffic
 
 `test_host_link` sends random transactions through the SPI pins: every command, also undefined ones, with up to 258 data bytes, at SCK from clk / 50 to the documented limits and in any phase to the
@@ -157,7 +164,7 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
 ## Changed RTL
 
 `tb/mutation_test.py` is adapted from the mutation test of the fpga-pipeline library. There the bugs are chosen by hand, which finds the holes that one suspects. Here the changes are generated: every `&&`, `||`, `==`,
-`!=`, `!`, `~`, `+`, `-`, `&`, `|`, `^`, both branches of every `?:`, every `if`, every sized constant, `'0`, single bit selects, and every register assignment, one at a time.
+`!=`, `!`, `~`, `+`, `-`, `&`, `|`, `^`, both branches of every `?:`, every `if`, every sized constant, `'0`, single bit selects, and every register assignment, one at a time. Since J8 also the limits: `>=` for `>`, `<=` for `<`, and the other way round. These are not in the table; they are below it.
 
 | File | Changes | Noticed | Make no difference | Missed |
 |---|---:|---:|---:|---:|
@@ -173,6 +180,7 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
 * When the race was added, only the files and lines that it has changed were run again; the numbers of the others are from before.
 * The 36 without a difference are listed in `EQUIVALENT`, each with its reason: 31 are reset values that are written before anybody can see them, two are the same number modulo its width, two are bits of the answer register that never reach a
   sampling edge, and one is a read of the program store whose result nobody looks at.
+* The limits, `>` for `>=` and the like, came later: 30 changes in all files, 27 noticed. The other three make no difference: the smaller of two equal numbers is either of them, a register gets the value that it has, and 11 + 4 and 14 + 1 are the 15 at which the score stops.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
 **What it found.** An early run missed ten changes in the reset of the SPI receiver: the bit counter, "a byte is complete", "the command is over" and others could have come out of a reset with another value.

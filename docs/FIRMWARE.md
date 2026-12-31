@@ -49,7 +49,6 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | after a change, some words of the new signal can still come out under the old rules, up to 11 from a UART on the random boards | Until a bad one finds less than 8 points. A CRC does not let them through; clocked rules only look for whole words |
 | | `ui0`–`ui3` carry one link | Edges of an unrelated signal would run down the watchdog |
 | | with `RACE_AUTO` slot 7 belongs to the learner | Give it only a DO_ID, for signals that nobody has described |
-<<<<<<< HEAD
 | Bridge, `bridge.s` | it receives by the even slots only, within the limits of `race.s` | Thread 1 sends, so there is one receiver; it needs longer to find the right rules than two do |
 | | what comes before the rules of the device lead waits, as far as it fits into the 16 words. In the tests nothing of a UART was lost that begins after the chip, and up to 5 frames of 1 to 6 bytes of the others | Nothing crosses that could be wrong |
 | | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
@@ -67,10 +66,8 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | TMS and TDI have to stay until the falling edge | It looks at them up to 10 clocks behind the rising one |
 | PS/2 | clock of the device 10 to 16.7 kHz, as the specification says | |
 | | a clock without a start bit is ignored, and a byte that stops in the middle is dropped within 1 ms, or reported if the host was sending | |
-=======
 | | with `RACE_AUTO` the UART rules belong into the **odd** slots, the lane of slot 7 | What the learner makes of noise is mostly a UART, and if its bytes are all `00` with good stop bits it keeps the lead. A clocked rule in the same lane is then never tried; in the other one it wins |
 | | behind noise slot 7 can lead although a rule in the dictionary fits as well | The learner found the link first, and its words are as whole. Of a clocked link it cannot see the order of the bits: one with the lowest bit first comes out **with its bits reversed**. 3 of 300 races with noise in front of every device, 6 of 300 with the UART rules in the even slots. Who knows all rules leaves `RACE_AUTO` out |
->>>>>>> e3b8050
 | SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
 | | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
 | SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |

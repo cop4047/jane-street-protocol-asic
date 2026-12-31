@@ -1,0 +1,144 @@
+# Submission guide
+
+For the [protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) of Jane Street. What the entry shows, how to check it, and what is still missing before it can be handed in.
+The rules quoted here were read on that page on December 31, 2026. It can change; it counts, not this file.
+
+**State: not ready to submit.** The design, the toolchain, the tests and the write-up are there. What is asked for and missing is a passing GDS and precheck: see [Before the deadline](#before-the-deadline).
+
+## In one minute
+
+A chip for pins, not for protocols: two small processors whose instructions are made of what serial protocols are made of, and three things that a microcontroller with bit-banging does not have.
+
+| | What is new | Where |
+|---|---|---|
+| **It learns** | Nobody tells it what is on four pins. It finds clock, data, frame signal and pairs, the length of a symbol, the line code and the CRC | `proto_learner`, `crc_hunter`; docs/ISA.md, section 6 |
+| **It holds eight rules** | A rule is data, 8 bytes: rate, role of each pin, words, line code, sync header, CRC. Two receivers race on the same signal with different rules, and the one whose words are right leads. If the protocol changes, the watchdog lets go and the race finds the next rule, without a host | `rule_dict`, `proto_race`; section 7 |
+| **It reports by itself** | What it receives leaves on one pin as binary data objects with number, time and CRC, and says when something was lost | `do_stream`; section 7 |
+
+With the bridge between the two threads the same objects go out again in another protocol (`thread_bridge`, section 8, `examples/bridge.s`).
+
+## Try it: a minute, no hardware
+
+Python 3 is enough, without a package.
+
+```
+python3 scripts/demo_cli.py                    # all three parts
+python3 scripts/demo_cli.py learn              # the learner alone
+python3 scripts/demo_cli.py rules              # the dictionary: written by a program, read back by another
+python3 scripts/demo_cli.py stream --capture uo6.bin
+python3 toolchain/do_parser.py uo6.bin         # the same bytes, read by the parser that a host would use
+python3 scripts/demo_cli.py --seed 7 --json    # other pins, rates and data, for a script
+```
+
+**What runs here is the golden model, not the RTL and not a chip.** It executes the programs of `examples/`, assembled by `toolchain/asm.py`. The RTL is compared with this model in every clock by the tests below; that is what connects the demo with the chip. Each answer is compared with what the
+devices have sent, and the exit code is 1 if one is wrong.
+
+### 1. The learner
+
+With seed 1, one of the four signals:
+
+```
+SPI-like link
+    on the wire   ui0=clock ui2=frame ui3=data       clocked      levels       29.639 clocks per symbol
+    the chip says ui0=clock ui2=frame ui3=data       clocked      levels       29.625 clocks per symbol (-0.05 %), after 108 us    right
+```
+
+The first line is what the device does, the second one what `examples/learn.s` has pushed to the host: eight bytes. No rate, pin or protocol was given to it.
+
+### 2. The dictionary
+
+```
+slot 2  DO 0x12  08aa 12bd 8820 1fd5  single       manchester 2.556 Mbit/s    8 bits lsb  crc16+ones+inv  ui2=data
+...
+slot 7  DO 0x77  0000 7700 0000 0000  empty: the learner puts its verdict here
+```
+
+`toolchain/rules.py` makes the bytes of a rule, `examples/rules.s` puts them into the slot, and a second program reads the four words back.
+
+### 3. The race and the data objects
+
+Four devices follow each other on the same pins: a UART, a clocked link, Manchester bursts, and a UART whose rate is in no slot. From here on no host takes part.
+
+```
+      1087 us  DO 0x10  slot 0  lane 0  clocked      [ 0]  lost_lead
+      1187 us  DO 0x12  slot 2  lane 0  single       [12] 07 60 9f 92 d2 3f cb 59 7b ba db 61 won merged
+...
+UART, 2.146 Mbit/s               slot 1 leads: the last 60 of 60 bytes are right, 0 went by while it searched
+clocked link, SCK 3.06 MHz       slot 0 leads: the last 140 of 160 bytes are right, 20 went by while it searched
+Manchester, 2.556 Mbit/s         slot 2 leads: the last 174 of 180 bytes are right, 6 went by while it searched
+unknown UART, 1.638 Mbit/s       slot 7 leads: the last 332 of 500 bytes are right, 168 went by while it searched
+slot 7 now says 1ee8 77d8 8020 0000: 36.630 clocks per bit, the device has 36.633 (-0.01 %)
+```
+
+A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8`, 8N1. The payload is 0 to 16 bytes, so a reader should refuse a larger `LEN` at once.
+
+**What the demo does not hide**
+
+* The search costs bytes. They are counted in the lines above. Behind the first frame of a lead none are lost for lack of space, and the demo fails if one is.
+* A wrong rule can lead for a while. Two UARTs differ in nothing but their stop bits. The demo lists such leads ("false lead") if they happen.
+* The signals that the learner measures have no pauses inside the data other than whole bits. Pauses that are not whole bits make the measured rate up to 5 % wrong, and it takes longer or does not settle: docs/ARCHITECTURE_WHITEPAPER.md, section 5.4, 5.
+* All limits of the programs, with reasons: docs/FIRMWARE.md.
+
+## What is asked for, and where it is
+
+| The page asks for | Here | State |
+|---|---|---|
+| Public repository, open source | – | **open**: no `LICENSE` file; whether the repository is public has to be looked up |
+| RTL | `src/`, 15 files, SystemVerilog | there |
+| Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml` | **open**, below |
+| Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
+| Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
+| Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
+| How AI tools were used | docs/ARCHITECTURE_WHITEPAPER.md, section 6 | there |
+| External parts that the design needs | docs/FIRMWARE.md; README.md, "What this is not" | there |
+| 8x4 tiles in `info.yaml` | `tiles: "8x4"` | there |
+| Gate-level simulation, recommended | `make gates`, on the netlist of Yosys, unit delays | there for synthesis, **open** for the netlist after place and route |
+| Demo, optional | `scripts/demo_cli.py` | there |
+
+The page names flexibility as the main criterion: can the chip be programmed for protocols it was not designed for? The shortest evidence is `examples/`: CAN, JTAG and PS/2 were added as programs. The write-up counts as well, so it says what is *not* shown, too.
+
+## Check the evidence
+
+Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suite, on the PATH or in `$OSS_CAD_SUITE`.
+
+| Question | Command | What a pass means |
+|---|---|---|
+| Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone |
+| Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
+| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | nine kinds of attack, among them a hostile race and a hostile bridge |
+| Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 225 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| Would the tests? | `cd tb && make mutate-rtl` | one operator at a time; hours |
+| Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
+
+What none of these can show is in docs/ARCHITECTURE_WHITEPAPER.md, section 7, and docs/VERIFICATION.md, "What is not covered". Above all: **no layout, no silicon, no real device on the pins**, and that the race finds the right rule is measured, not proven.
+
+## On the board
+
+No chip exists, so nobody has done this. It follows from docs/HOST.md.
+
+1. Select the design, set the clock to 60 MHz, release the reset. A design that is deselected loses power and with it its programs and rules.
+2. SPI mode 0 on `ui5` (SCK), `ui6` (MOSI), `ui7` (CS#), `uo7` (MISO); up to clk / 4 to the chip and clk / 6 from it.
+3. Send `60`: the answer repeats `50 45 04 63`. If not, stop here.
+4. Load `examples/rules.s`, start thread 0 (`50 01`), push nine bytes for each rule, the slot and the eight that `toolchain/rules.py` makes. Stop it again (`50 00`).
+5. Load both threads of `examples/race.s`, start them in the same clock (`50 03`), connect the signal to `ui0` to `ui3` and a serial port at the rate given to `rules.s` to `uo6`.
+6. `python3 toolchain/do_parser.py` reads what that port has recorded.
+
+## Before the deadline
+
+**January 18, 2027, 11:59 p.m. AoE.** The page says that the submission form came by email to those who signed up, and gives asic-competition@janestreet.com for those who have none.
+
+In this order, because the first one can take the longest:
+
+1. **GDS.** Nothing is placed or routed as far as this repository shows. Synthesis: 29,985 cells, 6,782 flip-flops, 0.627 mm², 51.9 % of the placement rows, longest path 10.02 ns without wires (README.md). The program store in flip-flops is more than half of it. J9 in BACKLOG.md is about that: an SRAM macro, or a floorplan that routes in time.
+   GitHub ends a job after 6 hours. For that case the page allows a local run of the flow and the custom GDS action of Tiny Tapeout, which still needs the precheck.
+2. **Precheck.** `gds.yaml` has only the job that builds the GDS. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `precheck`, `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
+   `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
+3. **`docs/info.md`.** The docs check of the flow (`tt_tool.py --check-docs`) fails without this file. It is the data sheet: how it works, how to test, external hardware. The template runs the check in `docs.yaml`, which is missing here, too.
+4. **`LICENSE`.** The owner has to choose one. Without it the repository is not open source, public or not.
+5. **`info.yaml`.** `discord` is empty; it is optional. The description names five protocols, and there are more now.
+6. **One set of numbers.** After the last change of the RTL: tests, proofs, faults, area, gate level, and the tables in README.md and docs/ from that run.
+7. Read the page again, make the repository public, open it without being logged in, send the form.
+
+Before each push: no `.env`, no keys, no logs and no build outputs. `git status --ignored` shows what is left out.

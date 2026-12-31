@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""The chip shows what it can do, without a simulator and without hardware:
+
+    python3 scripts/demo_cli.py learn        nobody tells it what is on four pins; it measures the signal and says which pin is what, how long a symbol is and which line code it uses
+    python3 scripts/demo_cli.py rules        eight rules go into its dictionary, through the program that a host would use, and are read back
+    python3 scripts/demo_cli.py stream       devices with other protocols follow each other on the same pins, the last one by a rule that is in no slot.  The chip finds out which rule fits, or measures one,
+                                             and sends what it receives as binary data objects on uo6
+    python3 scripts/demo_cli.py              all three
+
+    --seed N          other pins, rates and data
+    --json            one JSON object per line instead of the text
+    --capture FILE    the bytes from uo6, just as a serial port would deliver them: python3 toolchain/do_parser.py FILE
+
+What runs here are the programs of examples/ on model/emu_model.py, the reference that the RTL is compared with in every clock (docs/VERIFICATION.md).  It is not the RTL, and not a chip.
+The devices are those of the testbench, tb/board.py.  They stay inside the limits of docs/FIRMWARE.md; above all, the signals that the learner has to measure have no pauses inside a byte or
+between two that are not whole bits.  With such pauses the rate can be up to 5 % wrong, and it takes longer or never settles.  Every answer is compared with what the devices have really sent; the exit code is 1 if a check fails:
+a wrong verdict, a rule that is not read back as it was written, bytes lost for lack of space behind the first frame of a lead, or a device of which not even the last quarter arrives whole.  Rules that lead by mistake for a while are listed, and are no failure.
+"""
+import argparse
+import json
+import os
+import random
+import sys
+from collections import deque
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _d in ("tb", "model", "toolchain"):
+    sys.path.insert(0, os.path.join(ROOT, _d))
+
+import asm  # noqa: E402
+from board import CLK, Talk, uart_decode, words_of  # noqa: E402
+from do_parser import Parser  # noqa: E402
+from emu_model import Emu  # noqa: E402
+from rules import CODES, MODES, ROLES, Rule  # noqa: E402
+
+LEARN_ARM, SLOT_LEARNED = 1, 7
+BAUD = 6                                       # clocks per bit of uo6: 10 Mbaud.  The payload needs room for 9 bytes more in every frame
+WORDS = ("rule_d", "rule_n", "rule_line", "rule_frame")
+
+
+class Chip:
+    """The model, with a host at its byte port and something on ui0 to ui3."""
+
+    def __init__(self):
+        self.e, self.c = Emu(), 0
+        self.levels, self.events, self.uo6 = [1] * 4, deque(), []
+        self.to_chip, self.from_chip = [deque(), deque()], [[], []]
+
+    def load(self, name, defines=None):
+        """Both threads are stopped, get their programs, and start in the same clock."""
+        for t in range(2):
+            self.e.stop(t)
+        self.step(2)
+        for t, words in enumerate(words_of(name, defines)):
+            if words:
+                self.e.load(t, words)
+        for t, words in enumerate(words_of(name, defines)):
+            if words:
+                self.e.start(t)
+
+    def step(self, n=1):
+        for _ in range(n):
+            while self.events and self.events[0][0] <= self.c:
+                _, pin, level = self.events.popleft()
+                self.levels[pin] = level
+            for t in range(2):
+                if self.to_chip[t] and self.e.host_push(t, self.to_chip[t][0]):
+                    self.to_chip[t].popleft()
+                byte = self.e.host_pop(t)
+                if byte is not None:
+                    self.from_chip[t].append(byte)
+            if self.e.race.on:
+                self.uo6.append(self.e.uo_out >> 6 & 1)
+            self.e.step(0xF0 | sum(v << i for i, v in enumerate(self.levels)), 0xFF)
+            self.c += 1
+
+    def until(self, what, limit):
+        """Whether it has happened within so many clocks."""
+        end = self.c + limit
+        while not what() and self.c < end:
+            self.step()
+        return bool(what())
+
+    def attach(self, talks):
+        self.events = deque(sorted((x for t in talks for x in t.out), key=lambda x: x[0]))
+
+
+def roles_text(pins):
+    return " ".join(f"ui{i}={r}" for i, r in enumerate(pins) if r != "-") or "none"
+
+
+def on_pins(rng, *roles):
+    """These roles on pins of their own choice."""
+    pins = ["-"] * 4
+    for role, p in zip(roles, rng.sample(range(4), len(roles))):
+        pins[p] = role
+    return tuple(pins)
+
+
+# ================================================================== 1. the learner
+def learn(seed, out):
+    """examples/learn.s: one command, eight bytes back."""
+    rng, ok = random.Random(f"learn-{seed}"), True
+    signals = [("UART", Rule(rng.uniform(20, 140), on_pins(rng, "data"))),
+               ("SPI-like link", Rule(rng.uniform(8, 40), on_pins(rng, "clock", "data", "frame"), mode="clocked", msb=True)),
+               ("RS-485 pair", Rule(rng.uniform(20, 140), on_pins(rng, "data", "data"), mode="differential")),
+               ("Manchester bursts", Rule(rng.uniform(8, 30), on_pins(rng, "data"), code="manchester", sync=0xD5, crc="crc16+ones+inv"))]
+    for name, rule in signals:
+        chip = Chip()
+        single = rule.mode != "clocked" and rule.code != "manchester"
+        objects = [[rng.getrandbits(8) for _ in range(1 if single else 4)] for _ in range(400 if single else 60)]
+        chip.load("learn.s")
+        chip.attach([Talk(rng, rule, objects, 50.0, jitter=.3, gap=(0, 0))])
+        chip.to_chip[0].append(LEARN_ARM)
+        answered = chip.until(lambda: len(chip.from_chip[0]) >= 8, 400_000)
+        if not answered:
+            out(f"{name}: no answer", kind="learn", signal=name, ok=False)
+            ok = False
+            continue
+        lo, hi, roles, _, _, n, d_lo, d_hi = chip.from_chip[0][:8]
+        verdict = lo | hi << 8                 # docs/ISA.md, section 6, `learn`
+        mode, code = list(MODES)[verdict & 3], list(CODES)[verdict >> 2 & 3]
+        pins = tuple(list(ROLES)[roles >> 2 * i & 3] for i in range(4))
+        clocks = (d_lo | d_hi << 8) / max(n, 1)
+        error = clocks / float(rule.clocks) - 1
+        right = bool(verdict >> 8 & 1) and (mode, code, pins) == (rule.mode, rule.code, rule.pins) and abs(error) < .01
+        ok &= right
+        out(f"{name}\n    on the wire   {roles_text(rule.pins):34} {rule.mode:12} {rule.code:10} {float(rule.clocks):8.3f} clocks per symbol\n"
+            f"    the chip says {roles_text(pins):34} {mode:12} {code:10} {clocks:8.3f} clocks per symbol ({100 * error:+.2f} %), after {chip.c / 60:.0f} us    {'right' if right else 'WRONG'}",
+            kind="learn", signal=name, pins=pins, mode=mode, code=code, clocks=round(clocks, 4), true_clocks=round(float(rule.clocks), 4), us=round(chip.c / 60, 1), ok=right)
+    return ok
+
+
+# ================================================================== 2. the dictionary
+def dictionary(rng):
+    """Eight rules.  Those of the UARTs are in the odd slots, those with a clock or a CRC in the even ones, as docs/FIRMWARE.md asks.  Slot 7 has only the number of its data object: the learner fills it."""
+    bit = rng.uniform(24, 32)
+    spi, burst = on_pins(rng, "clock", "data", "frame"), on_pins(rng, "data")
+    return {0: Rule(rng.uniform(9, 14), spi, 0x10, "clocked", msb=True),
+            2: Rule(rng.uniform(8, 12), burst, 0x12, code="manchester", sync=0xD5, crc="crc16+ones+inv"),
+            4: Rule(rng.uniform(16, 22), burst, 0x14, code="manchester", sync=0x3A, crc="crc8", msb=True),
+            6: Rule(rng.uniform(9, 14), (*spi[1:], spi[0]), 0x16, "clocked"),
+            1: Rule(bit, burst, 0x11), 3: Rule(bit * 1.7, burst, 0x13), 5: Rule(bit * 2.6, burst, 0x15, bits=7), 7: None}
+
+
+def fill(chip, rules):
+    """examples/rules.s, with the bytes that toolchain/rules.py makes."""
+    chip.load("rules.s", {"BIT": BAUD})
+    for slot, rule in sorted(rules.items()):
+        chip.to_chip[0].extend(rule.to_bytes(slot) if rule else bytes([slot, 0, 0, 0, 0x77, 0, 0, 0, 0]))        # rule_d 0: empty; its DO_ID is 77
+    chip.until(lambda: not chip.to_chip[0] and chip.e.tx[0].empty, 10_000)
+    chip.step(40)
+
+
+def read_back(chip, slot):
+    """The four words of a slot, by a program: rule_d, rule_n, rule_line, rule_frame."""
+    source = f".thread 0\nsput race, RACE_SLOT | {slot} << 8\n" + "".join(f"sget x, {w}\npush x\npush x.h\n" for w in WORDS) + "halt"
+    for t in range(2):
+        chip.e.stop(t)
+    chip.step(2)
+    chip.e.load(0, asm.assemble(source).words[0])
+    chip.from_chip[0].clear()
+    chip.e.start(0)
+    chip.until(lambda: len(chip.from_chip[0]) == 8, 200)
+    b = chip.from_chip[0]
+    return [b[i] | b[i + 1] << 8 for i in range(0, len(b) - 1, 2)]
+
+
+def rate_text(rule):
+    if rule.mode == "clocked":
+        return f"SCK {CLK / float(rule.clocks) / 2e6:.2f} MHz"
+    return f"{CLK / float(rule.clocks) / (2 if rule.code == 'manchester' else 1) / 1e6:.3f} Mbit/s"
+
+
+def show_rules(seed, out):
+    rules, chip, ok = dictionary(random.Random(f"stream-{seed}")), Chip(), True
+    fill(chip, rules)
+    for slot, rule in sorted(rules.items()):
+        got = read_back(chip, slot)
+        right = got == (rule.words() if rule else [0, 0x7700, 0, 0])
+        ok &= right
+        what = f"{rule.mode:12} {rule.code:10} {rate_text(rule):15} {rule.bits} bits {'msb' if rule.msb else 'lsb'}  {rule.crc or 'no crc':15} {roles_text(rule.pins)}" if rule else "empty: the learner puts its verdict here"
+        out(f"slot {slot}  DO {got[1] >> 8:#04x}  {' '.join(f'{w:04x}' for w in got)}  {what}{'' if right else '    WRONG'}",
+            kind="rule", slot=slot, do=got[1] >> 8, words=got, ok=right)
+    return ok
+
+
+# ================================================================== 3. the race and the data objects
+def tail(got, sent):
+    """(how many of the last bytes that were sent have come without a hole, how many others came behind them).  Behind the end a slot can still make a few words of what the next device sends."""
+    for n in range(len(sent), 5, -1):          # fewer than six could be chance
+        at = got.rfind(sent[-n:])
+        if at >= 0:
+            return n, len(got) - at - n
+    return 0, 0
+
+
+def stream(seed, out, capture=None):
+    """examples/race.s in both threads.  No host takes part from here on."""
+    rng, ok = random.Random(f"stream-{seed}"), True
+    rules, chip = dictionary(rng), Chip()
+    fill(chip, rules)
+    chip.load("race.s")                        # with the learner
+    unknown = Rule(float(rules[1].clocks) * 1.31, rules[1].pins)                   # a UART whose rate is in no slot
+    plan = [(1, rules[1], 60, 1), (0, rules[0], 40, 4), (2, rules[2], 30, 6), (SLOT_LEARNED, unknown, 500, 1)]
+    talks, t = [], chip.c + 200.0
+    for slot, rule, n, size in plan:
+        talks.append(Talk(rng, rule, [[rng.getrandbits(rule.bits) for _ in range(size)] for _ in range(n)], t, jitter=.3, gap=(0, 0) if slot == SLOT_LEARNED else (4, 12)))
+        t = talks[-1].end + 3000
+    chip.attach(talks)
+    chip.step(int(t) + 20_000 - chip.c)
+    at = chip.uo6.index(1)
+    data, _ = uart_decode(chip.uo6[at:], BAUD)
+    if capture:
+        with open(capture, "wb") as f:
+            f.write(bytes(data))
+    parser = Parser()
+    frames = parser.feed(bytes(data))
+    shown = 0
+    for f in frames:                           # of each lead the first frames and the last one
+        shown = 0 if f.won else shown + 1
+        if shown < 3 or f.lost_lead or f is frames[-1]:
+            out(str(f), kind="object", **f.as_dict())
+        elif shown == 3:
+            out("           ...")
+    if parser.damaged or parser.skipped:
+        out(f"{parser.skipped} bytes outside of frames, {parser.damaged} damaged frames", kind="line", ok=False)
+        ok = False
+    out("")
+    for (slot, rule, _, _), talk in zip(plan, talks):
+        sent = bytes(b for o in talk.objects for b in o)
+        leads, now = [], None
+        for f in frames:
+            if f.won:
+                now = (f.slot, bytearray(), [])
+                leads.append(now)
+            if now:
+                now[1].extend(f.payload)
+                now[2].append(f)
+        best = max((x for x in leads if x[0] == slot), key=lambda x: tail(x[1], sent), default=None)
+        n, behind = tail(best[1], sent) if best else (0, 0)
+        right = n >= len(sent) / 4 and not any(f.lost for f in best[2] if not f.won)
+        ok &= right
+        what = f"{'unknown ' if slot == SLOT_LEARNED else ''}{'clocked link' if rule.mode == 'clocked' else 'Manchester' if rule.code == 'manchester' else 'UART'}, {rate_text(rule)}"
+        out(f"{what:32} slot {slot} leads: the last {n} of {len(sent)} bytes are right, {len(sent) - n} went by while it searched{f', and {behind} came behind the end, made of the next device' if behind else ''}{'' if right else '    WRONG'}",
+            kind="device", slot=slot, sent=len(sent), right=n, behind=behind, ok=right)
+    # Rules that do not belong to any device can lead for a while: two UARTs differ in nothing but their stop bits.  What such a slot has sent is wrong, and that is no secret.  docs/FIRMWARE.md, "Limits"
+    wrong, now = {}, None
+    for f in frames:
+        now = f.slot if f.won else now
+        if now not in [slot for slot, *_ in plan]:
+            wrong[now] = wrong.get(now, 0) + len(f.payload)
+    for slot, n in wrong.items():
+        out(f"{'':32} slot {slot} led for a while, though no device follows it: {n} bytes that nobody has sent", kind="false lead", slot=slot, bytes=n)
+    learned = read_back(chip, SLOT_LEARNED)
+    clocks = learned[0] / max(learned[1] & 0xFF, 1)
+    error = clocks / float(unknown.clocks) - 1
+    right = abs(error) < .01 and learned[1] >> 8 == 0x77
+    ok &= right
+    out(f"slot 7 now says {' '.join(f'{w:04x}' for w in learned)}: {clocks:.3f} clocks per bit, the device has {float(unknown.clocks):.3f} ({100 * error:+.2f} %)", kind="learned", words=learned, clocks=round(clocks, 4), ok=right)
+    return ok
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("part", nargs="?", default="all", choices=("learn", "rules", "stream", "all"))
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--capture", metavar="FILE")
+    a = ap.parse_args(argv)
+    if a.capture and a.part not in ("stream", "all"):
+        ap.error("--capture belongs to `stream`")
+
+    def out(text, **fields):
+        if not a.json:
+            print(text, flush=True)
+        elif fields:
+            print(json.dumps(fields), flush=True)
+    parts = {"learn": ("What is on these pins?  Nobody has told the chip.", lambda: learn(a.seed, out)), "rules": ("Eight rules in the dictionary", lambda: show_rules(a.seed, out)),
+             "stream": ("Four devices, one after the other on the same pins.  What leaves uo6:", lambda: stream(a.seed, out, a.capture))}
+    ok = True
+    for name in parts if a.part == "all" else [a.part]:
+        title, run = parts[name]
+        out(f"\n== {title}  [golden model, not RTL]")
+        ok &= run()
+    out(f"\n{'every check has passed' if ok else 'SOMETHING IS WRONG'}", kind="result", ok=ok)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

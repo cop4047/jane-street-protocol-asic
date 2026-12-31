@@ -153,6 +153,7 @@ What runs, what it can find and what it cannot: [docs/VERIFICATION.md](docs/VERI
 Under Linux or WSL2, with Python 3, Icarus Verilog 12, Verilator 5, `cocotb` 2 and `pytest`:
 
 ```
+python3 scripts/demo_cli.py                               # the learner, the eight rules and the data objects, on the golden model; Python alone is enough
 python3 toolchain/asm.py examples/uart.s -D RATE=9600     # listing of a program
 python3 -m pytest tests                                   # assembler, golden model, programs on the model
 cd tb && make -j8                                         # lint and every RTL test
@@ -173,5 +174,5 @@ cd tb && make -j16 gates
 | `toolchain/`, `model/` | assembler, cycle-accurate golden model |
 | `formal/` | proofs, bound to the RTL: `python3 formal/run.py` |
 | `tb/`, `tests/` | cocotb testbenches and device models, tests of the Python code |
-| `scripts/` | synthesis, area check, cell library |
-| `docs/` | instruction set, host link, programs, verification |
+| `scripts/` | the demo, synthesis, area check, cell library |
+| `docs/` | instruction set, host link, programs, verification; [SUBMISSION_GUIDE.md](docs/SUBMISSION_GUIDE.md): what is shown, how to check it, what is missing |

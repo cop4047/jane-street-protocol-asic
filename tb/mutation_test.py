@@ -77,6 +77,7 @@ EQUIVALENT = {
     ("proto_race.sv", "[{begun[l], first[l]} <= '0"): NO_RACE,
     ("proto_race.sv", "n2 = cur[+ -> -]2'd2"): MODULO,
     ("proto_race.sv", "score[l][- -> +]AHEAD"): MODULO,
+    ("proto_race.sv", "score[l] <= (score[l] [> -> >=] (sure ? 4'd11 : 4'd14)) ? 4'd15"): "11 + 4 and 14 + 1 are 15 as well",
     ("do_stream.sv", "errs[l], cut[l]} <= ['0 -> '1]; (1 of 2)"): NO_RACE,
     ("do_stream.sv", "errs[l], cut[l]} <= '0; -> ;] (1 of 2)"): NO_RACE,
     ("do_stream.sv", "[sh <= '1; -> ;] (1 of 2)"): NO_RACE,
@@ -91,6 +92,8 @@ EQUIVALENT = {
     ("crc_hunter.sv", "zeros <= ['0 -> '1]; (1 of 2)"): NO_HYPOTHESIS,
     ("crc_hunter.sv", "[zeros <= '0; -> ;] (1 of 2)"): NO_HYPOTHESIS,
     ("crc_hunter.sv", "[ones <= '1; -> ;] (1 of 2)"): NO_HYPOTHESIS,
+    ("proto_learner.sv", "rarer = (part [< -> <=] whole - part)"): "the smaller of two equal numbers is either of them",
+    ("proto_learner.sv", "if (rc [< -> <=] tm) tm <= rc;"): "it writes the value that is there",
     ("proto_dpll.sv", "acc <= ['0 -> '1]; (1 of 2)"): CLEARED,
     ("proto_dpll.sv", "[acc <= '0; -> ;] (1 of 2)"): CLEARED,
     ("proto_dpll.sv", "tick <= [1'b0 -> 1'b1]; (1 of 2)"): CLEARED,
@@ -141,6 +144,16 @@ def negated_ifs(line):
             yield m.end(), i - 1, f"!({line[m.end():i - 1]})"
 
 
+def boundaries(line):
+    """`>=` -> `>` and so on: the value just at the limit goes to the other side.  A limit that is no constant, as in `fresh > crc_len`, is reached by nothing else in here."""
+    if re.search(r"\bfor \(", line):
+        return
+    for m in re.finditer(r"(?<= )(>=|<=|>|<)(?= )", line):
+        if m[1] == "<=" and line[:m.start()].count("(") == line[:m.start()].count(")"):
+            continue                           # an assignment
+        yield m.start(), m.end(), m[1][:-1] if len(m[1]) == 2 else m[1] + "="
+
+
 def mutants(file):
     """(line number, text for people, the whole changed file).  Lines that occur more than once get a number: "(2 of 3)"."""
     found = list(changes_of(file))
@@ -162,7 +175,7 @@ def changes_of(file):
             inside = inside or line == ");"
             continue
         changes = [(m.start(), m.end(), new(m) if callable(new) else new) for old, new in OPERATORS for m in re.finditer(old, line)]
-        for a, b, new in changes + list(negated_ifs(line)):
+        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)):
             text = f"{line[:a]}[{line[a:b].strip()} -> {new.strip()}]{line[b:]}".strip()
             yield n + 1, re.sub(r"\s+", " ", text), "\n".join(lines[:n] + [line[:a] + new + line[b:]] + lines[n + 1:])
 

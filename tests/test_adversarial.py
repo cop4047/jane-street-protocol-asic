@@ -324,6 +324,49 @@ def test_a_broken_race_is_noticed(name):
     assert any(parallel(race_fails, [(name, seed) for seed in range(16)])), name
 
 
+# ------------------------------------------------------------------ the bridge: with these mistakes something has to leave that nobody has sent, or too little
+def crossing(**changes):
+    """The bridge of the model, told something else about what lane 0 has done."""
+    def broken(s, m):
+        step = emu_model.Bridge.step
+        m.setattr(emu_model.Bridge, "step", lambda self, take, write=None, race=None: step(self, take, write, race and {**race, **{k: f(race) for k, f in changes.items()}}))
+    return broken
+
+
+BROKEN_BRIDGE = {
+    "the CRC crosses as data": crossing(crc=lambda r: 0),
+    "a bad object crosses": crossing(good=lambda r: r["good"] or r["bad"], bad=lambda r: 0),
+    "a bad object stays in front of the next one": crossing(bad=lambda r: 0),
+    "nothing from before the win crosses": crossing(over=lambda r: r["over"] or r["win"]),
+    "what the storm has brought crosses": crossing(lead=lambda r: 1),
+    "an object is one byte short": crossing(crc=lambda r: r["crc"] + 1),
+}
+
+
+BRIDGE_SEEDS = range(4)
+
+
+def bridge_fails(job):
+    """The first reason why it fails, with any of the seeds."""
+    name, seeds = job
+    for seed in seeds:
+        with pytest.MonkeyPatch.context() as m:
+            s = adv.draw("hostile_bridge", seed)
+            if name:
+                BROKEN_BRIDGE[name](s, m)
+            if reason := why(s):
+                return reason
+    return ""
+
+
+def test_a_broken_bridge_is_noticed():
+    """And the same seeds pass with the bridge as it is."""
+    good, broken = [("", [seed]) for seed in BRIDGE_SEEDS], [(name, BRIDGE_SEEDS) for name in BROKEN_BRIDGE]
+    results = parallel(bridge_fails, good + broken)
+    assert not any(results[:len(good)]), "it has to pass as it is, or a failure means nothing"
+    assert not [name for (name, _), reason in zip(broken, results[len(good):]) if not reason.startswith("AssertionError")], "not noticed"
+
+
 def test_what_the_learner_makes_of_a_known_link():
     """It cannot see the order of the bits.  So a link whose lowest bit comes first, which a rule in the dictionary describes, can come out with its bits reversed behind a storm, from slot 7."""
     rule = Rule(20, ("clock", "data", "frame"), 4, "clocked")

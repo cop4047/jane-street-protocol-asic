@@ -11,6 +11,8 @@ specification allows, and says what still has to be true.
     malformed_do    binary frames AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | PAYLOAD | CRC8, damaged in every way; the chip has to judge each one right
     hostile_race    examples/race.s, which has to find out what is on the pins, with a storm in front of every device, or another device that is cut off in the middle of a bit.  The right rules
                     have to win all the same, and a hole in the data has to be admitted.  Then the data objects from uo6 are damaged on their way to toolchain/do_parser.py
+    hostile_bridge  the same storms and broken devices in front of examples/race.s with the bridge, while examples/bridge.s sends by another rule and the host changes that rule at any time.  Every object that
+                    leaves behind a storm has to be one that the device has sent, whole, in order and by the timing of the rule that holds then
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
 
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
@@ -30,7 +32,7 @@ from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 
-from board import CLK, ILLEGAL, I2cTarget, Race, Scenario, SpiTarget, Talk, Uart, in_order, run_on_model, uart_decode, uart_wave, words_of
+from board import CLK, ILLEGAL, Bridge, I2cTarget, Race, Scenario, SpiTarget, Talk, Uart, bridge_rules, in_order, run_on_model, uart_decode, uart_wave, words_of
 from do_parser import Parser
 from fuzz import race as draw_race
 from rules import Rule
@@ -835,6 +837,32 @@ def as_learned(rule, objects):
     return []                                  # it does not know the sync header, so it says nothing
 
 
+def behind_storms(rng, rules, talks, attacks, rest):
+    """(the first pause, the talks with room for the storms between them, and what is on the pins before each: [(time, pin, level)] from the end of the device before it).
+    attacks: for each device what is on the line before it: ("device", rule, share of its time after which it is cut off), or (pin, [(kind, length in symbols)])"""
+    waves = []
+    for (slot, _), attack in zip(talks, attacks):
+        events, length, unit = [], 0.0, float(rules[slot].clocks)
+        for a in attack:
+            if a[0] == "device":
+                _, rule, share = a
+                talk = Talk(rng, rule, [[rng.getrandbits(rule.bits) for _ in range(3)] for _ in range(8)], 0.0)
+                end = talk.end * share
+                events += [(t, p, v) for t, p, v in talk.out if t < end]
+            else:
+                wave, end, _ = storm(rng, a[1], unit, 0.0)
+                events += [(t, a[0], v) for t, v in wave]
+            length = max(length, end)
+        waves.append((events, length + rest * unit))
+    talks = [(slot, dict(kw, pause=waves[i + 1][1] if i + 1 < len(waves) else kw.get("pause", 4000))) for i, (slot, kw) in enumerate(talks)]
+    return waves[0][1], talks, [events for events, _ in waves]
+
+
+def with_storms(events, talks, waves):
+    begins = [50.0] + [t.end for t in talks[:-1]]
+    return deque(sorted([*events, *((t + b, p, v) for b, wave in zip(begins, waves) for t, p, v in wave)], key=lambda x: x[0]))
+
+
 class HostileRace(Race):
     """The storms are on some of the pins that the next device will use, so for the receivers they are part of the signal.  A device that is cut off leaves its pins as they are.
     With RACE_AUTO the learner can be asked because of a storm, and then it can be the one who finds the rules of the next device.  Slot 7 leads then, and keeps the lead from the slot in the
@@ -843,25 +871,10 @@ class HostileRace(Race):
     LEARNED = 0x5A
 
     def __init__(self, rules, talks, attacks, seed=0, **kw):
-        """attacks: for each device what is on the line before it: ("device", rule, share of its time after which it is cut off), or (pin, [(kind, length in symbols)])"""
-        rng, waves = random.Random(f"race-{seed}"), []
-        for (slot, _), attack in zip(talks, attacks):
-            events, length, unit = [], 0.0, float(rules[slot].clocks)
-            for a in attack:
-                if a[0] == "device":
-                    _, rule, share = a
-                    talk = Talk(rng, rule, [[rng.getrandbits(rule.bits) for _ in range(3)] for _ in range(8)], 0.0)
-                    end = talk.end * share
-                    events += [(t, p, v) for t, p, v in talk.out if t < end]
-                else:
-                    wave, end, _ = storm(rng, a[1], unit, 0.0)
-                    events += [(t, a[0], v) for t, v in wave]
-                length = max(length, end)
-            waves.append((events, length + self.REST * unit))
-        talks = [(slot, dict(kw_, pause=waves[i + 1][1] if i + 1 < len(waves) else kw_.get("pause", 4000))) for i, (slot, kw_) in enumerate(talks)]
-        super().__init__(rules, talks, seed, start=50 + waves[0][1], lost_ok=True, **kw)
-        begins = [50.0] + [t.end for t in self.talks[:-1]]
-        self.events = deque(sorted([*self.events, *((t + b, p, v) for b, (events, _) in zip(begins, waves) for t, p, v in events)], key=lambda x: x[0]))
+        rng = random.Random(f"race-{seed}")
+        first, talks, waves = behind_storms(rng, rules, talks, attacks, self.REST)
+        super().__init__(rules, talks, seed, start=50 + first, lost_ok=True, **kw)
+        self.events = with_storms(self.events, self.talks, waves)
         self.wire, self.auto = rng, kw.get("auto", 1)
 
     def check(self, e):
@@ -909,6 +922,64 @@ class HostileRace(Race):
             out.append(us)
             before = slot
         return out
+
+
+class HostileBridge(Bridge):
+    """Storms and broken devices in front of a chip that translates by itself.  Bridge.check says that the last objects of each device leave whole, in order and by the timing of the rule that holds
+    on the other side, and nothing behind them.  Here also: what crosses the bridge by the rules of the device was sent by it.  That is judged where it crosses, so a slow sender does not hide it."""
+    REST = 12
+
+    def __init__(self, rules, talks, attacks, to, need, seed=0, **kw):
+        """to: the slots to send by.  The host names the second one near the end of the second device, and so on.  need: so many objects of each device can be over before its rules are found."""
+        assert len(to) <= len(talks)
+        rng = random.Random(f"bridge-{seed}")
+        first, talks, waves = behind_storms(rng, rules, talks, attacks, self.REST)
+        super().__init__(rules, talks, [(slot, 0) for slot in to], seed, start=50 + first, lost_ok=True, skip=math.inf, **kw)       # check has a sharper limit
+        self.need = need
+        self.begins = [t.out[0][0] + 12 * t.unit for t in self.talks]
+        self.orders = deque((slot, t.end - rng.uniform(.1, .25) * (t.end - begin)) for slot, t, begin in zip(to[1:], self.talks[1:], self.begins[1:]))
+        self.events = with_storms(self.events, self.talks, waves)
+        self.limit = int(self.end) + 100_000
+        self.crossed, self.cp, self.vp, self.waiting, self.led = [], 0, 0, 0, False
+
+    def observe(self, e):
+        super().observe(e)
+        b = e.race.bridge
+        new, fine = b.cp - self.cp & 31, b.visible + b.good                  # the words that were found good in the clock before
+        if 0 < new <= len(fine) and e.race.on and e.race.solo:               # more: the pointer went back, because the rules have failed
+            words = fine[-new:]
+            assert [last for _, last, _ in words] == [0] * (new - 1) + [1] and not any(hole for *_, hole in words[1:]), f"clock {self.c}: {words} is not one object"
+            self.crossed.append((self.c, e.race.lane[0].slot, [byte for byte, *_ in words]))
+        self.cp = b.cp
+        # docs/ISA.md, section 8: "What was found good waits until the slot leads", and "After a win thread 1 sees all the good objects that are still in the bridge"
+        leads, seen = e.race.leads[0], b.vp - self.vp & 31
+        assert self.led or leads or not seen, f"clock {self.c}: thread 1 sees words of rules that have not won"
+        assert self.led or not leads or seen >= self.waiting, f"clock {self.c}: {self.waiting} good words were waiting for the win, and thread 1 sees {seen}"
+        self.vp, self.waiting, self.led = b.vp, len(b.good), leads
+
+    def check(self, e):
+        super().check(e)
+        self.judged = 0
+        for t, begin, need, missing in zip(self.talks, self.begins, self.need, self.missing):
+            # How many may be missing in front.  docs/ISA.md, section 7: a leader has at most 15 points, a good object with a proof brings 4, a bad one costs 8 and, below 8, the lead.  Then the search begins anew.
+            points, lost = 8, 0
+            for i in range(len(t.objects)):
+                if i in t.bad:
+                    points, lost = (15, i + 1) if points < 8 else (points - 8, lost)
+                else:
+                    points = min(points + 4, 15)
+            gone = [len(o) for i, o in enumerate(t.objects) if i not in t.bad and i < lost + need]
+            framed = all(self.rules[s].mode == "clocked" or self.rules[s].code == "manchester" for s in (t.slot, *(s for s, _ in self.to)))
+            most = len(gone) if framed else sum(gone)                        # Bridge.check counts words if one of the two sides knows only words
+            assert missing <= most, f"slot {t.slot}: {missing} are missing, {most} are explained by the search and by the damage"
+            if t.rule.mode != "clocked" and not t.rule.crc:
+                continue                       # a word of a UART has no proof but its stop bit
+            # A receiver that begins between two words of a clocked frame misses only its beginning: examples/race.s
+            good = {tuple(o[i:]) for k, o in enumerate(t.objects) if k not in t.bad for i in range(len(o) if t.rule.mode == "clocked" else 1)}
+            for c, slot, data in self.crossed:
+                if slot == t.slot and begin + 100 * t.unit < c < t.end:          # by then an object that began in the storm is over
+                    assert tuple(data) in good, f"clock {c}: {data} has crossed the bridge, and the device of slot {slot} has not sent it"
+                    self.judged += 1
 
 
 # ================================================================== from a seed
@@ -1002,6 +1073,25 @@ def hostile_race(rng, seed, wide, uarts=None, auto=None, behind=None):
     return HostileRace(d["rules"], d["talks"], attacks, seed, auto=d["auto"], bit=d["bit"])
 
 
+def hostile_bridge(rng, seed, wide):
+    """Two devices by the even slots, the other side by two of the odd ones, which are fast enough for them."""
+    rules, talks, attacks, need = bridge_rules(), [], [], []
+    for slot in rng.sample((0, 2, 4), 2):
+        r = rules[slot] = replace(rules[slot], datainv=slot != 4 and rng.random() < .3)
+        framed = slot != 0
+        objects = [[rng.getrandbits(r.bits) for _ in range(rng.randrange(2, 7) if framed else 1)] for _ in range(20)]
+        damage = rng.choice((0, .1)) if framed else 0
+        objects, n = long_enough(rng, {s: r for s, r in rules.items() if s % 2 == 0}, slot, objects, 20 if damage else 0)
+        talks.append((slot, dict(objects=objects, gap=(60, 90), jitter=.3, error=rng.uniform(-.01, .01), damage=damage, clean=n if damage else 0)))
+        need.append(n)
+        pins = [i for i, role in enumerate(r.pins) if role != "-"]
+        attacks.append([(pin, [(rng.choice(STORMS + ("cut", "square", "manchester")), rng.uniform(10, 200 if wide else 60)) for _ in range(rng.randrange(1, 4))])
+                        for pin in rng.sample(pins, rng.randrange(1, len(pins) + 1))])
+        if rng.random() < .3:
+            attacks[-1] = [("device", Rule(rng.uniform(8, 40), tuple("data" if i == pins[0] else "-" for i in range(4)), 0, bits=rng.randrange(5, 9)), rng.uniform(.2, .95))]
+    return HostileBridge(rules, talks, attacks, rng.sample((1, 3, 5, 7), 2), need, seed)
+
+
 def stalled_host(rng, seed, wide):
     n = rng.randrange(6, 9)
     first = rng.randrange(n - 5)
@@ -1030,7 +1120,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge)}
 
 
 def draw(kind, seed, wide=False):

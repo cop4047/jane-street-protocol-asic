@@ -28,7 +28,7 @@ right leads, and what it receives leaves the chip as numbered, time-stamped data
 
 All limits with their reasons: [docs/FIRMWARE.md](docs/FIRMWARE.md).
 
-**What this is not:** there is no silicon, and no layout yet. Areas are synthesis results on the real cells of the process, before placement; speeds come from simulation of
+**What this is not:** there is no silicon. There is a finished layout that meets 60 MHz in static timing analysis; the speeds of the protocols come from simulation of
 the RTL and contain no pads or boards. Ethernet, USB and CAN need their line driver, transformer, resistors or transceiver outside the chip, and the host does what lies above packets and frames.
 
 ## How it works
@@ -133,6 +133,23 @@ wires]
 | `proto_host_spi` | 1 | 313 | 61 | 0.0056 | 1.6 % |
 | `proto_sync2`, `proto_rst_sync` | 1 each | 34 | 34 | 0.0017 | 0.4 % |
 
+### Layout
+
+LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/workflows/gds.yaml` runs in GitHub Actions with Tiny Tapeout's action:
+
+| | Result |
+|---|---:|
+| Rule errors of the detailed router, antenna errors | 0, 0 |
+| LVS (Netgen), illegal overlaps (Magic), power grid | 0 errors, 0, all shapes connected |
+| Setup slack at 60 MHz with extracted wires: slow corner (1.08 V, 125 °C), typical, fast | 0.61 ns, 6.70 ns, 10.14 ns |
+| Hold slack in the same corners | 0.48 ns, 0.22 ns, 0.05 ns |
+| Area of cells and macros, with clock tree, repair and hold buffers | 0.498 mm², 41 % of the rows |
+| Wires | 1.71 m on Metal2 to Metal4 |
+| Pins with slower edges than their timing tables go, all at the SRAMs in the slow corner | 18, see [VERIFICATION](docs/VERIFICATION.md#what-is-not-covered) |
+
+What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF
+the tools took every wire for half as heavy as it is: no violation before the detailed router, 4.7 ns too slow behind it. `scripts/wire_rc.py` measures them on a routed layout.
+
 ## How do you know that it works?
 
 The RTL is compared with a cycle-accurate model in Python, all registers in every clock. Device models check the protocols on the wires. And the tests are tested, by breaking the
@@ -142,14 +159,24 @@ chip on purpose:
 |---|---:|
 | Scenarios with devices on the pins, RTL and model in lockstep | 168 of 168 pass |
 | Random boards inside the documented limits, on the model | 18,000 of 18,000 pass |
-| Synthesised netlist: loading, all programs and random SPI traffic through the pins | 37 of 37 tests pass |
-| Automatic changes of the RTL, one at a time, that the tests notice | 2,488 of 2,526 |
-| Changes that make no difference, each with a written reason | 38 of 2,526 |
+| Netlist, synthesised and again routed: loading, all programs and random SPI traffic through the pins | 37 of 37 tests pass on both |
+| Automatic changes of the RTL, one at a time, that the tests notice | 2,494 of 2,534 |
+| Changes that make no difference, each with a written reason | 40 of 2,534 |
 
 The random boards have found two bugs in the programs that all directed tests had passed: a start bit of the UART that could be one clock short, and noise that the Ethernet receiver took for the start of
 a frame.
 
 What runs, what it can find and what it cannot: [docs/VERIFICATION.md](docs/VERIFICATION.md).
+
+## Made with AI tools, and checked against them
+
+A person set the goals and owns the result. An AI coding agent (Claude) wrote most of the RTL, tests and proofs, and a second model from another vendor (Gemini) reviewed them. Generated tests look right and pass, so what counts here is what can prove them wrong:
+the RTL is broken on purpose at 2,500 places, the reviewer is asked for bugs that would *pass* and each is tried, and the device models follow the protocol specifications and not the chip.
+
+What is new compared with programmable I/O such as the PIO of the RP2040: one instruction is one bit of a protocol, CRC and line code included; the chip finds out an unknown protocol by itself and lets two sets of rules race;
+frames cross from one protocol to another whole or not at all; and the proofs about timing and lost bytes hold for any program, not only for the examples. That is a comparison, not a search of the literature.
+
+Both at length, with what the tools got wrong: [docs/VERIFICATION.md](docs/VERIFICATION.md#ai-assisted-verification-and-what-is-new-in-the-architecture).
 
 ## Try it
 

@@ -160,6 +160,16 @@ async def test_directed_all_wide_registers(dut):
 
 
 @cocotb.test()
+async def test_directed_sram_delay(dut):
+    """A_DLY of the SRAM macros has to be 1 (datasheet).  IHP's model only says so and calls $stop, which a simulation without a terminal survives."""
+    ls = Lockstep(dut)
+    await ls.start()
+    for g in dut.g_thr:
+        for macro in (g.u_imem.u_lo, g.u_imem.u_hi):
+            assert int(macro.A_DLY.value) == 1
+
+
+@cocotb.test()
 async def test_random_programs(dut):
     ls = Lockstep(dut)
     await ls.start()

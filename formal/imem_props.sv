@@ -10,7 +10,8 @@ module imem_props #(
     input wire          clk, we,
     input wire [AW-1:0] addr,
     input wire [31:0]   wdata, rdata,
-    input wire [15:0]   hi [0:63], lo [0:63]
+    input wire [15:0]   hi [0:63], lo [0:63],
+    input wire [1:0]    dly
 );
     logic started = 1'b0;
     always_ff @(posedge clk) started <= 1'b1;
@@ -27,10 +28,11 @@ module imem_props #(
     `IF_THEN(a_mem, live, held == word)
     `IF_NEXT(a_read, live && !we && addr == a, rdata == $past(word))
     `IF_NEXT(a_keep, started && we, rdata == $past(rdata))          // a write leaves the output as it is
+    `ALWAYS(a_dly, dly == 2'b11)                                    // the datasheet allows nothing else, and no function of the model depends on it
     `REACH(c_other, $past(live && we && addr != a) && live && !we && addr == a)
     `REACH(c_again, live && we && addr == a && wdata != word)
 endmodule
 
-bind proto_imem imem_props #(.AW(AW)) u_imem_props (.hi(u_hi.i_SRAM_1P_behavioral.memory), .lo(u_lo.i_SRAM_1P_behavioral.memory), .*);
+bind proto_imem imem_props #(.AW(AW)) u_imem_props (.hi(u_hi.i_SRAM_1P_behavioral.memory), .lo(u_lo.i_SRAM_1P_behavioral.memory), .dly({u_hi.A_DLY, u_lo.A_DLY}), .*);
 
 `default_nettype wire

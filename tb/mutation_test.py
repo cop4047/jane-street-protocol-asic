@@ -69,8 +69,11 @@ NO_HYPOTHESIS = "after a reset no hypothesis is left, and the command that bring
 CLEARED = "its user holds it at 0 with `clr` after a reset: the thread is stopped, the learner is idle"
 NO_RACE = "as long as no race is on, every clock sets it, and nobody looks at it"
 MODULO = "the same number modulo its width"
+GUARD = "no hardware: it stops a build with another size. Icarus goes on after it, `make lint` does not and rejects this change"
 STOPPED = "both threads are stopped after a reset, which clears it in the next clock"
 EQUIVALENT = {
+    ("proto_imem.sv", "if (AW [!= -> ==] 6)"): GUARD,
+    ("proto_imem.sv", "if ([AW != 6 -> !(AW != 6)])"): GUARD,
     ("proto_race.sv", "{score[l], miss[l], idle[l], drain[l]} <= ['0"): NO_RACE,
     ("proto_race.sv", "[{score[l], miss[l], idle[l], drain[l]} <= '0"): NO_RACE,
     ("proto_race.sv", "{begun[l], first[l]} <= ['0"): NO_RACE,

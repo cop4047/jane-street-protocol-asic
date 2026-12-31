@@ -1,6 +1,6 @@
 # A protocol processor with one-clock bit operations, and how far it is verified
 
-*Tiny Tapeout, IHP 130 nm CMOS5L, 8x4 tiles, 60 MHz. State of the RTL: commit `48afb60`.*
+*Tiny Tapeout, IHP 130 nm CMOS5L, 8x4 tiles, 60 MHz. State of the RTL: commit `0db14a4`.*
 
 ## Abstract
 
@@ -13,7 +13,7 @@ for different mistakes: lockstep simulation against a cycle-accurate model, proo
 for this, what they got wrong, and what caught it.
 
 **Words used for evidence.** *Proven*: by k-induction, for any number of clocks and any input that the stated assumptions allow. *Simulated*: true in the runs that are counted. *Synthesised*: from cells before placement. *Planned*: does not exist
-yet. There is no silicon and no finished layout.
+yet. There is a finished layout, but no silicon.
 
 | Block | State | Evidence |
 |---|---|---|
@@ -186,7 +186,7 @@ For `do_stream.sv`, `proto_learner.sv` and 8 changes of `proto_race.sv` "counter
 
 As long as the `dpll` proof assumed *n* ≤ *d*, two changes went unnoticed, and an earlier version of this paper explained that they make no difference. They do, outside the assumption. It is gone now, and so are they.
 
-The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 208, of which 33 came with J8 and 4 with the SRAM of J9. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
+The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 209, of which 33 came with J8 and 5 with the SRAM of J9. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
 
 | Search | Tried | Passed unnoticed |
 |---|---:|---:|
@@ -406,7 +406,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 
 ## 7. What this does not show
 
-* **No layout, no silicon.** Whether the chip runs at 60 MHz is a question for place and route. The gate-level tests use unit delays.
+* **No silicon.** The layout has no rule, LVS or timing errors in the three corners of the PDK (README.md), with 0.61 ns left in the slow one. That is an analysis with the models of the PDK, not a measurement. The gate-level tests use unit delays, on the synthesised netlist and on the routed one.
 * **Metastability** is not modelled. Inputs change at any phase, but a flip-flop always sees a clean level.
 * **There is a proof about every file of the RTL, but not of everything in it.** Of the learner only that its numbers are usable, not that its verdict is right. Of the race only that it follows its rules, not that these find the right slot: that is measured, on simulated signals. Of the CRC hunter that it never rules out the right CRC, not how soon it rules out the wrong ones. That a whole program is right is not proven for any program.
 * **Nine searches for faults that no proof notices have each found some.** A tenth, about the changes of J8 only, found none. Nothing says that an eleventh would not.
@@ -420,7 +420,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 ```
 python3 formal/run.py                          # all proofs; OSS CAD Suite on the PATH or in $OSS_CAD_SUITE
 python3 formal/run.py core --src DIR           # one proof, on another copy of the RTL
-python3 formal/run.py --faults                 # 208 known mistakes, each has to break its proof
+python3 formal/run.py --faults                 # 209 known mistakes, each has to break its proof
 python3 formal/run.py --engine "smtbmc bitwuzla"    # the same with another solver
 python3 formal/run.py --mutate timer           # do the proofs notice changes?
 cd tb && make -j8 adversarial                  # hostile stimuli, RTL and model in lockstep

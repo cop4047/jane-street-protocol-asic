@@ -1700,5 +1700,119 @@ def test_cli_analyze_time_window_and_unified_dual_channel_vcd_e2e(tmp_path, caps
     capsys.readouterr()
 
 
+@pytest.mark.parametrize("bit_clocks", [4, 12, 20, 35])
+def test_auto_uart_bit_clocks_estimation_and_cli_repl(bit_clocks, tmp_path, capsys):
+    raw, _ = pv.synthesize_demo_capture()
+    trace_1b = pv.encode_do_uart_waveform(raw, bit_clocks=bit_clocks, idle_before=bit_clocks * 3, idle_after=bit_clocks * 2)
+    assert pv.estimate_uart_bit_clocks(trace_1b) == bit_clocks
+    res_1b = pv.decode_do_uart_waveform(trace_1b, bit_clocks="auto")
+    assert res_1b.bit_clocks == bit_clocks
+    assert res_1b.framing_errors == 0
+    assert len(res_1b.decoded.frames) == 10
+
+    # 8-bit uo_out trace with noise on other bits -> auto-detect bit_clocks on bit_index=6
+    trace_8b = [v | 0xA5 for v in pv.encode_do_uart_waveform(raw, bit_clocks=bit_clocks, bit_index=6)]
+    res_8b = pv.decode_do_uart_waveform(trace_8b, bit_clocks="auto", bit_index=6)
+    assert res_8b.bit_clocks == bit_clocks
+    assert len(res_8b.decoded.frames) == 10
+
+    if bit_clocks == 12:
+        p = tmp_path / "auto_uart.json"
+        p.write_text(json.dumps(trace_8b), encoding="utf-8")
+        assert pv.main(["analyze", str(p), "--format", "uart", "--bit-clocks", "auto", "--bit-index", "6"]) == 0
+        out = capsys.readouterr().out
+        assert "Frames: 10" in out and "HELLO" in out
+
+        # REPL load with bit_clocks=auto
+        out_buf = io.StringIO()
+        session = pv.InteractiveSession(out=out_buf)
+        assert session.run(io.StringIO(f"load {p} uart auto 6\nquit\n")) == 0
+        assert "Loaded 10 frame(s)" in out_buf.getvalue()
+        assert session.analysis is not None and session.analysis.uart_bit_clocks == 12
+
+
+def test_auto_uart_bit_clocks_error_guards(tmp_path, capsys):
+    with pytest.raises(ValueError, match="empty waveform"):
+        pv.estimate_uart_bit_clocks([])
+    with pytest.raises(ValueError, match="no signal transitions"):
+        pv.estimate_uart_bit_clocks([1] * 64)
+    with pytest.raises(ValueError, match="bit_clocks"):
+        pv.decode_do_uart_waveform([1, 0, 1], bit_clocks="0")
+    with pytest.raises(ValueError, match="invalid literal"):
+        pv.decode_do_uart_waveform([1, 0, 1], bit_clocks="bogus")
+
+    # CLI rejects invalid --bit-clocks even on binary capture
+    raw = make_frame(b"OK", do_id=0x10, slot=0, flags=WON, ts=10)
+    cap_path = tmp_path / "cap.bin"
+    cap_path.write_bytes(raw)
+    assert pv.main(["analyze", str(cap_path), "--bit-clocks", "0"]) == 1
+    assert "bit_clocks" in capsys.readouterr().err
+
+
+def test_vcd_vector_bit_select_and_slice_on_bus_only_vcd(tmp_path, capsys):
+    # Bus-only VCD (like real Icarus Verilog / Verilator / cocotb dumps): only uo_out [7:0] and ui_in [7:0] exist
+    raw_do = make_frame(b"SLICE!", do_id=0x49, slot=0, flags=WON, ts=88)
+    uo_samples = [v | 0x25 for v in pv.encode_do_uart_waveform(raw_do, bit_clocks=8, bit_index=6)]
+    vcd_uo = _make_vcd(uo_samples, sig_name="uo_out", sig_width=8, clk_name="clk")
+    uo_path = tmp_path / "bus_uo.vcd"
+    uo_path.write_text(vcd_uo, encoding="utf-8")
+
+    # Select single bit uo_out[6] directly from 8-bit bus + auto-detect bit_clocks
+    dec = pv.load_capture(str(uo_path), fmt="vcd", signal="uo_out[6]", bit_clocks="auto")
+    assert dec.uart_bit_clocks == 8
+    assert len(dec.frames) == 1
+    assert dec.frames[0].do_id == 0x49 and dec.frames[0].payload == b"SLICE!"
+
+    # Select 4-bit slice ui_in[3:0] and reordered comma-separated bus bit-selects ui_in[2],ui_in[0],ui_in[1],-
+    spi_samples, _ = pv.synthesize_demo_waveform("spi", unit=12, seed=4)
+    # Put SPI pins in bits [2:0] with unrelated upper nibble 0xA0
+    bus_samples = [0xA0 | s for s in spi_samples]
+    vcd_ui = _make_vcd(bus_samples, sig_name="ui_in", sig_width=8, clk_name="clk")
+    assert pv.parse_vcd_waveform(vcd_ui, signal="ui_in[3:0]", clock="clk", mask=0xF) == spi_samples
+
+    # Reorder bits: ui0<-ui_in[2] (CS#), ui1<-ui_in[0] (MOSI), ui2<-ui_in[1] (SCK), ui3<-0
+    remapped = pv.parse_vcd_waveform(vcd_ui, signal="ui_in[2],ui_in[0],ui_in[1],-", clock="clk", mask=0xF)
+    expected_remapped = [(((s >> 2) & 1) | (((s >> 0) & 1) << 1) | (((s >> 1) & 1) << 2)) for s in spi_samples]
+    assert remapped == expected_remapped
+
+    # Non-zero LSB bus [15:8]: selecting bus[14] extracts bit offset 6
+    vcd_hi = (
+        "$timescale 1ns $end\n"
+        "$scope module top $end\n"
+        "$var wire 8 ! hi_bus [15:8] $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "#0\n$dumpvars\nb00000000 !\n$end\n"
+        "#10\nb01000000 !\n"
+        "#20\nb10000000 !\n"
+    )
+    assert pv.parse_vcd_waveform(vcd_hi, signal="hi_bus[14]", clock=None, mask=0xFF) == [1, 0]
+    assert pv.parse_vcd_waveform(vcd_hi, signal="hi_bus[15:14]", clock=None, mask=0xFF) == [0b01, 0b10]
+
+    # Out-of-range bit select, inverted slice, and multi-bit slice inside multi-pin list raise ValueError
+    with pytest.raises(ValueError, match="out of range"):
+        pv.parse_vcd_waveform(vcd_uo, signal="uo_out[8]")
+    with pytest.raises(ValueError, match="out of range"):
+        pv.parse_vcd_waveform(vcd_uo, signal="uo_out[1:4]")
+    with pytest.raises(ValueError, match="1-bit pin selectors"):
+        pv.parse_vcd_waveform(vcd_ui, signal="ui_in[3:0],-")
+
+
+def test_filter_inverted_time_window_and_html_exact_pan_controls():
+    raw, _ = pv.synthesize_demo_capture()
+    an = pv.analyze_frames(pv.decode_do_stream(raw))
+    with pytest.raises(ValueError, match="min_us"):
+        an.filter(min_us=3000, max_us=1000)
+
+    # HTML report uses exact-cycle pan bounds (syncPanBounds) instead of coarse 0..100% quantization
+    samples, rest = pv.synthesize_demo_waveform("spi", unit=16)
+    verdict = pv.analyze_waveform(samples, rest=rest)
+    doc = pv.render_html_report(an, waveform=samples, verdict=verdict)
+    assert "function syncPanBounds" in doc
+    assert "(Number(wPan.value) / 100)" not in doc
+    assert "scrollIntoView" in doc
+
+
+
 
 

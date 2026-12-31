@@ -250,12 +250,12 @@ python3 tools/protocol_visualizer.py analyze capture.bin --do-id 0x21 --min-us 2
 
 # Demodulate a sampled 8N1 uo[6] digital logic trace (JSON/CSV or IEEE 1364 VCD) into binary DO TLV frames
 python3 tools/protocol_visualizer.py analyze uo_trace.json \
-    --format uart --bit-clocks 20 --bit-index 6 --html timeline.html
+    --format uart --bit-clocks auto --bit-index 6 --html timeline.html
 python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
-    --format vcd --signal uo_out --clock clk --bit-clocks 20 --html timeline.html
+    --format vcd --signal uo_out[6] --clock clk --bit-clocks auto --html timeline.html
 # Combined single-VCD analysis: decode uo[6] DO frames AND learn ui[3:0] into one unified HTML report
 python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
-    --format vcd --signal uo_out --ui-signal ui_in --clock clk --bit-clocks 20 --html combined.html
+    --format vcd --signal uo_out --ui-signal ui_in[3:0] --clock clk --bit-clocks 20 --html combined.html
 # Clockless logic-analyzer VCD resampled uniformly every 10 VCD ticks
 python3 tools/protocol_visualizer.py analyze logic_dump.vcd \
     --format vcd --signal uo6 --clock "" --sample-period 10 --bit-clocks 20 --html timeline.html
@@ -268,10 +268,11 @@ python3 toolchain/do_parser.py --json capture.bin | \
 ### Run the Protocol Learner, CRC Hunter, Rule Decoder & Waveform Analyzer
 
 ```bash
-# Analyze a recorded 4-pin ui[3:0] sample file (VCD bus or comma-separated pins, JSON array/object, or CSV integers 0..15)
+# Analyze a recorded 4-pin ui[3:0] sample file (VCD bus, bit-select/slice, or comma-separated pins; JSON array/object; or CSV)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
-python3 tools/protocol_visualizer.py learn sim_dump.vcd --signal ui_in --clock clk --html learned.html
+python3 tools/protocol_visualizer.py learn sim_dump.vcd --signal ui_in[3:0] --clock clk --html learned.html
 python3 tools/protocol_visualizer.py learn logic_la.vcd --signal mosi,sck,cs,- --clock clk --html learned.html
+python3 tools/protocol_visualizer.py learn sim_dump.vcd --signal ui_in[2],ui_in[0],ui_in[1],- --clock clk --html learned.html
 python3 tools/protocol_visualizer.py learn edge_only.vcd --signal ui_in --clock "" --sample-period 10 --html learned.html
 
 # Synthesize and learn built-in signals (uart, spi, manchester, rs485, redundant, usb, silent)
@@ -294,4 +295,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html -
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. min_us=.. max_us=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

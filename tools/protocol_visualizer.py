@@ -356,6 +356,8 @@ class TimelineAnalysis:
             raise ValueError(f"unknown mode {mode!r} (choose: {', '.join(DO_MODES)})")
         if flag is not None and flag not in FLAG_NAMES:
             raise ValueError(f"unknown flag {flag!r} (choose: {', '.join(FLAG_NAMES)})")
+        if min_us is not None and max_us is not None and min_us > max_us:
+            raise ValueError(f"min_us ({min_us}) must be <= max_us ({max_us})")
         needle = payload_contains.lower().strip() if payload_contains else None
         needle_hex = re.sub(r"\s+", "", needle) if needle else None
         kept: list[DataObject] = []
@@ -721,15 +723,99 @@ def encode_do_uart_waveform(
     return out
 
 
+def _parse_bit_clocks_arg(value: int | str) -> int | str:
+    """Validate a CLI/REPL bit_clocks argument: 'auto' or a positive integer."""
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "auto":
+            return "auto"
+        val = int(low, 0)
+    else:
+        if isinstance(value, bool):
+            raise ValueError("bit_clocks must be a positive integer or 'auto'")
+        val = int(value)
+    if val < 1:
+        raise ValueError("bit_clocks must be >= 1 or 'auto'")
+    return val
+
+
+def estimate_uart_bit_clocks(
+    samples: Sequence[int],
+    *,
+    bit_index: int | None = None,
+) -> int:
+    """Auto-detect integer clocks/bit of an 8N1 uo[6] DO UART trace.
+
+    Uses interior pulse run lengths (every AA 55 DO header produces 1-bit alternating
+    runs) and validates candidates by selecting the bit period that maximizes
+    CRC-8-verified DO frames with minimal UART framing errors.
+    """
+    if bit_index is not None and not 0 <= bit_index <= 7:
+        raise ValueError("bit_index must be in 0..7")
+    shift = bit_index if bit_index is not None else 0
+    bits = [(int(s) >> shift) & 1 for s in samples]
+    if not bits:
+        raise ValueError("cannot auto-detect UART bit_clocks: empty waveform")
+
+    runs: list[int] = []
+    cur = bits[0]
+    run_len = 1
+    for b in bits[1:]:
+        if b == cur:
+            run_len += 1
+        else:
+            runs.append(run_len)
+            cur = b
+            run_len = 1
+    runs.append(run_len)
+
+    if len(runs) < 2:
+        raise ValueError("cannot auto-detect UART bit_clocks: no signal transitions found")
+    interior = runs[1:-1] if len(runs) >= 3 else runs
+    counts: dict[int, int] = {}
+    for r in interior:
+        counts[r] = counts.get(r, 0) + 1
+
+    smallest = sorted(counts.keys())[:8]
+    most_common = [k for k, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]]
+    cand_set: set[int] = set(smallest) | set(most_common)
+    for base in list(smallest[:3]) + list(most_common[:3]):
+        if base > 1:
+            cand_set.add(base - 1)
+        cand_set.add(base + 1)
+
+    fallback = min((r for r, c in counts.items() if c >= 2), default=min(interior))
+    best_c: int | None = None
+    best_score: tuple[int, int, int, int, int] | None = None
+    for cand in sorted(cand_set):
+        res = decode_do_uart_waveform(samples, bit_clocks=cand, bit_index=bit_index)
+        if not res.decoded.frames:
+            continue
+        score = (
+            len(res.decoded.frames),
+            -res.framing_errors,
+            -res.decoded.damaged,
+            -res.decoded.skipped,
+            -abs(cand - fallback),
+        )
+        if best_score is None or score > best_score:
+            best_score = score
+            best_c = cand
+    return best_c if best_c is not None else fallback
+
+
 def decode_do_uart_waveform(
     samples: Sequence[int],
     *,
-    bit_clocks: int = 20,
+    bit_clocks: int | str = 20,
     bit_index: int | None = None,
 ) -> UartDecodeResult:
     """Demodulate an 8N1 idle-high uo[6] UART trace and decode its binary DO TLV frames."""
-    if bit_clocks < 1:
-        raise ValueError("bit_clocks must be >= 1")
+    resolved_bc = _parse_bit_clocks_arg(bit_clocks)
+    if resolved_bc == "auto":
+        resolved_bc = estimate_uart_bit_clocks(samples, bit_index=bit_index)
+    assert isinstance(resolved_bc, int)
+    bit_clocks_int = resolved_bc
     if bit_index is not None and not 0 <= bit_index <= 7:
         raise ValueError("bit_index must be in 0..7")
     shift = bit_index if bit_index is not None else 0
@@ -739,16 +825,16 @@ def decode_do_uart_waveform(
     offsets: list[int] = []
     framing_errors = 0
     i = 0
-    half = bit_clocks // 2
+    half = bit_clocks_int // 2
     while i < n:
         if bits[i] == 0:
-            first_data = i + bit_clocks + half
-            stop_idx = i + 9 * bit_clocks + half
+            first_data = i + bit_clocks_int + half
+            stop_idx = i + 9 * bit_clocks_int + half
             if stop_idx >= n:
                 break
             val = 0
             for b in range(8):
-                val |= bits[first_data + b * bit_clocks] << b
+                val |= bits[first_data + b * bit_clocks_int] << b
             if bits[stop_idx] == 1:
                 raw.append(val)
                 offsets.append(i)
@@ -769,12 +855,12 @@ def decode_do_uart_waveform(
         trailing_bytes=base.trailing_bytes,
         total_bytes=base.total_bytes,
         uart_framing_errors=framing_errors,
-        uart_bit_clocks=bit_clocks,
+        uart_bit_clocks=bit_clocks_int,
     )
     return UartDecodeResult(
         raw_bytes=raw_bytes,
         decoded=decoded,
-        bit_clocks=bit_clocks,
+        bit_clocks=bit_clocks_int,
         framing_errors=framing_errors,
         total_samples=n,
         byte_offsets=tuple(offsets),
@@ -841,7 +927,7 @@ def load_capture(
     source: str | bytes,
     *,
     fmt: str = "auto",
-    bit_clocks: int = 20,
+    bit_clocks: int | str = 20,
     bit_index: int | None = None,
     signal: str | None = None,
     clock: str | None = "auto",
@@ -1416,12 +1502,17 @@ def _parse_vcd_vector(bits: str) -> int:
     return val
 
 
+_VCD_RANGE_RE = re.compile(r"\[(\d+):(\d+)\]$")
+_VCD_BIT_SELECT_RE = re.compile(r"^(.+)\[(\d+)\]$")
+_VCD_SLICE_SELECT_RE = re.compile(r"^(.+)\[(\d+):(\d+)\]$")
+
+
 def _resolve_vcd_var(
-    vcd_vars: Sequence[tuple[str, str, str, str, str, int]],
+    vcd_vars: Sequence[tuple[str, str, str, str, str, int, int, int]],
     name: str,
-) -> tuple[str, str, str, str, str, int] | None:
+) -> tuple[str, str, str, str, str, int, int, int] | None:
     """Match a VCD variable by exact full/raw name, stripped name, or dotted suffix."""
-    # Each entry: (full_raw, raw_ref, full_name, short_name, id_code, width)
+    # Each entry: (full_raw, raw_ref, full_name, short_name, id_code, width, msb_idx, lsb_idx)
     for col in (0, 1, 2, 3):
         for item in vcd_vars:
             if item[col] == name:
@@ -1431,6 +1522,51 @@ def _resolve_vcd_var(
         for item in vcd_vars:
             if item[col].endswith(suffix):
                 return item
+    return None
+
+
+def _resolve_vcd_selector(
+    vcd_vars: Sequence[tuple[str, str, str, str, str, int, int, int]],
+    name: str,
+) -> tuple[str, int, int, int] | None:
+    """Resolve a VCD signal name or vector bit/slice selector into (id_code, width, shift, mask).
+
+    Checks exact declared variables first (preserving separate 1-bit declarations such as
+    `uo_out[6]`), then falls back to slicing a matching vector bus (e.g. `uo_out[6]` or
+    `ui_in[3:0]` on an 8-bit `uo_out [7:0]` / `ui_in [7:0]` declaration).
+    """
+    exact = _resolve_vcd_var(vcd_vars, name)
+    if exact is not None:
+        w = max(exact[5], 1)
+        return exact[4], w, 0, (1 << w) - 1
+
+    m_bit = _VCD_BIT_SELECT_RE.match(name)
+    if m_bit:
+        base_name, bit_idx = m_bit.group(1), int(m_bit.group(2))
+        base = _resolve_vcd_var(vcd_vars, base_name)
+        if base is not None:
+            msb_i, lsb_i = base[6], base[7]
+            lo_b, hi_b = min(msb_i, lsb_i), max(msb_i, lsb_i)
+            if not lo_b <= bit_idx <= hi_b:
+                raise ValueError(
+                    f"VCD bit select {name!r} out of range for {base[2]} [{msb_i}:{lsb_i}]"
+                )
+            shift = (bit_idx - lsb_i) if msb_i >= lsb_i else (lsb_i - bit_idx)
+            return base[4], 1, shift, 1
+
+    m_sl = _VCD_SLICE_SELECT_RE.match(name)
+    if m_sl:
+        base_name, s_hi, s_lo = m_sl.group(1), int(m_sl.group(2)), int(m_sl.group(3))
+        base = _resolve_vcd_var(vcd_vars, base_name)
+        if base is not None:
+            msb_i, lsb_i = base[6], base[7]
+            if msb_i < lsb_i or s_hi < s_lo or s_lo < lsb_i or s_hi > msb_i:
+                raise ValueError(
+                    f"VCD slice {name!r} out of range for {base[2]} [{msb_i}:{lsb_i}]"
+                )
+            sl_w = s_hi - s_lo + 1
+            return base[4], sl_w, s_lo - lsb_i, (1 << sl_w) - 1
+
     return None
 
 
@@ -1458,8 +1594,8 @@ def parse_vcd_waveform(
     n_tok = len(tokens)
     idx = 0
     scope: list[str] = []
-    # (full_raw, raw_ref, full_name, short_name, id_code, width)
-    vcd_vars: list[tuple[str, str, str, str, str, int]] = []
+    # (full_raw, raw_ref, full_name, short_name, id_code, width, msb_idx, lsb_idx)
+    vcd_vars: list[tuple[str, str, str, str, str, int, int, int]] = []
     header_done = False
 
     while idx < n_tok:
@@ -1495,13 +1631,16 @@ def parse_vcd_waveform(
                 if len(fields) >= 5 and fields[4].startswith("["):
                     raw_ref = f"{raw_ref}{fields[4]}"
                 # Strip bus range [hi:lo] for short_name, while keeping single-bit selects like uo_out[6] distinct
-                if "[" in raw_ref and ":" in raw_ref.split("[", 1)[1]:
-                    short_name = raw_ref.split("[", 1)[0]
+                m_rng = _VCD_RANGE_RE.search(raw_ref)
+                if m_rng:
+                    msb_idx, lsb_idx = int(m_rng.group(1)), int(m_rng.group(2))
+                    short_name = raw_ref[: m_rng.start()]
                 else:
+                    msb_idx, lsb_idx = max(width - 1, 0), 0
                     short_name = raw_ref
                 full_raw = ".".join((*scope, raw_ref)) if scope else raw_ref
                 full_name = ".".join((*scope, short_name)) if scope else short_name
-                vcd_vars.append((full_raw, raw_ref, full_name, short_name, id_code, width))
+                vcd_vars.append((full_raw, raw_ref, full_name, short_name, id_code, width, msb_idx, lsb_idx))
         elif tok == "$enddefinitions":
             while idx < n_tok and tokens[idx] != "$end":
                 idx += 1
@@ -1517,7 +1656,7 @@ def parse_vcd_waveform(
         raise ValueError("invalid VCD input: missing $enddefinitions or $var declarations")
 
     # Resolve clock signal
-    clk_var: tuple[str, str, str, str, str, int] | None = None
+    clk_var: tuple[str, str, str, str, str, int, int, int] | None = None
     if clock == "auto":
         for candidate in ("clk", "clock"):
             clk_var = _resolve_vcd_var(vcd_vars, candidate)
@@ -1529,32 +1668,36 @@ def parse_vcd_waveform(
             avail = ", ".join(v[2] for v in vcd_vars[:12])
             raise ValueError(f"VCD clock signal {clock!r} not found (available: {avail})")
 
-    # Resolve target data signal(s): either a single bus/scalar or comma-separated 1-bit pins (e.g. ui0,ui1,ui2,ui3)
-    pin_ids: list[str | None] | None = None
+    # Resolve target data signal(s): either a single bus/scalar/slice or comma-separated 1-bit pins
+    pin_specs: list[tuple[str, int] | None] | None = None
     sig_id: str | None = None
     sig_width = 1
+    sig_shift = 0
+    sig_sel_mask = 0xFFFFFFFF
     if signal and "," in signal:
         pin_names = [part.strip() for part in signal.split(",")]
         if not 1 <= len(pin_names) <= 8 or all(p == "-" for p in pin_names):
             raise ValueError(f"invalid multi-pin VCD signal spec {signal!r} (1..8 comma-separated names or '-')")
-        pin_ids = []
+        pin_specs = []
         for pname in pin_names:
             if pname == "-":
-                pin_ids.append(None)
+                pin_specs.append(None)
                 continue
-            v = _resolve_vcd_var(vcd_vars, pname)
-            if v is None:
+            sel = _resolve_vcd_selector(vcd_vars, pname)
+            if sel is None:
                 avail = ", ".join(item[2] for item in vcd_vars[:12])
                 raise ValueError(f"VCD signal {pname!r} not found (available: {avail})")
-            pin_ids.append(v[4])
-        sig_width = len(pin_ids)
+            sel_id, sel_w, sel_shift, _ = sel
+            if sel_w != 1 and _VCD_SLICE_SELECT_RE.match(pname):
+                raise ValueError(f"multi-pin VCD spec requires 1-bit pin selectors, got {pname!r}")
+            pin_specs.append((sel_id, sel_shift))
+        sig_width = len(pin_specs)
     elif signal:
-        sig_var = _resolve_vcd_var(vcd_vars, signal)
-        if sig_var is None:
+        sel = _resolve_vcd_selector(vcd_vars, signal)
+        if sel is None:
             avail = ", ".join(v[2] for v in vcd_vars[:12])
             raise ValueError(f"VCD signal {signal!r} not found (available: {avail})")
-        sig_id = sig_var[4]
-        sig_width = sig_var[5]
+        sig_id, sig_width, sig_shift, sig_sel_mask = sel
     else:
         sig_var = None
         defaults = ("ui_in", "ui", "pins") if mask == 0xF else ("uo_out", "uo", "uo6", "tx")
@@ -1565,17 +1708,19 @@ def parse_vcd_waveform(
         if sig_var is not None:
             sig_id = sig_var[4]
             sig_width = sig_var[5]
+            sig_sel_mask = (1 << max(sig_width, 1)) - 1
         elif mask == 0xF:
             # Check for individual ui0..ui3 scalar pins
             ui_pins = [_resolve_vcd_var(vcd_vars, f"ui{i}") for i in range(4)]
             if any(v is not None for v in ui_pins):
-                pin_ids = [v[4] if v is not None else None for v in ui_pins]
+                pin_specs = [(v[4], 0) if v is not None else None for v in ui_pins]
                 sig_width = 4
             else:
                 non_clk = [v for v in vcd_vars if clk_var is None or v[4] != clk_var[4]]
                 if len(non_clk) == 1:
                     sig_id = non_clk[0][4]
                     sig_width = non_clk[0][5]
+                    sig_sel_mask = (1 << max(sig_width, 1)) - 1
                 else:
                     avail = ", ".join(v[2] for v in vcd_vars[:12])
                     raise ValueError(f"could not infer VCD signal; pass signal=<name> (available: {avail})")
@@ -1584,16 +1729,18 @@ def parse_vcd_waveform(
             if len(non_clk) == 1:
                 sig_id = non_clk[0][4]
                 sig_width = non_clk[0][5]
+                sig_sel_mask = (1 << max(sig_width, 1)) - 1
             else:
                 avail = ", ".join(v[2] for v in vcd_vars[:12])
                 raise ValueError(f"could not infer VCD signal; pass signal=<name> (available: {avail})")
 
     clk_id = clk_var[4] if clk_var is not None else None
-    pin_bit_map: dict[str, list[int]] = {}
-    if pin_ids is not None:
-        for bit_pos, pid in enumerate(pin_ids):
-            if pid is not None:
-                pin_bit_map.setdefault(pid, []).append(bit_pos)
+    pin_bit_map: dict[str, list[tuple[int, int]]] = {}
+    if pin_specs is not None:
+        for dest_pos, spec in enumerate(pin_specs):
+            if spec is not None:
+                pid, src_shift = spec
+                pin_bit_map.setdefault(pid, []).append((dest_pos, src_shift))
 
     cur_sig = 0
     cur_clk = 0
@@ -1607,18 +1754,18 @@ def parse_vcd_waveform(
 
     def update_sig(var_id: str, val: int) -> None:
         nonlocal cur_sig, sig_changed
-        if pin_ids is not None:
-            positions = pin_bit_map.get(var_id)
-            if positions:
-                bit = val & 1
-                for pos in positions:
+        if pin_specs is not None:
+            mappings = pin_bit_map.get(var_id)
+            if mappings:
+                for dest_pos, src_shift in mappings:
+                    bit = (val >> src_shift) & 1
                     if bit:
-                        cur_sig |= 1 << pos
+                        cur_sig |= 1 << dest_pos
                     else:
-                        cur_sig &= ~(1 << pos)
+                        cur_sig &= ~(1 << dest_pos)
                 sig_changed = True
         elif var_id == sig_id:
-            cur_sig = val
+            cur_sig = (val >> sig_shift) & sig_sel_mask
             sig_changed = True
 
     def emit_uniform_until(end_time: int) -> None:
@@ -2720,7 +2867,7 @@ pre.mono-box {{
     <h2><span>4-Pin Logic Waveform (ui[3:0]) &amp; Protocol Learner</span></h2>
     <div class="controls">
       <label>Window <input id="w-zoom" type="range" min="40" max="1600" step="20" value="400"></label>
-      <label>Pan <input id="w-pan" type="range" min="0" max="100" step="1" value="0"></label>
+      <label>Pan <input id="w-pan" type="range" min="0" max="0" step="1" value="0"></label>
       <button id="w-first-edge" type="button">First Edge</button>
       <button id="w-reset" type="button">Reset View</button>
       <span id="w-info" style="font-size:0.82rem;color:var(--muted);font-family:var(--mono);"></span>
@@ -3101,6 +3248,8 @@ pre.mono-box {{
       selectedIndex = rows[nextPos].index;
       ev.preventDefault();
       renderAll();
+      const selRow = tbody.querySelector("tr.selected");
+      if (selRow && typeof selRow.scrollIntoView === "function") selRow.scrollIntoView({{ block: "nearest" }});
     }});
     renderAll();
   }}
@@ -3154,6 +3303,24 @@ pre.mono-box {{
       return lo;
     }}
 
+    let prevWinSize = 0;
+    function syncPanBounds(keepCenter) {{
+      if (!hasWave) return;
+      const totalSpan = edges ? origLen : samples.length;
+      const winSize = Math.min(Number(wZoom.value) || (edges ? 600 : 400), totalSpan);
+      const maxStart = Math.max(totalSpan - winSize, 0);
+      const oldPan = Number(wPan.value) || 0;
+      wPan.max = String(maxStart);
+      if (keepCenter && prevWinSize > 0) {{
+        const center = oldPan + prevWinSize / 2;
+        const target = Math.min(Math.max(Math.round(center - winSize / 2), 0), maxStart);
+        wPan.value = String(target);
+      }} else {{
+        wPan.value = String(Math.min(Math.max(Math.round(oldPan), 0), maxStart));
+      }}
+      prevWinSize = winSize;
+    }}
+
     if (hasWave) {{
       const totalSpan = edges ? origLen : samples.length;
       const maxWin = Math.max(40, totalSpan);
@@ -3162,6 +3329,9 @@ pre.mono-box {{
       wZoom.step = edges ? "10" : "20";
       wZoom.max = String(maxWin);
       wZoom.value = String(defWin);
+      prevWinSize = Math.min(defWin, totalSpan);
+      wPan.max = String(Math.max(totalSpan - prevWinSize, 0));
+      wPan.value = "0";
       if (edges) {{
         firstEdgePos = edges.length > 1 ? edges[1][0] : 0;
       }} else {{
@@ -3173,12 +3343,14 @@ pre.mono-box {{
 
     function panToPos(pos) {{
       const totalSpan = edges ? origLen : samples.length;
-      const winSize = Math.min(Number(wZoom.value) || 400, totalSpan);
+      const winSize = Math.min(Number(wZoom.value) || (edges ? 600 : 400), totalSpan);
       const maxStart = Math.max(totalSpan - winSize, 0);
+      wPan.max = String(maxStart);
+      prevWinSize = winSize;
       if (maxStart <= 0) {{ wPan.value = "0"; return; }}
       const lead = edges ? Math.max(4, Math.round(winSize * 0.05)) : 4;
       const target = Math.min(Math.max(pos - lead, 0), maxStart);
-      wPan.value = String(Math.round((target / maxStart) * 100));
+      wPan.value = String(target);
     }}
 
     function renderMeasureReadout() {{
@@ -3213,7 +3385,7 @@ pre.mono-box {{
       if (edges) {{
         const winCyc = Math.min(Number(wZoom.value) || 600, origLen);
         const maxStart = Math.max(origLen - winCyc, 0);
-        winStartCyc = Math.round((Number(wPan.value) / 100) * maxStart);
+        winStartCyc = Math.min(Math.max(Math.round(Number(wPan.value) || 0), 0), maxStart);
         const winStopCyc = Math.min(winStartCyc + winCyc, origLen);
         winEndCyc = Math.max(winStopCyc - 1, winStartCyc);
         spanCyc = Math.max(winStopCyc - winStartCyc, 1);
@@ -3223,7 +3395,7 @@ pre.mono-box {{
       }} else {{
         const winSize = Math.min(Number(wZoom.value) || 400, samples.length);
         const maxStart = Math.max(samples.length - winSize, 0);
-        const startIdx = Math.round((Number(wPan.value) / 100) * maxStart);
+        const startIdx = Math.min(Math.max(Math.round(Number(wPan.value) || 0), 0), maxStart);
         const slice = samples.slice(startIdx, startIdx + winSize);
         curSlice = slice;
         curStartIdx = startIdx;
@@ -3307,8 +3479,9 @@ pre.mono-box {{
       [[cursorA, "#39c5cf", "A"], [cursorB, "#f778ba", "B"]].forEach(([cVal, col, tag]) => {{
         if (cVal !== null && cVal >= winStartCyc && cVal <= winStartCyc + spanCyc) {{
           const cx = padL + ((cVal - winStartCyc) / spanCyc) * innerW;
+          const nearRight = cx > padL + innerW - 14;
           wSvg.appendChild(svgEl("line", {{ x1: cx.toFixed(1), y1: 16, x2: cx.toFixed(1), y2: H - 8, stroke: col, "stroke-width": 1.3 }}));
-          wSvg.appendChild(svgEl("text", {{ x: (cx + 3).toFixed(1), y: H - 10, fill: col, "font-size": 10 }}, tag));
+          wSvg.appendChild(svgEl("text", {{ x: (nearRight ? cx - 3 : cx + 3).toFixed(1), y: H - 10, fill: col, "font-size": 10, "text-anchor": nearRight ? "end" : "start" }}, tag));
         }}
       }});
 
@@ -3372,7 +3545,8 @@ pre.mono-box {{
       renderMeasureReadout();
       drawWave();
     }});
-    [wZoom, wPan].forEach((el) => el.addEventListener("input", drawWave));
+    wZoom.addEventListener("input", () => {{ syncPanBounds(true); drawWave(); }});
+    wPan.addEventListener("input", drawWave);
     if (firstEdgePos > 0) panToPos(firstEdgePos);
     renderMeasureReadout();
     drawWave();
@@ -3475,7 +3649,7 @@ class InteractiveSession:
                 "  timeline [width]                                                   render ASCII DO timeline\n"
                 "  frame <idx>                                                        dissect a single DO frame's TLV bytes\n"
                 "  frame-wave <idx>                                                   render uo[6] 8N1 bit-level waveform of frame\n"
-                "  filter [lane=N slot=N do=X mode=M flag=F text=S | clear]           filter active DO frames\n"
+                "  filter [lane=N slot=N do=X mode=M flag=F min_us=T max_us=T text=S | clear]  filter active DO frames\n"
                 "  learn <kind|path> [unit|sig] [clk] [period]                        run Learner on demo signal or sample/VCD file\n"
                 "  crc [--hex] [--lsb] <frame> [frame ...]                            run 16-hypothesis CrcHunter on frames\n"
                 "  wave [start] [step] [width]                                        render ASCII 4-pin waveform\n"
@@ -3507,10 +3681,10 @@ class InteractiveSession:
 
             if cmd == "load":
                 if not args:
-                    self._emit("usage: load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks] [bit_index] [signal] [clock] [sample_period]")
+                    self._emit("usage: load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]")
                     return True
                 fmt = args[1] if len(args) > 1 else "auto"
-                bit_clocks = int(args[2]) if len(args) > 2 else 20
+                bit_clocks: int | str = _parse_bit_clocks_arg(args[2]) if len(args) > 2 else 20
                 bit_index = int(args[3]) if len(args) > 3 and args[3].lower() != "auto" else None
                 signal_name = args[4] if len(args) > 4 and args[4].lower() != "auto" else None
                 raw_clk = args[5] if len(args) > 5 else "auto"
@@ -3764,7 +3938,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("analyze", help="decode binary/hex/JSONL/UART/VCD DO frames and render ASCII/HTML timelines")
     p_an.add_argument("source", nargs="?", default="-", help="capture file or '-' for stdin")
     p_an.add_argument("--format", choices=("auto", "bin", "hex", "json", "uart", "vcd"), default="auto", help="input format")
-    p_an.add_argument("--bit-clocks", type=int, default=20, help="clocks per UART bit for uart/vcd inputs (default %(default)s)")
+    p_an.add_argument("--bit-clocks", default="20", help="clocks per UART bit for uart/vcd inputs, or 'auto' (default %(default)s)")
     p_an.add_argument("--bit-index", type=int, default=None, help="bit index 0..7 to extract from multi-bit uart/vcd samples")
     p_an.add_argument("--signal", default=None, help="VCD signal name to sample (default auto: uo_out/uo/uo6)")
     p_an.add_argument("--clock", default="auto", help="VCD clock signal name for rising-edge sampling (default auto; '' for none)")
@@ -3848,10 +4022,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError("--frame-wave requires --frame <index>")
             rmap = parse_rule_specs(args.rule)
             clk_arg = args.clock if args.clock != "" else None
+            bit_clocks_arg = _parse_bit_clocks_arg(args.bit_clocks)
             decoded = load_capture(
                 args.source,
                 fmt=args.format,
-                bit_clocks=args.bit_clocks,
+                bit_clocks=bit_clocks_arg,
                 bit_index=args.bit_index,
                 signal=args.signal,
                 clock=clk_arg,

@@ -272,14 +272,15 @@ python3 toolchain/do_parser.py --json capture.bin | \
 
 ```bash
 # Run real assembled examples/race.s (and optional examples/bridge.s) on model/emu_model.Emu,
-# capturing uo[6] DO frames + ui[3:0] learner verdict + IEEE 1364 VCD + offline HTML report
+# capturing uo[6] DO frames + ui[3:0] learner verdict + bridged uo[3:0] verification + IEEE 1364 VCD + offline HTML report
 python3 tools/protocol_visualizer.py simulate \
     --signal uart --payload "HELLO-RACE-ASIC!" --unit 20 --baud-clocks 20 \
     --vcd-out sim_race.vcd --html sim_race.html --json-out sim_race.json
 python3 tools/protocol_visualizer.py simulate \
     --rule "slot=0 clocks=20 pins=data mode=single code=levels do=0x51" \
-    --rule "slot=1 clocks=20 pins=data mode=single code=levels do=0x52" \
-    --signal uart --payload "BRIDGE-TEST!" --unit 20 --bridge-to 1 --html bridge_sim.html
+    --rule "slot=1 clocks=16 pins=data,clock,frame mode=clocked msb do=0x52" \
+    --signal uart --payload "BRIDGE-UART-TO-SPI-TEST!" --unit 20 --bridge-to 1 --html bridge_sim.html
+python3 tools/protocol_visualizer.py simulate --signal manchester --unit 20 --baud-clocks 20 --html manch_sim.html
 
 # Analyze a recorded 4-pin ui[3:0] sample file (VCD bus, bit-select/slice, or comma-separated pins; JSON array/object; or CSV)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
@@ -308,4 +309,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html -
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `streams [width]`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. min_us=.. max_us=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `vcd-info <path>`, `vcd-export <output.vcd>`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `streams [width]`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. min_us=.. max_us=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `simulate [uart|spi|manchester|rs485|redundant] [unit=N] [baud=N] [bridge_to=N] [auto] [payload=S]`, `vcd-info <path>`, `vcd-export <output.vcd>`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

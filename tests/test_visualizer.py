@@ -2008,6 +2008,190 @@ def test_simulate_race_and_bridge_capture_cli_and_vcd_roundtrip(tmp_path, capsys
     assert b"CLI-RACE-VCD-0123456789!?" in b"".join(f.payload for f in re_dec.frames)
 
 
+def test_simulate_manchester_produces_do_frames_and_credible_verdict(tmp_path, capsys):
+    json_out = tmp_path / "manch_sim.json"
+    rc = pv.main(
+        [
+            "simulate",
+            "--signal",
+            "manchester",
+            "--unit",
+            "20",
+            "--baud-clocks",
+            "20",
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "PROTOCOL DO-FRAME TIMELINE ANALYZER" in stdout
+    assert "0x32" in stdout
+
+    data = json.loads(json_out.read_text(encoding="utf-8"))
+    assert data["analysis"]["summary"]["frame_count"] >= 1
+    assert data["analysis"]["summary"]["damaged_frames"] == 0
+    assert data["analysis"]["summary"]["skipped_bytes"] == 0
+    assert data["verdict"]["credible"] is True
+    assert data["verdict"]["code"] == "manchester"
+    assert data["verdict"]["symbol_clocks"] == pytest.approx(20.0, rel=0.05)
+
+
+def test_simulate_cross_protocol_bridge_uart_to_spi_and_html_bridge_panel(tmp_path, capsys):
+    html_out = tmp_path / "bridge_spi.html"
+    json_out = tmp_path / "bridge_spi.json"
+    rc = pv.main(
+        [
+            "simulate",
+            "--rule",
+            "slot=0 clocks=20 pins=data mode=single code=levels do=0x51",
+            "--rule",
+            "slot=1 clocks=16 pins=data,clock,frame mode=clocked msb do=0x52",
+            "--signal",
+            "uart",
+            "--payload",
+            "BRIDGE-UART-TO-SPI-TRANSLATION-TEST-0123456789!",
+            "--unit",
+            "20",
+            "--baud-clocks",
+            "20",
+            "--bridge-to",
+            "1",
+            "--html",
+            str(html_out),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "Bridged Output uo[3:0] (slot 1):" in stdout
+    assert "Waveform uo[3:0]" in stdout
+    assert "uo1=clock" in stdout
+
+    data = json.loads(json_out.read_text(encoding="utf-8"))
+    assert data["bridge_to"] == 1
+    assert data["analysis"]["summary"]["frame_count"] >= 1
+    assert data["bridge_verdict"]["credible"] is True
+    assert data["bridge_verdict"]["mode"] == "clocked"
+    assert data["bridge_verdict"]["symbol_clocks"] == pytest.approx(16.0, rel=0.05)
+
+    html_txt = html_out.read_text(encoding="utf-8")
+    assert 'id="sec-bridge-waveform"' in html_txt
+    assert 'id="f-do"' in html_txt
+    assert "function mountWaveformPanel" in html_txt
+    urls = set(re.findall(r"https?://[^\s'\"<>]+", html_txt))
+    assert urls <= {"http://www.w3.org/2000/svg"}
+
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html_txt, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert embedded["bridge_verdict"]["mode"] == "clocked"
+    assert embedded["bridge_waveform"]["original_len"] == data["cycles_simulated"]
+
+
+def test_simulate_hot_protocol_switch_dual_lane_race():
+    rmap = pv.parse_rule_specs(
+        [
+            "slot=0 clocks=20 pins=data mode=single code=levels do=0x10",
+            "slot=1 clocks=20 pins=data,clock,frame mode=clocked msb do=0x21",
+        ]
+    )
+    uart_part = pv.encode_do_uart_waveform(b"PHASE1-UART-OK!", bit_clocks=20, idle_before=40, idle_after=80, bit_index=0)
+    spi_part, _ = pv.synthesize_demo_waveform("spi", unit=20, seed=11)
+    # Idle high on ui2 (CS#) during UART phase so slot 1 clocked stays quiet until SPI phase begins
+    combined_ui = [s | 0b0100 for s in uart_part] + [0b0101] * 200 + spi_part
+
+    sim = pv.simulate_race_capture(rmap, combined_ui, baud_clocks=20, tail_cycles=6000)
+    assert sim.uart_result.framing_errors == 0
+    assert sim.analysis.damaged == 0
+    assert set(sim.analysis.slots.keys()) == {0, 1}
+    assert set(sim.analysis.lanes.keys()) == {0, 1}
+    assert len(sim.analysis.segments) >= 2
+    assert sim.analysis.segments[0].slot == 0 and sim.analysis.segments[0].won_explicit
+    assert any(seg.slot == 1 and seg.lane == 1 and seg.won_explicit for seg in sim.analysis.segments)
+    assert any(f.obj.slot == 0 and f.obj.lost_lead for f in sim.analysis.records)
+
+
+def test_vcd_comment_timestamps_ignored_and_aliased_single_signal_inference():
+    vcd_with_comment = (
+        "$timescale 1ns $end\n"
+        "$scope module tb $end\n"
+        "$var wire 1 ! clk $end\n"
+        '$var wire 4 " bus [3:0] $end\n'
+        "$scope module dut $end\n"
+        '$var wire 4 " dut_bus [3:0] $end\n'
+        "$upscope $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "#0\n$dumpvars\n0!\nb0000 \"\n$end\n"
+        "$comment #999999 bogus timestamp inside comment $end\n"
+        "#10\n1!\nb0101 \"\n"
+        "#20\n0!\n"
+        "#30\n1!\nb1010 \"\n"
+    )
+    info = pv.inspect_vcd_header(vcd_with_comment)
+    assert info.start_time == 0 and info.end_time == 30 and info.timestamp_count == 4
+    # Auto-inferring the single unique non-clock VCD variable despite two aliased names
+    assert pv.parse_vcd_waveform(vcd_with_comment, signal=None, clock="clk", mask=0xF) == [0b0101, 0b1010]
+
+
+def test_repl_simulate_vcd_export_with_uo_and_html_rule_consistency(tmp_path):
+    vcd_path = tmp_path / "repl_sim.vcd"
+    html_path = tmp_path / "repl_sim.html"
+    json_path = tmp_path / "repl_sim.json"
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join(
+        [
+            "rule slot=0 clocks=20 pins=data mode=single code=levels do=0x51",
+            "rule slot=1 clocks=20 pins=data mode=single code=levels do=0x52",
+            "simulate uart unit=20 baud=20 bridge_to=1 payload=REPL-BRIDGE-OK!",
+            "streams",
+            f"vcd-export {vcd_path}",
+            f"html {html_path}",
+            f"json {json_path}",
+            "learn uart 16",
+            "quit",
+        ]
+    )
+    assert session.run(io.StringIO(script)) == 0
+    rep = out_buf.getvalue()
+    assert "Simulated" in rep and "bridge_to=slot 1" in rep
+    assert "REPL-BRIDGE-OK!" in rep
+    assert "Wrote IEEE 1364 VCD waveform" in rep
+
+    # Exported VCD contains uo_out & uo6 and round-trips through auto UART DO decoding
+    info = pv.inspect_vcd_header(vcd_path.read_text(encoding="utf-8"))
+    sig_names = {s.short_name for s in info.signals}
+    assert {"clk", "ui_in", "uo_out", "uo6"} <= sig_names
+    re_dec = pv.load_capture(str(vcd_path), fmt="vcd", signal="uo_out[6]", clock="clk", bit_clocks="auto")
+    assert b"REPL-BRIDGE-OK!" in b"".join(f.payload for f in re_dec.frames)
+
+    # JSON & HTML include bridge_verdict + bridge_waveform
+    exported = json.loads(json_path.read_text(encoding="utf-8"))
+    assert exported["bridge_verdict"] is not None
+    html_txt = html_path.read_text(encoding="utf-8")
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html_txt, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert embedded["bridge_waveform"] is not None and embedded["bridge_verdict"] is not None
+
+    # Switching to 'learn uart 16' clears stale simulation uo_waveform and bridge_verdict
+    assert session.uo_waveform is None and session.bridge_verdict is None
+    # HTML rendered with explicit rules + credible verdict still includes learned slot 7
+    doc_cons = pv.render_html_report(
+        session.analysis,
+        waveform=session.waveform,
+        verdict=session.verdict,
+        rules=session.rules_map,
+    )
+    m2 = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', doc_cons, re.S)
+    assert m2 is not None
+    assert any(r["slot"] == 7 and r.get("suggested") for r in json.loads(m2.group(1))["rules"])
+
+
+
 
 
 

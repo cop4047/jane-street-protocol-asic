@@ -254,4 +254,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [bin|hex|json]`, `rule <spec>`, `summary`, `timeline [width]`, `frame <idx>`, `filter [lane=.. slot=.. mode=.. flag=.. text=.. | clear]`, `learn <kind> [unit]`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [bin|hex|json]`, `rule <spec>`, `summary`, `timeline [width]`, `frame <idx>`, `filter [lane=.. slot=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit]`, `crc <bitstring...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

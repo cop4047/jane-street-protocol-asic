@@ -501,3 +501,73 @@ def test_interactive_repl_scripted_session(tmp_path):
     assert "Waveform ui[3:0]" in transcript
     assert html_path.is_file() and "<!DOCTYPE html>" in html_path.read_text(encoding="utf-8")
     assert json_path.is_file() and json.loads(json_path.read_text(encoding="utf-8"))["verdict"]["mode"] == "single"
+
+
+def test_decode_hex_with_0x_prefix_bom_and_commented_autodetect(tmp_path):
+    raw = make_frame(b"HEX!", do_id=0x2A, slot=1, flags=(1 << 6) | LANE | WON, ts=123)
+    prefixed = ", ".join(f"0x{b:02X}" for b in raw)
+    hex_doc = f"\ufeff# lab capture with descriptive text\n{prefixed}  ; end of frame\n"
+    p = tmp_path / "commented.hex"
+    p.write_text(hex_doc, encoding="utf-8")
+
+    res = pv.load_capture(str(p), fmt="auto")
+    assert len(res.frames) == 1
+    assert res.frames[0].do_id == 0x2A
+    assert res.frames[0].payload == b"HEX!"
+
+
+def test_load_waveform_samples_json_object_and_bom(tmp_path):
+    p = tmp_path / "obj.json"
+    p.write_text('\ufeff{"samples": [0, 5, 10, 15]}', encoding="utf-8")
+    assert pv.load_waveform_samples(str(p)) == [0, 5, 10, 15]
+
+
+def test_split_command_line_preserves_windows_paths_and_quotes():
+    win_tokens = pv._split_command_line(r'html C:\Users\demo\out.html', posix=False)
+    assert win_tokens == ["html", r"C:\Users\demo\out.html"]
+
+    quoted_tokens = pv._split_command_line(r'load "C:\My Captures\run 1.bin" bin', posix=False)
+    assert quoted_tokens == ["load", r"C:\My Captures\run 1.bin", "bin"]
+
+
+def test_render_ascii_crc_and_repl_crc_and_learn_file(tmp_path):
+    payloads = [
+        [int(c) for c in "101100011101011001011101"],
+        [int(c) for c in "010011100010100110100011"],
+        [int(c) for c in "111100001010101001010101"],
+        [int(c) for c in "001101011100110010010110"],
+    ]
+    crc8_frames = [make_crc_bits(p, 8, 0x07, ones=False, inv=False) for p in payloads]
+    res = pv.analyze_crc_frames(crc8_frames)
+    txt = pv.render_ascii_crc(res)
+    assert "CRC HUNTER RESULT  [UNIQUE]" in txt
+    assert "crc8" in txt
+
+    # Also exercise REPL learn from file, load capture, rule, and crc commands
+    samples, _ = pv.synthesize_demo_waveform("uart", unit=16)
+    wave_path = tmp_path / "uart_wave.json"
+    wave_path.write_text(json.dumps(samples), encoding="utf-8")
+
+    cap_path = tmp_path / "one.bin"
+    cap_path.write_bytes(make_frame(b"OK", do_id=0x10, slot=0, flags=WON, ts=50))
+
+    bit_args = " ".join("".join(str(b) for b in f) for f in crc8_frames)
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join(
+        [
+            f"load {cap_path} bin",
+            "rule slot=0 rate=115200 pins=data do=0x10",
+            f"learn {wave_path}",
+            f"crc {bit_args}",
+            "quit",
+        ]
+    )
+    assert session.run(io.StringIO(script)) == 0
+    transcript = out_buf.getvalue()
+    assert "Loaded 1 frame(s)" in transcript
+    assert "Registered slot 0:" in transcript
+    assert "PROTOCOL LEARNER VERDICT  [CREDIBLE]" in transcript
+    assert "CRC HUNTER RESULT  [UNIQUE]" in transcript
+    assert session.crc_result is not None and session.crc_result.unique
+    assert session.crc_result.best is not None and session.crc_result.best.key == "crc8"

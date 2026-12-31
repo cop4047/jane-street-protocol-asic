@@ -506,8 +506,9 @@ def decode_do_stream(data: bytes, *, chunk_size: int | None = None) -> DecodeRes
 
 def decode_do_hex(text: str) -> DecodeResult:
     """Decode whitespace/comment-tolerant hexadecimal text containing DO frames."""
-    cleaned_lines = [line.split("#", 1)[0].split(";", 1)[0] for line in text.splitlines()]
-    hex_str = re.sub(r"[^0-9a-fA-F]", "", "".join(cleaned_lines))
+    cleaned_lines = [line.split("#", 1)[0].split(";", 1)[0] for line in text.lstrip("\ufeff").splitlines()]
+    joined = re.sub(r"\b0[xX]", "", "\n".join(cleaned_lines))
+    hex_str = re.sub(r"[^0-9a-fA-F]", "", joined)
     if len(hex_str) % 2:
         raise ValueError(f"hex input has an odd number of hex digits ({len(hex_str)})")
     return decode_do_stream(bytes.fromhex(hex_str))
@@ -517,7 +518,7 @@ def decode_do_jsonl(text: str) -> DecodeResult:
     """Decode JSON-lines output produced by `toolchain/do_parser.py --json`."""
     frames: list[DataObject] = []
     total_wire = 0
-    for line_no, raw_line in enumerate(text.splitlines(), 1):
+    for line_no, raw_line in enumerate(text.lstrip("\ufeff").splitlines(), 1):
         line = raw_line.strip()
         if not line:
             continue
@@ -580,10 +581,12 @@ def load_capture(source: str | bytes, *, fmt: str = "auto") -> DecodeResult:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return decode_do_stream(raw)
-    stripped = text.lstrip()
+    stripped = text.lstrip("\ufeff \t\r\n")
     if stripped.startswith("{"):
         return decode_do_jsonl(text)
-    if re.fullmatch(r"[\s0-9a-fA-F#;:\-,]*", text):
+    cleaned = "\n".join(line.split("#", 1)[0].split(";", 1)[0] for line in stripped.splitlines())
+    cleaned_no_0x = re.sub(r"\b0[xX]", "", cleaned)
+    if re.search(r"[0-9a-fA-F]", cleaned_no_0x) and re.fullmatch(r"[\s0-9a-fA-F:\-,]*", cleaned_no_0x):
         return decode_do_hex(text)
     return decode_do_stream(raw)
 
@@ -997,15 +1000,20 @@ def analyze_crc_frames(bit_frames: Sequence[Sequence[int]]) -> CrcHuntResult:
 
 
 def load_waveform_samples(path: str) -> list[int]:
-    """Load 4-pin ui[3:0] samples from JSON array, CSV, or whitespace-separated integers."""
-    with open(path, "r", encoding="utf-8") as fh:
-        text = fh.read().strip()
+    """Load 4-pin ui[3:0] samples from JSON array/object, CSV, or whitespace-separated integers ('-' for stdin)."""
+    if path == "-":
+        text = sys.stdin.read().lstrip("\ufeff").strip()
+    else:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            text = fh.read().strip()
     if not text:
         return []
-    if text.startswith("["):
+    if text.startswith("[") or text.startswith("{"):
         data = json.loads(text)
+        if isinstance(data, dict) and isinstance(data.get("samples"), list):
+            data = data["samples"]
         if not isinstance(data, list):
-            raise ValueError("JSON waveform must be a list of integers (0..15)")
+            raise ValueError("JSON waveform must be a list of integers (0..15) or an object with a 'samples' list")
         return [int(v) & 0xF for v in data]
     samples: list[int] = []
     for raw_line in text.splitlines():
@@ -1450,6 +1458,29 @@ def render_ascii_verdict(verdict: LearnVerdict, *, clk_hz: int = DEFAULT_CLK_HZ)
         words_hex = " ".join(f"{w:04X}" for w in verdict.suggested_rule_words)
         lines.append(f"  Rule spec  : {verdict.suggested_rule_spec}")
         lines.append(f"  Rule words : {words_hex}")
+    lines.append("=" * 78)
+    return "\n".join(lines)
+
+
+def render_ascii_crc(result: CrcHuntResult) -> str:
+    """Render a formatted ASCII table of surviving CRC hunter hypotheses."""
+    status = "UNIQUE" if result.unique else ("MATCHES" if result.best else "NONE")
+    lines = [
+        "=" * 78,
+        f"CRC HUNTER RESULT  [{status}]  (frames={result.frames_judged}, alive=0x{result.alive_mask:04X})",
+        "=" * 78,
+    ]
+    if result.best is not None:
+        lines.append(f"  Best match : {result.best.key}  ({result.best.label})")
+    if not result.surviving:
+        lines.append("  Surviving  : (none)")
+    else:
+        lines.append("  Idx  Rule Key         CRC                     Poly    Init   Sent")
+        lines.append("  " + "-" * 72)
+        for h in result.surviving:
+            init_s = "ones" if h.starts_with_ones else "zeros"
+            inv_s = "inverted" if h.inverted else "as-is"
+            lines.append(f"  {h.index:>3}  {h.key:<15}  {h.label:<22}  0x{h.poly:<4X}  {init_s:<5}  {inv_s}")
     lines.append("=" * 78)
     return "\n".join(lines)
 
@@ -1931,8 +1962,13 @@ pre.mono-box {{
         const x0 = xOf(seg.start_us);
         const x1 = Math.max(xOf(seg.end_us), x0 + 10);
         const col = SLOT_COLORS[seg.slot % SLOT_COLORS.length];
-        svg.appendChild(svgEl("rect", {{ x: x0, y: y, width: x1 - x0, height: 34, fill: col, "fill-opacity": 0.22, stroke: col, "stroke-width": 1.2, rx: 4 }}));
-        svg.appendChild(svgEl("text", {{ x: x0 + 4, y: y + 13, fill: col, "font-size": 10 }}, "S" + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0")));
+        const segMatch = (fLane.value === "all" || String(seg.lane) === fLane.value)
+          && (fSlot.value === "all" || String(seg.slot) === fSlot.value)
+          && (fMode.value === "all" || seg.mode === fMode.value);
+        const fillOp = segMatch ? 0.22 : 0.06;
+        const strokeOp = segMatch ? 1.0 : 0.25;
+        svg.appendChild(svgEl("rect", {{ x: x0, y: y, width: x1 - x0, height: 34, fill: col, "fill-opacity": fillOp, stroke: col, "stroke-opacity": strokeOp, "stroke-width": 1.2, rx: 4 }}));
+        svg.appendChild(svgEl("text", {{ x: x0 + 4, y: y + 13, fill: col, "fill-opacity": strokeOp, "font-size": 10 }}, "S" + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0")));
       }});
 
       // Individual frames
@@ -1980,6 +2016,11 @@ pre.mono-box {{
     const wSvg = document.getElementById("wave-svg");
     const roles = DATA.verdict ? DATA.verdict.roles : {{}};
     const PIN_COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff"];
+    if (samples.length) {{
+      const maxWin = Math.max(40, samples.length);
+      wZoom.max = String(maxWin);
+      if (Number(wZoom.value) > maxWin) wZoom.value = String(maxWin);
+    }}
 
     function drawWave() {{
       wSvg.innerHTML = "";
@@ -2066,6 +2107,21 @@ pre.mono-box {{
 
 
 # ------------------------------------------------------------------ Interactive REPL
+def _split_command_line(line: str, *, posix: bool | None = None) -> list[str]:
+    """Tokenize a REPL command line while preserving Windows backslash paths."""
+    use_posix = (os.name != "nt") if posix is None else posix
+    tokens = shlex.split(line, posix=use_posix)
+    if not use_posix:
+        cleaned: list[str] = []
+        for tok in tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                cleaned.append(tok[1:-1])
+            else:
+                cleaned.append(tok)
+        return cleaned
+    return tokens
+
+
 class InteractiveSession:
     """Interactive command-line session for exploring DO captures and protocol learning."""
 
@@ -2089,7 +2145,7 @@ class InteractiveSession:
         if not stripped or stripped.startswith("#"):
             return True
         try:
-            parts = shlex.split(stripped)
+            parts = _split_command_line(stripped)
         except ValueError as exc:
             self._emit(f"error: {exc}")
             return True
@@ -2108,7 +2164,8 @@ class InteractiveSession:
                 "  timeline [width]                                      render ASCII DO timeline\n"
                 "  frame <idx>                                           dissect a single DO frame's TLV bytes\n"
                 "  filter [lane=N slot=N mode=M flag=F text=S | clear]   filter active DO frames\n"
-                "  learn <uart|spi|manchester|rs485|redundant|usb> [u]   run Learner on demo waveform\n"
+                "  learn <kind|path> [unit]                              run Learner on demo signal or sample file\n"
+                "  crc <bitstring> [bitstring ...]                       run 16-hypothesis CrcHunter on bit frames\n"
                 "  wave [start] [step] [width]                           render ASCII 4-pin waveform\n"
                 "  html <output.html>                                    write self-contained HTML report\n"
                 "  json <output.json>                                    write JSON telemetry summary\n"
@@ -2219,11 +2276,29 @@ class InteractiveSession:
                 return True
 
             if cmd == "learn":
-                kind = args[0] if args else "uart"
-                unit = int(args[1]) if len(args) > 1 else 16
-                self.waveform, rest = synthesize_demo_waveform(kind, unit=unit)
+                target = args[0] if args else "uart"
+                if os.path.isfile(target):
+                    self.waveform = load_waveform_samples(target)
+                    rest = None
+                else:
+                    unit = int(args[1]) if len(args) > 1 else 16
+                    self.waveform, rest = synthesize_demo_waveform(target, unit=unit)
                 self.verdict = analyze_waveform(self.waveform, rest=rest, clk_hz=self.clk_hz)
                 self._emit(render_ascii_verdict(self.verdict, clk_hz=self.clk_hz))
+                return True
+
+            if cmd == "crc":
+                if not args:
+                    self._emit("usage: crc <0101...> [0101...]")
+                    return True
+                bit_frames: list[list[int]] = []
+                for token in args:
+                    cleaned = token.replace("_", "").replace(" ", "")
+                    if not cleaned or any(ch not in "01" for ch in cleaned):
+                        raise ValueError(f"invalid bitstring '{token}' (expected only 0 and 1)")
+                    bit_frames.append([int(ch) for ch in cleaned])
+                self.crc_result = analyze_crc_frames(bit_frames)
+                self._emit(render_ascii_crc(self.crc_result))
                 return True
 
             if cmd == "wave":

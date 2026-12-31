@@ -50,7 +50,8 @@ PROOFS = {
     "stream_any": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=32, define="STREAM_ALONE"),      # the same proof; covers with any stimulus
     "race": Proof("proto_race", ["proto_race.sv"], ["race_contract.sv", "race_props.sv"], cover=20, define="RACE_ALONE"),
     # both units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
-    "joint": Proof("proto_core", CORE, ["core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv"], cover=24, define="IN_CORE -D IN_JOINT"),
+    "joint": Proof("proto_core", CORE, ["core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv"], cover=24, define="IN_CORE -D IN_JOINT"),
+    "thread_bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
     "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8),
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["imem_props.sv"], cover=8),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
@@ -108,7 +109,7 @@ def prove(name, src, base):
 
 # ------------------------------------------------------------------ do the proofs notice a change?  The changes are those of tb/mutation_test.py.
 JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["event", "alu", "timer", "handshake"],
-          "do_stream.sv": ["stream"], "proto_race.sv": ["race"], "rule_dict.sv": ["dict"], "crc_hunter.sv": ["hunter"], "proto_imem.sv": ["imem"]}
+          "do_stream.sv": ["stream"], "proto_race.sv": ["race"], "rule_dict.sv": ["dict"], "crc_hunter.sv": ["hunter"], "proto_imem.sv": ["imem"], "thread_bridge.sv": ["thread_bridge"]}
 # proto_learner.sv: only the lines that measure, count and take the steps, not
 # the comparisons that make the verdict
 SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|ticks|un|clocks|units|counting|restart|refind|synced|waited|w0|w1|hm|hg) *(<=|=[^=])|\bstate *<=|\bdone *<=|\bk *<=|m\[4\*i|q\[p\]"}
@@ -229,7 +230,7 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "the frame shows the time of the other lane": ("stream", "do_stream.sv", "stamp <= ts[src];", "stamp <= ts[!src];"),
     # the race
     "two lanes lead": ("race", "proto_race.sv", "assign trip[l]   = lead[l] && ((bad[l] && score[l] < AHEAD) || expire || win[O]);", "assign trip[l]   = lead[l] && ((bad[l] && score[l] < AHEAD) || expire);"),
-    "a silent lane wins": ("race", "proto_race.sv", "wire win1 = !lead[1] && !bad[1] && !stale[1] &&", "wire win1 = !lead[1] && !bad[1] &&"),
+    "a silent lane wins": ("race", "proto_race.sv", "wire win1 = !solo && !lead[1] && !bad[1] && !stale[1] &&", "wire win1 = !solo && !lead[1] && !bad[1] &&"),
     "a lane that waits for its last frame goes on": ("race", "proto_race.sv", "assign kill[l]   = !off && (out[l] || trip[l] || drain[l] || (install && l == 1));", "assign kill[l]   = !off && (out[l] || trip[l] || (install && l == 1));"),
     "a crc of 16 bits is one byte": ("race", "proto_race.sv", "crc_id[l] == 2'd3 ? {!cut[l], cut[l]} : 2'd0;", "crc_id[l] == 2'd3 ? 2'd1 : 2'd0;"),
     "an empty slot is tried": ("race", "proto_race.sv", "valid[{n2, 1'(l)}] ? n2 :", "valid[{n2, 1'(l)}] ? n1 :"),
@@ -286,6 +287,40 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "the speed changes in the middle of a frame": ("core", "proto_core.sv", "t_sig_r[t] == S_BAUD && !race_on;", "t_sig_r[t] == S_BAUD;"),
     "a clocked verdict without a frame signal is taken": ("core", "proto_core.sv", "(learn_q[1:0] != 2'd1 || &roles[1:0] || &roles[3:2] || &roles[5:4] || &roles[7:6]);", "1'b1;"),
     "the bytes of the lanes are exchanged": ("core", "proto_core.sv", "assign do_d[t]    = t_sig_d[t][7:0];", "assign do_d[t]    = t_sig_d[1-t][7:0];"),
+    # J8: the bridge, the race with a bridge, and what a sender reads and drives
+    "a word that has no room is not told": ("thread_bridge", "thread_bridge.sv", "hole <= miss || only ||", "hole <= only ||"),
+    "a bad object is not told": ("thread_bridge", "thread_bridge.sv", "(on && (bad || trip || drop))", "(on && (trip || drop))"),
+    "an object that was nothing but a CRC is not told": ("thread_bridge", "thread_bridge.sv", "hole <= miss || only ||", "hole <= miss ||"),
+    "the rest of an object without room crosses": ("thread_bridge", "thread_bridge.sv", "wire         take  = add && room && !cut;", "wire         take  = add && room;"),
+    "the bridge stays closed behind a race": ("thread_bridge", "thread_bridge.sv", "!(good || bad || trip || drop);", "!(good || bad || trip);"),
+    "words that were dropped are seen": ("thread_bridge", "thread_bridge.sv", "if ((lead || win) && !drop) vp <= cp_n;", "if (lead || win) vp <= cp_n;"),
+    "good objects do not wait for the lead": ("thread_bridge", "thread_bridge.sv", "if ((lead || win) && !drop) vp <= cp_n;", "if (!drop) vp <= cp_n;"),
+    "the CRC crosses": ("thread_bridge", "thread_bridge.sv", "cp_n  = whole ? wp - {3'd0, crc_len} : cp;", "cp_n  = whole ? wp : cp;"),
+    "the last byte is not marked": ("thread_bridge", "thread_bridge.sv", "if (whole) last[end_n[3:0]] <= 1'b1;", "if (whole && fresh != 5'd1) last[end_n[3:0]] <= 1'b1;"),
+    "a word is taken twice": ("thread_bridge", "thread_bridge.sv", "rp   <= rp + 5'(taken);", "rp   <= rp + 5'(taken && !(take && on));"),
+    "a full bridge takes a word if one leaves": ("thread_bridge", "thread_bridge.sv", "room  = !level[4];", "room  = !level[4] || taken;"),
+    "a bad report spares what has not won": ("thread_bridge", "thread_bridge.sv", "off || clear || (bad && !lead);", "off || clear;"),
+    "a stop does not empty the bridge": ("core", "proto_core.sv", ".clr(run != 2'b11)", ".clr(run == 2'b00)"),
+    "sput bridge works during a race": ("core", "proto_core.sv", "t_sig_r[0] == S_BRIDGE && !race_on)", "t_sig_r[0] == S_BRIDGE)"),
+    "sput bridge takes a word": ("core", "proto_core.sv", ".re(t_sig_re[1] && ", ".re((t_sig_re[1] || t_sig_we[1]) && "),
+    "the bridge hears lane 1": ("core", "proto_core.sv", ".bad(bad[0]), .crc_len", ".bad(|bad), .crc_len"),
+    "thread 0 reads a word instead of the level": ("core", "proto_core.sv", "(t == 1) ? bridge_q : {11'd0, bridge_n}", "bridge_q"),
+    "the sender sees the pins of its rule": ("core", "proto_core.sv", "if (race_on && !(solo && t == 1)) begin", "if (race_on) begin"),
+    "the sender drives plain pins": ("core", "proto_core.sv", "(race_on && solo) ? by_role : out_q[3:0]", "out_q[3:0]"),
+    "a pair is driven with two equal levels": ("core", "proto_core.sv", "(g_thr[1].more_data[p] && mode[1] == 2'd2)", "1'b0"),
+    "the clock of the sender is not inverted": ("core", "proto_core.sv", "out_q[1] ^ rule[1][62]", "out_q[1]"),
+    "the sender uses the rule of the receiver": ("core", "proto_core.sv", "out_q[0] ^ rule[1][63]", "out_q[0] ^ rule[0][63]"),
+    "a wait at the bridge takes words": ("handshake", "proto_thread.sv", "assign sig_re = done && is_sig && !instr[27];", "assign sig_re = is_sig && !instr[27];", "assign sig_we = done && is_sig && instr[27];", "assign sig_we = is_sig && instr[27];"),
+    "the sender reports": ("race", "proto_race.sv", "assign bad[l]   = we[l] && d[l][2] && !sends;", "assign bad[l]   = we[l] && d[l][2];"),
+    "the sender wins": ("race", "proto_race.sv", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2] && !sends;", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2];", "wire win1 = !solo && ", "wire win1 = "),
+    "a silent sender starts again": ("race", "proto_race.sv", "assign out[l]    = on && !sends && !lead[l]", "assign out[l]    = on && !lead[l]"),
+    "the learner is asked behind a bridge": ("race", "proto_race.sv", "auto <= start && !alone && (", "auto <= start && ("),
+    "the sender cannot choose its slot": ("race", "proto_race.sv", "else if (sends && we[l] && d[l][5]) slot[l] <= d[l][10:8];", "else if (1'b0) slot[l] <= d[l][10:8];"),
+    "the sender begins with an odd slot": ("race", "proto_race.sv", "if (start && !(alone && l == 1)) slot[l]", "if (start) slot[l]"),
+    "a crc of 16 bits is one byte for the bridge": ("race", "proto_race.sv", "crc_id[l] == 2'd3 ? 2'd2 : 2'd0;", "crc_id[l] == 2'd3 ? 2'd1 : 2'd0;"),
+    "a sender inverts every CRC": ("dict", "rule_dict.sv", "has && r[56], 2'b00, has,", "has, 2'b00, has,"),
+    "a sender shifts every word by 8": ("dict", "rule_dict.sv", "q[l] = msb ? {12'd0, 4'd0 - len} : '0;      //", "q[l] = msb ? 16'd8 : '0;      //"),
+    "a CRC-15 is sent with 16 bits": ("dict", "rule_dict.sv", "p == 2'd2 ? 16'd15 : 16'd16;", "16'd16;"),
     # what an event does
     "slot A does not pull down what slot B drives high": ("event", "proto_thread.sv", "out_d  = (out_d & ~dr_lo) | dr_hi", "out_d  = out_d | dr_hi"),
     "slot A cannot release a pin of slot B": ("event", "proto_thread.sv", "oe_d   = (oe_d & ~rel[15:8])", "oe_d   = oe_d"),

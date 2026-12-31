@@ -20,7 +20,7 @@ module handshake_props #(
     input wire [15:0]   out_we, out_d,                                // everything a thread does to the world outside
     input wire [7:0]    oe_we, oe_d,
     input wire [3:0]    flag_set, flag_clr,
-    input wire          sig_we, bit_we, bit_d, phase, rx_last, stufferr,
+    input wire          sig_we, sig_re, bit_we, bit_d, phase, rx_last, stufferr,
     input wire [2:0]    ones,
     input wire [3:0]    flags,
     input wire [15:0]   alu
@@ -72,10 +72,10 @@ module handshake_props #(
 
     // "While it waits it has no effect", nor does a thread that is halted or stopped.  That a wait ends when it should (`done`) is proven in timer_props.sv.
     wire blocked = fifo ? !nb && (push ? rx_full : tx_empty) : !done;
-    `IF_THEN(a_silent, !on || blocked, out_we == '0 && oe_we == '0 && flag_set == '0 && flag_clr == '0 && !sig_we && !bit_we && !tx_pop && !rx_push)
+    `IF_THEN(a_silent, !on || blocked, out_we == '0 && oe_we == '0 && flag_set == '0 && flag_clr == '0 && !sig_we && !sig_re && !bit_we && !tx_pop && !rx_push)
     `IF_NEXT(a_still, run_next && on && blocked, $stable(regs) && $stable(pc) && $stable(rx_last) && $stable(ones) && $stable(stufferr))
     `IF_THEN(a_no_pins, fifo && !tx_pop, out_we == '0 && oe_we == '0)                         // a push, or a pull.nb from an empty FIFO
-    `IF_THEN(a_flags, on && done, {flag_clr, flag_set} == (instr[31:28] == 4'b1011 ? instr[15:8] : 8'd0) && sig_we == (instr[31:27] == 5'b11001))
+    `IF_THEN(a_flags, on && done, {flag_clr, flag_set} == (instr[31:28] == 4'b1011 ? instr[15:8] : 8'd0) && sig_we == (instr[31:27] == 5'b11001) && sig_re == (instr[31:27] == 5'b11000))
 
     for (genvar i = 0; i < 12; i++) begin : g_reg
         localparam logic [15:0] WIDTH = (i == 6) ? 16'h00FF : (i == 7) ? 16'h3FFF : 16'hFFFF;     // of frac and cfg

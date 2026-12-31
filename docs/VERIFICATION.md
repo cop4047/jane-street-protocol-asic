@@ -9,14 +9,14 @@ and the RTL on purpose.
 |---|---|---|
 | `make core` | `proto_core` with random and directed programs | `model/emu_model.py`: all registers of both threads, pins, enables, flags and FIFO levels, in every clock |
 | `make units` | time base, learner, CRC hunter, dictionary, race, bridge and data objects in `proto_core` | the same; the signals and CRCs are made without the model |
-| `make protocols` | the programs of `examples/` on `proto_core`, 165 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
+| `make protocols` | the programs of `examples/` on `proto_core`, 168 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
-| `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
+| `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects, the bridge; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed | the RTL tests have to notice |
@@ -144,6 +144,10 @@ spoiled its next byte, one that held the clock low for a millisecond made the ho
 without it the first byte behind a change from a slow line to a fast one is garbage. No test had such a pair of rates. Now one has, and the instruction is back. The round also said that no test sends words of other than 8 bits, or a CRC of 5 or 15 bits. The scenario for that found
 another bug at once: the sync header was shifted by the length of a word and lost its first bits. The random boards draw the word length, the bit order, the inversion and the CRC of the other side now. In the first round it also named four changes of the RTL that no test would notice, among them
 a race that ends while an object without room is on its way, after which the bridge would have stayed closed for good. `test_bridge_corners` goes to each of these places and fails if one was not reached.
+
+A fourth round looked at `bridge.s` alone, and what it said about speed was right: the README had given the limits of the receiver for the side that sends as well. Between two words the program needs up to 9 clocks, so a clocked link goes out at 3.75 MHz and not at 5, and Manchester at 3.3 Mbit/s and not at 6. No test had been near these limits. A sweep on the model found them, and three scenarios are exactly there now, with a listener that allows a symbol no deviation at all. With one clock less per symbol all three fail.
+
+**The proofs had to follow.** They came from a branch without the bridge. After the merge six of them failed: the version number of the chip, the new registers, the lane that only sends, and the pins that go by role were all unknown to them. All of that is in the properties now, `thread_bridge` has a proof of its own, and 33 faults with a name check that they notice (`formal/run.py --faults`). The second reviewer was asked for changes that every proof would let pass, and named none. It found two sentences in docs/ISA.md, section 8, that promised more than the RTL does: bit 14 can be set although nothing was lost, and the last clock of a race takes no `RACE_SLOT`.
 
 ## Random host traffic
 

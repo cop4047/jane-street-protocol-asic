@@ -70,7 +70,23 @@ module dict_props (
         `IF_THEN(a_len, a[l] == 4'd8, q[l] == 16'(bits))
         `IF_THEN(a_shift, a[l] == 4'd9, q[l] == (msb ? 16'd0 : 16'd16 - 16'(bits)))
         `IF_THEN(a_n, a[l] == 4'd10, q[l] == {8'd0, rule[l][23:16]})
-        `IF_THEN(a_none, a[l] > 4'd10, q[l] == 16'd0)
+        // section 8, what a sender reads.  13 DPLL, also for clocked rules, 12:11 line code, 9 CRCINV, 7:6 CRC over sent bits, 4 TXMSB, and 5 says that the rules are clocked
+        logic [15:0] t_cfg;
+        always_comb begin
+            t_cfg = '0;
+            t_cfg[13]    = 1'b1;
+            t_cfg[12:11] = head[11:10];
+            t_cfg[9]     = crc && frame[8];
+            t_cfg[7:6]   = crc ? 2'd1 : 2'd0;
+            t_cfg[5]     = hard;
+            t_cfg[4]     = msb;
+        end
+        int width;
+        always_comb width = frame[11:10] == 2'd0 ? 5 : frame[11:10] == 2'd1 ? 8 : frame[11:10] == 2'd2 ? 15 : 16;
+        `IF_THEN(a_t_cfg, a[l] == 4'd11, q[l] == t_cfg)
+        `IF_THEN(a_t_shift, a[l] == 4'd12, q[l] == (msb ? 16'd16 - 16'(bits) : 16'd0))
+        `IF_THEN(a_t_crc, a[l] == 4'd13, 32'(q[l]) == (crc ? width : 0))
+        `IF_THEN(a_none, a[l] > 4'd13, q[l] == 16'd0)
     end
     `REACH(c_both, word == 16'h1234 && we == 2'b11 && slot[0] != slot[1])
     `REACH(c_learned, $past(install && !flip) && install && flip && !clocked && who == 5'd31)

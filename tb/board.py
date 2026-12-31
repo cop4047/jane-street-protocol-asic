@@ -2942,6 +2942,10 @@ SCENARIOS["bridge"] = {
     "Manchester to a clocked link, lowest bit first": lambda s: bridge_pair(s, 4, 1, size=6, other=Rule(20, ("frame", "clock", "data"), 0x20, "clocked")),
     "Manchester to Manchester with another CRC": lambda s: bridge_pair(s, 4, 5, size=6),
     "UART to Manchester without a CRC": lambda s: bridge_pair(s, 0, 5, gap=(50, 70), other=Rule(9.5, ("-", "data"), 0x22, code="manchester", sync=0x3A, msb=True)),
+    # the shortest symbols of docs/FIRMWARE.md, each exact to the clock.  One clock less, and the instructions between two words make one of them longer
+    "clocked link to the fastest UART": lambda s: bridge_pair(s, 2, 3, size=6, gap=(60, 90), skip=45, slack=.01, other=Rule(5, ("-", "-", "data", "data"), 0x21, "differential")),
+    "clocked link to the fastest clocked link": lambda s: bridge_pair(s, 2, 1, size=6, gap=(60, 90), slack=.01, other=Rule(8, ("frame", "clock", "data"), 0x20, "clocked", msb=True)),
+    "clocked link to the fastest Manchester": lambda s: bridge_pair(s, 2, 7, size=6, gap=(60, 90), slack=.01, other=Rule(9, ("data",), 0x23, code="manchester", sync=0xD5, crc="crc16+ones+inv")),
 }
 SCENARIOS["bridge hot"] = {"both sides change while it runs": bridge_hot, "away from a UART in the middle of a byte": bridge_away, "empty slots": bridge_empty, "from a slow line to a fast one": bridge_slow}
 SCENARIOS["inline_stamp_relay"] = {

@@ -85,7 +85,7 @@ module host_props #(
             4'd0:    want = r_b == 2'd0 ? {halted[h_thr], illegal[h_thr], rxovf[h_thr], overrun[h_thr], h_flags} : r_b == 2'd1 ? 8'(h_rx_level) : r_b == 2'd2 ? 8'(h_tx_level) : 8'(h_pc);
             4'd2:    want = r_b == 2'd0 ? h_prog_q[31:24] : r_b == 2'd1 ? h_prog_q[23:16] : r_b == 2'd2 ? h_prog_q[15:8] : h_prog_q[7:0];
             4'd4:    want = rx_avail[h_thr] ? h_pop_d : 8'd0;
-            4'd6:    want = r_b == 2'd0 ? 8'h50 : r_b == 2'd1 ? 8'h45 : r_b == 2'd2 ? 8'h03 : 8'h63;
+            4'd6:    want = r_b == 2'd0 ? 8'h50 : r_b == 2'd1 ? 8'h45 : r_b == 2'd2 ? 8'h04 : 8'h63;
             default: want = picture;
         endcase
     logic [7:0] r_tx;
@@ -104,7 +104,7 @@ module host_props #(
     `ALWAYS(a_pop, h_pop == (r_claim && bit_in) && (!h_pop || h_thr == r_cmd[0]))
 
     // The host gets the byte that it takes out of the FIFO, although it copies it long before.  Assumed: from the clock in which it is copied it stays until it is popped.
-    // fifo_props.sv proves that as long as nobody else pops, and a bridge of J8 has to respect just this time: bridge_contract.sv, host_claim.
+    // fifo_props.sv proves that as long as nobody else pops, and nobody does: the bridge between the threads has a FIFO of its own.  One that uses these would have to respect just this time: bridge_contract.sv, host_claim.
     logic       cs_was = 1'b0;
     always_ff @(posedge clk) cs_was <= cs_n;
     `GIVEN(g_edge, !started || !rst_n || cs_edge == (cs_n != cs_was))                               // a_edge in core_env.sv

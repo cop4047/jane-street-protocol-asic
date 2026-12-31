@@ -15,7 +15,7 @@ right leads, and what it receives leaves the chip as numbered, time-stamped data
 | UART that is told no bit rate, and follows it when it changes | 6.6 Mbaud | `auto_uart.s` |
 | What is on four unknown pins? | 15 Mbit/s | `learn.s` |
 | Which of eight rules does it follow? UART, clocked link or Manchester bursts, also when it changes | 5 Mbaud, 5 MHz, 6 Mbit/s | `race.s`, `rules.s` |
-| From any of these protocols to any other, both sides can change while it runs | the same | `bridge.s` |
+| From any of these protocols to any other, both sides can change while it runs | in: the same; out: 12 Mbaud, 3.75 MHz, 3.3 Mbit/s | `bridge.s` |
 | A relay that adds the time and a new CRC to passing frames | 4 MHz | `inline_stamp_relay.s` |
 | SPI controller, modes 0–3 | 10 MHz | `spi_controller.s` |
 | SPI target, modes 0–3 | 5 MHz | `spi_target.s` |
@@ -137,9 +137,9 @@ chip on purpose:
 
 | | Result |
 |---|---:|
-| Scenarios with devices on the pins, RTL and model in lockstep | 165 of 165 pass |
+| Scenarios with devices on the pins, RTL and model in lockstep | 168 of 168 pass |
 | Random boards inside the documented limits, on the model | 18,000 of 18,000 pass |
-| Synthesised netlist: loading, all programs and random SPI traffic through the pins | 30 of 30 tests pass |
+| Synthesised netlist: loading, all programs and random SPI traffic through the pins | 35 of 35 tests pass |
 | Automatic changes of the RTL, one at a time, that the tests notice | 2,248 of 2,284 |
 | Changes that make no difference, each with a written reason | 36 of 2,284 |
 

@@ -55,6 +55,9 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | what comes before the rules of the device lead waits, as far as it fits into the 16 words. In the tests nothing of a UART was lost that begins after the chip, and up to 5 frames of 1 to 6 bytes of the others | Nothing crosses that could be wrong |
 | | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
 | | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole |
+| | out: UART up to clk / 5 = 12 Mbaud, clocked up to clk / 16 = 3.75 MHz, Manchester up to clk / 18 = 3.3 Mbit/s | The instructions between two words. **A clocked link or Manchester can come in faster than it can go out.** One clock per symbol less, and some symbols are a clock too long |
+| | a change of the slot counts from the next frame on; behind a UART from the next word on | A UART has no frames, so the rest of an object leaves by the new slot |
+| | in the first two clocks the lines are not at rest yet, and each change to Manchester puts the line high for some 8 symbols, without a frame | The program sets the levels of its first slot; the high level is what ends a frame |
 | | behind Manchester, a change to a UART or a clocked link puts the data line for one clock (17 ns) to the level of a 0 before it goes to rest | The change moves the pins at once, the program sets their levels in the next clock |
 | | Manchester goes out with a CRC, UART and clocked links without, whatever their rules say | As `race.s` receives them |
 | Relay | clock in up to 4 MHz (found: 5 MHz), the clock out has to be faster; between two frames time for two more bytes | 8 instructions between two bytes. With less time frames are lost as a whole, or leave with a wrong CRC |

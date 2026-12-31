@@ -1,12 +1,14 @@
 ; From one protocol to another without a host.  Thread 0 receives what race.s receives, by whichever of the even slots of the dictionary fits, also when that
 ; changes; this program in thread 1 sends every object that was found good by the rules of another slot.  Load race.s with -D BRIDGE=1 and this one, fill the
 ; dictionary before with rules.s, and start both threads with the same command.
-;   thread 1   from the host, if it wants to: the number of another slot to send by, at any time.  It counts from the next object on
+;   thread 1   from the host, if it wants to: the number of another slot to send by, at any time.  It counts from the next frame on, and from the next word on
+;              if the old slot is a UART, which has no frames: then the rest of an object leaves by the new slot
 ; What a rule says about ui3 to ui0 here holds for uo3 to uo0 (docs/ISA.md, section 8): pins, inversion, pairs.
 ;   UART        each word with its start and stop bit
 ;   clocked     an object is a frame: frame signal low, data change with the falling edge of the clock
-;   Manchester  an object is a frame: 16 bits of preamble, sync header, words, CRC, 8 symbols of high level, then low
+;   Manchester  an object is a frame: 16 bits of preamble, sync header, words, CRC, at least 8 symbols of high level, then low
 ; Words of up to 8 bits; the CRC is that of the new rule and is sent by Manchester only.  One symbol of a clocked rule is half a period of its clock.
+; The shortest symbol is 5 clocks for a UART, 8 for a clocked rule and 9 for Manchester: so long are the ways from one word to the next.
 
         .equ TO 1                       ; the slot to begin with
 

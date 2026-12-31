@@ -1,4 +1,5 @@
-// What a bridge from thread to thread has to keep, whatever is inside: the acceptance criterion for `thread_bridge` of J8, which does not exist yet.
+// What a bridge has to keep that moves bytes from the FIFO of one thread to that of the other, whatever is inside.  NOT the one on the chip: src/thread_bridge.sv has a FIFO of its own,
+// for the reasons that this contract shows, and its proof is thread_bridge_props.sv.
 //
 // It sits between two proto_fifo: it pops bytes from the FIFO of the sending thread and pushes them into the FIFO that the other thread pulls from.
 // The host link pushes into that same FIFO and cannot wait (h_push has no ready), so a byte of the bridge in the same clock would be lost or would
@@ -9,7 +10,7 @@
 // a_order says the right thing for a bridge with registers, but it is not inductive alone: the prover has to be told where the bridge keeps the byte, as in bridge_reference.sv.
 // Two things that it allows.  A full bridge need not take a byte in the clock in which it gives one away: that halves its rate, but else dst_full has to reach src_pop within one clock.
 // And it cannot promise that a byte of the host finds room: the host asks for the level, the bridge fills the last place, and then the host pushes.  While a bridge feeds a FIFO the
-// host must not push into it, or J8 has to keep places free for it.
+// host must not push into it, or the bridge has to keep places free for it.
 // This is for the path of the payload.  A bridge that adds headers or a CRC has to keep it for the bytes that it passes on, before it adds any.
 `default_nettype none
 `include "sva.svh"

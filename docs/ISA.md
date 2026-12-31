@@ -467,11 +467,11 @@ A FIFO of 16 words from thread 0 to thread 1. With it one thread receives a prot
 
 `RACE_ON | RACE_BRIDGE` begins a race in which **only thread 0 receives**. It runs `race.s` as before, with all the even slots, the watchdog and the restarts, and its data objects leave on `uo6` as before. Thread 1 sends.
 
-* What thread 0 receives (`do`) also goes into the bridge. **An object crosses as a whole or not at all**: a good report takes its CRC of 8 or 16 bits off and marks its last byte, a bad one takes the object back. What was found good waits until the slot leads, and is thrown away if the slot fails before that.
-* An object that has no room is lost as a whole, so it can have up to 16 bytes, with its CRC. The word behind anything that did not cross has bit 14.
+* What thread 0 receives (`do`) also goes into the bridge. **An object crosses as a whole or not at all**: a good report takes its CRC of 8 or 16 bits off and marks its last byte, a bad one takes the object back. What was found good waits until the slot leads. Until then a single bad report throws all of it away, and so does the end of the slot's try.
+* An object that has no room is lost as a whole, so it can have up to 16 bytes, with its CRC. The word behind anything that did not cross has bit 14. So has the first word behind a bad report, a lost lead, a change of the receiver's slot and the end of the race, also if no byte was waiting then: the signal may have had one that nobody could receive.
 * After a win thread 1 sees all the good objects that are still in the bridge. The leader's later ones are seen in the clock after their report.
 * When the signal changes its protocol, thread 0 loses the lead and hunts through the even slots. What thread 1 has not taken yet stays, if it was sent under rules that led.
-* Thread 1 is never restarted. Its reports, `do` and `RACE_AUTO` do nothing. It can write `RACE_SLOT | n << 8` at any time, also in the clock of `RACE_ON`, to send by another slot, odd or even: `t_cfg` and the others follow in the next clock. A program should do so between two objects.
+* Thread 1 is never restarted. Its reports, `do` and `RACE_AUTO` do nothing. It can write `RACE_SLOT | n << 8` at any time, also in the clock of `RACE_ON`, but not in that of `RACE_OFF`, to send by another slot, odd or even: `t_cfg` and the others follow in the next clock. A program should do so between two objects.
 * Thread 1 sees the plain pins, not those of the roles.
 * **Its outputs go by role instead.** `uo3` to `uo0` follow the pins of its slot, as `ui3` to `ui0` do for a receiver: the program drives data on `uo0`, a clock on `uo1`, a frame signal on `uo2`. The inversions of the rule are applied. A second data pin repeats the first one, or is
   its inverse if the rule is differential. A pin without a role is 0. The change of a slot moves them at once, one clock before the program can.

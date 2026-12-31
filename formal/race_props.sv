@@ -4,12 +4,12 @@
 `include "sva.svh"
 
 module race_props (
-    input wire             clk, rst_n, edg, on, off, leader, ln_done, ln_ok, ln_arm, install, flip,
+    input wire             clk, rst_n, edg, on, solo, off, leader, ln_done, ln_ok, ln_arm, install, flip,
     input wire [1:0]       run, we, lead, drain, kill, clocked, has_crc, push, cut, drained, bad, good, works, win, trip, clear,
     input wire [1:0][15:0] d, q,
     input wire [1:0][2:0]  slot,
     input wire [7:0]       valid,
-    input wire [1:0][1:0]  crc_id, strip,
+    input wire [1:0][1:0]  crc_id, strip, crc_len,
     input wire [1:0][4:0]  level,
     // the inside
     input wire             locked, auto, learning,
@@ -32,8 +32,15 @@ module race_props (
     `IF_THEN(a_reset, !rst_was, !on && !auto && slot == '0 && lead == '0 && drain == '0)
     `ALWAYS(a_off, off == (says_off != 2'b00 || run != 2'b11))
     `IF_NEXT(a_on, 1'b1, on == ($past(!off) && $past(on || says_on != 2'b00)))
-    `IF_NEXT(a_auto, !on && !off, auto == $past((says_on & says_auto) != 2'b00))
+    wire        says_bridge = (we[0] && d[0][3] && d[0][7]) || (we[1] && d[1][3] && d[1][7]);
+    `IF_NEXT(a_auto, !on && !off, auto == $past((says_on & says_auto) != 2'b00 && !says_bridge))
     `IF_NEXT(a_auto_stays, live, !on || auto == $past(auto))
+    // Section 8: "RACE_ON | RACE_BRIDGE begins a race in which only thread 0 receives."  "Thread 1 is never restarted.  Its reports, `do` and RACE_AUTO do nothing."
+    `IF_NEXT(a_solo, !on && !off, solo == $past(says_bridge))
+    `IF_NEXT(a_solo_stays, live, !on || solo == $past(solo))
+    `IF_THEN(a_solo_ends, !on, !solo)
+    `IF_THEN(a_sender, solo, !lead[1] && !win[1] && !trip[1] && !drain[1] && !kill[1] && !clear[1] && !good[1] && !bad[1] && !works[1] && score[1] == '0 && !auto && !learning && !ln_arm && !install)
+    `IF_THEN(a_lane, on && !solo, slot[1][0])
 
     int points [0:1];                        // 0 to 15
     int quiet [0:1];                         // edges without a sign of life
@@ -44,9 +51,10 @@ module race_props (
     always_comb nobody = lead == 2'b00;
     for (genvar l = 0; l < 2; l++) begin : g
         localparam int O = 1 - l;
+        wire       sends = solo && l == 1;
         // reports: "2 RACE_BAD they are not, which counts more than 0 and 1"
-        `ALWAYS(a_bad, bad[l] == (we[l] && d[l][2]))
-        `ALWAYS(a_good, good[l] == (we[l] && !d[l][2] && (d[l][0] || d[l][1])))
+        `ALWAYS(a_bad, bad[l] == (we[l] && d[l][2] && !sends))
+        `ALWAYS(a_good, good[l] == (we[l] && !d[l][2] && (d[l][0] || d[l][1]) && !sends))
         wire       proof = d[l][1] && has_crc[l];
         int        takes;                    // "one for CRC-8 and two for CRC-16, which are taken off (one less if the end of the object was lost)"
         always_comb begin
@@ -54,6 +62,7 @@ module race_props (
             if (takes != 0 && cut[l]) takes = takes - 1;
         end
         `IF_THEN(a_strip, good[l], 32'(strip[l]) == takes)
+        `IF_THEN(a_crc_len, good[l], 32'(crc_len[l]) == ((proof && crc_id[l] == 2'd1) ? 1 : (proof && crc_id[l] == 2'd3) ? 2 : 0))      // for the bridge, which has room of its own
         `ALWAYS(a_works, works[l] == (good[l] && 32'(level[l]) > takes))
         wire       hard = clocked[l] || has_crc[l];                  // rules that are hard to meet by chance
         wire       packed_ = level[l] >= 5'd14 || cut[l];            // "Behind 14 bytes without a report, or behind one that found no space, more of them are no sign of life"
@@ -62,7 +71,7 @@ module race_props (
         wire       silent = edg && !lives && (quiet[l] == 255 || (short_ && quiet[l] % 64 == 63));
         always_comb begin
             lost[l]   = lead[l] && ((bad[l] && points[l] < 8) || silent || won[O]);
-            failed[l] = on && !lead[l] && !drain[l] && ((bad[l] && wrong[l] == 3) || silent);
+            failed[l] = on && !sends && !lead[l] && !drain[l] && ((bad[l] && wrong[l] == 3) || silent);
         end
         wire       again = failed[l] || lost[l] || drain[l] || (l == 1 && install);
         always_ff @(posedge clk or negedge rst_n)
@@ -72,7 +81,7 @@ module race_props (
                 if (works[l]) points[l] <= (points[l] + ((proof || clocked[l]) ? 4 : 1) > 15) ? 15 : points[l] + ((proof || clocked[l]) ? 4 : 1);
                 else if (bad[l]) points[l] <= lead[l] ? points[l] - 8 : 0;
                 if (lives) quiet[l] <= 0;
-                else if (edg) quiet[l] <= quiet[l] + 1;
+                else if (edg) quiet[l] <= (sends && quiet[l] == 255) ? 0 : quiet[l] + 1;       // nobody asks for that of a sender
                 if (won[l]) wrong[l] <= 0;
                 else if (bad[l] && !lead[l]) wrong[l] <= wrong[l] + 1;
             end
@@ -95,15 +104,16 @@ module race_props (
             for (int i = 3; i > 0; i--)
                 if (valid[{2'((on ? slot[l][2:1] : 2'd3) + 2'(i)), 1'(l)}]) follows = (on ? slot[l][2:1] : 2'd3) + 2'(i);
         end
-        `IF_NEXT(a_first, !on && says_on != 2'b00 && !off, slot[l] == {$past(follows), 1'(l)})
-        `IF_NEXT(a_choice, !on && !(says_on != 2'b00 && !off), slot[l] == ($past(we[l] && d[l][5]) ? $past(d[l][10:8]) : $past(slot[l])))
-        `IF_NEXT(a_next, live, slot[l] == ((l == 1 && $past(install)) ? 3'd7 : $past(failed[l] || drained[l]) ? {$past(follows), 1'(l)} : $past(slot[l])))
+        wire       begins = !on && says_on != 2'b00 && !off && !(l == 1 && says_bridge);        // with a bridge thread 1 chooses its slot itself, "also in the clock of RACE_ON"
+        `IF_NEXT(a_first, begins, slot[l] == {$past(follows), 1'(l)})
+        `IF_NEXT(a_choice, (!on && !begins) || (live && sends), slot[l] == ($past(we[l] && d[l][5]) ? $past(d[l][10:8]) : $past(slot[l])))
+        `IF_NEXT(a_next, live && !sends, slot[l] == ((l == 1 && $past(install)) ? 3'd7 : $past(failed[l] || drained[l]) ? {$past(follows), 1'(l)} : $past(slot[l])))
         `IF_NEXT(a_end, on && off, slot[l] == $past(slot[l]))         // "RACE_SLOT, only outside of a race", and the clock of RACE_OFF is still one of the race
         `IF_THEN(a_silent_end, !on, points[l] == 0 && quiet[l] == 0 && wrong[l] == 0)
     end
     always_comb begin
         won[0] = g[0].may && (g[0].clear_win || (nobody && points[0] == 15 && !g[1].clear_win));
-        won[1] = g[1].may && (g[1].clear_win || (nobody && points[1] == 15 && !won[0]));
+        won[1] = !solo && g[1].may && (g[1].clear_win || (nobody && points[1] == 15 && !won[0]));
     end
     `ALWAYS(a_locked, locked == (lead != 2'b00) && (on || !locked))
     `ALWAYS(a_not_both, win != 2'b11)
@@ -167,7 +177,7 @@ module race_props (
         if (!rst_n)     opening <= 2'b11;
         else if (!live) opening <= 2'b11;
         else if (news)  opening <= 2'b00;
-    `IF_THEN(a_void, on, (void_ & whole & ~opening) == 2'b00)
+    `IF_THEN(a_void, on, (void_ & whole & ~opening & {!solo, 1'b1}) == 2'b00)
     `IF_THEN(a_asks, auto && live && nobody && win == 2'b00 && !learning && (valid & ~now) == 8'd0 && void_ == 2'b00, ln_arm)
     `ALWAYS(a_installs, install == (learning && live && ln_done && ln_ok && nobody && win == 2'b00 && !drain[1]))
     `IF_NEXT(a_learning, live, !on || learning == ($past(ln_arm) || ($past(learning) && $past(nobody) && $past(win == 2'b00) && !$past(install) && !$past(ln_done && !ln_ok))))
@@ -175,14 +185,15 @@ module race_props (
     `IF_THEN(a_flip_first, !on, !flip && !learning && done == 2'b00)
     // a lap, which makes a_asked inductive: every slot from `first` up to the one before this has been tried
     for (genvar l = 0; l < 2; l++) begin : g_lap
+        wire races = on && !(solo && l == 1);                                    // a sender has no laps
         for (genvar s = 0; s < 4; s++) begin : g_slot
-            `IF_THEN(a_lap, on && begun[l] && valid[2*s + l] && !done[l] && !void_[l], tried[2*s + l] == (2'(2'(s) - first[l]) < 2'(slot[l][2:1] - first[l])))
-            `IF_THEN(a_lap_void, on && begun[l] && valid[2*s + l] && 2'(2'(s) - first[l]) < 2'(slot[l][2:1] - first[l]), tried[2*s + l])
-            `IF_THEN(a_done, on && done[l] && valid[2*s + l], tried[2*s + l])
-            `IF_THEN(a_none, on && !whole[l], !tried[2*s + l])
+            `IF_THEN(a_lap, races && begun[l] && valid[2*s + l] && !done[l] && !void_[l], tried[2*s + l] == (2'(2'(s) - first[l]) < 2'(slot[l][2:1] - first[l])))
+            `IF_THEN(a_lap_void, races && begun[l] && valid[2*s + l] && 2'(2'(s) - first[l]) < 2'(slot[l][2:1] - first[l]), tried[2*s + l])
+            `IF_THEN(a_done, races && done[l] && valid[2*s + l], tried[2*s + l])
+            `IF_THEN(a_none, races && !whole[l], !tried[2*s + l])
         end
-        `IF_THEN(a_whole, on, whole[l] == begun[l] && (!whole[l] || (!lead[l] && !drain[l])))
-        `IF_THEN(a_filled, on, valid[slot[l]] || none[l] || (void_[l] && slot[l][2:1] == first[l]))
+        `IF_THEN(a_whole, races, whole[l] == begun[l] && (!whole[l] || (!lead[l] && !drain[l])))
+        `IF_THEN(a_filled, races, valid[slot[l]] || none[l] || (void_[l] && slot[l][2:1] == first[l]))
     end
     `IF_THEN(a_news, on && lead != 2'b00, tried == 8'd0 && whole == 2'b00 && done == 2'b00)
 
@@ -194,6 +205,7 @@ module race_props (
     `REACH(c_apart, live && ln_arm && !failed[0] && done == 2'b01)      // the lanes end their laps in different clocks
     `REACH(c_again, live && ln_arm && flip)                             // the learner is asked once more behind its first verdict
     `REACH(c_after, live && ln_arm && had_lead)                         // and behind a leader
+    `REACH(c_bridge, live && solo && win[0] && slot[1] == 3'd4)          // it leads, and thread 1 sends by an even slot
     `REACH(c_verdict, live && install && flip == 1'b0)
 endmodule
 

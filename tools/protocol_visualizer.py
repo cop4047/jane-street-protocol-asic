@@ -1,0 +1,2409 @@
+#!/usr/bin/env python3
+"""Interactive protocol-learning and binary DO-frame waveform analyzer.
+
+Decodes binary Data Object (DO) TLV frames from the chip's diagnostic UART uo6
+using toolchain/do_parser.py:
+
+    AA 55 | DO_ID | SLOT | FLAGS | TS_LO TS_HI | LEN | PAYLOAD (0..16 B) | CRC-8
+
+Also drives model/emu_model.py (Learner and CrcHunter) on 4-pin ui[3:0] digital
+waveforms to visualize protocol discovery, pin roles, differential/redundant
+pairs, rational symbol timing, and suggested toolchain/rules.py slot entries.
+
+Outputs:
+  * Crisp ASCII timelines, single-frame TLV dissections, and 4-pin logic traces
+  * Self-contained offline HTML reports with interactive SVG timelines,
+    filtering, byte-level TLV inspection, and 4-channel waveform zoom/pan
+  * An interactive REPL for exploring captures and learning waveforms
+
+Examples:
+    python3 tools/protocol_visualizer.py demo --html report.html
+    python3 tools/protocol_visualizer.py analyze capture.bin --html out.html
+    python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi.html
+    python3 tools/protocol_visualizer.py interactive
+"""
+from __future__ import annotations
+
+import argparse
+import html as html_lib
+import json
+import os
+import random
+import re
+import shlex
+import sys
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Any, Callable, Iterable, Sequence, TextIO
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _subdir in ("toolchain", "model"):
+    _path = os.path.join(REPO_ROOT, _subdir)
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import do_parser  # noqa: E402
+from do_parser import (  # noqa: E402
+    ERRORS,
+    HEADER,
+    LANE,
+    LOST,
+    LOST_LEAD,
+    MAX_PAYLOAD,
+    MERGED,
+    MODES as DO_MODES,
+    SYNC,
+    WON,
+    DataObject,
+    Parser,
+    crc8,
+)
+import emu_model  # noqa: E402
+from emu_model import (  # noqa: E402
+    CLOCK,
+    CLOCKED,
+    CRCS as REG_CRCS,
+    CrcHunter,
+    DATA,
+    DIFFERENTIAL,
+    FRAME,
+    HUNT,
+    LC_MANCH,
+    LC_NONE,
+    LC_NRZI,
+    LC_USB,
+    LEARN,
+    Learner,
+    PAIRS,
+    QUIET,
+    REDUNDANT,
+    ROLES as REG_ROLES,
+    SINGLE,
+    UNIT_D,
+    UNIT_N,
+)
+import rules as rule_mod  # noqa: E402
+from rules import CLK as DEFAULT_CLK_HZ, Rule, parse as parse_rule_spec  # noqa: E402
+
+FLAG_NAMES = ("won", "lost_lead", "lost", "merged", "errors")
+LEARNER_STATE_NAMES = {
+    Learner.IDLE: "IDLE",
+    Learner.FIND: "FIND",
+    Learner.TMIN: "TMIN",
+    Learner.AVG: "AVG",
+    Learner.MEAS: "MEAS",
+    Learner.EVAL: "EVAL",
+}
+ROLE_NAMES = {QUIET: "quiet", CLOCK: "clock", DATA: "data", FRAME: "frame"}
+ROLE_SHORT = {"quiet": "---", "clock": "CLK", "data": "DAT", "frame": "FRM"}
+ROLE_TO_RULE_PIN = {"quiet": "-", "clock": "clock", "data": "data", "frame": "frame"}
+MODE_NAMES = {SINGLE: "single", CLOCKED: "clocked", DIFFERENTIAL: "differential", REDUNDANT: "redundant"}
+CODE_NAMES = {LC_NONE: "levels", LC_NRZI: "nrzi", LC_MANCH: "manchester", LC_USB: "usb"}
+PAIR_LABELS = ("ui0-ui1", "ui0-ui2", "ui0-ui3", "ui1-ui2", "ui1-ui3", "ui2-ui3")
+CRC_POLY_META = (
+    ("crc5", "CRC-5 (USB token)", 0x14, 5),
+    ("crc8", "CRC-8 (0x07 / SMBUS)", 0xE0, 8),
+    ("crc15", "CRC-15 (CAN)", 0x4CD1, 15),
+    ("crc16", "CRC-16 (CCITT / X.25)", 0x8408, 16),
+)
+
+
+# ------------------------------------------------------------------ Data models
+@dataclass(frozen=True)
+class DecodeResult:
+    """Result of feeding a raw DO stream through toolchain/do_parser.Parser."""
+
+    frames: list[DataObject]
+    skipped: int
+    damaged: int
+    trailing_bytes: bytes
+    total_bytes: int
+
+
+def _frame_time_us(obj: DataObject) -> int:
+    """Return unwrapped microsecond timestamp, falling back to raw ts if constructed manually."""
+    return obj.time if (obj.time or obj.ts == 0) else obj.ts
+
+
+@dataclass(frozen=True)
+class FrameRecord:
+    """Decoded DO frame enriched with TLV wire dissection and timing delta."""
+
+    index: int
+    obj: DataObject
+    delta_us: int
+    wire_bytes: bytes
+    rule_label: str = ""
+
+    @property
+    def flag_names(self) -> tuple[str, ...]:
+        return tuple(name for name in FLAG_NAMES if getattr(self.obj, name))
+
+    @property
+    def crc_byte(self) -> int:
+        return self.wire_bytes[-1]
+
+    @property
+    def payload_ascii(self) -> str:
+        return "".join(chr(b) if 32 <= b <= 126 else "." for b in self.obj.payload)
+
+    def tlv_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "sync": SYNC.hex(" ").upper(),
+            "do_id": self.obj.do_id,
+            "do_id_hex": f"0x{self.obj.do_id:02X}",
+            "slot": self.obj.slot,
+            "lane": self.obj.lane,
+            "mode": self.obj.mode,
+            "flags_raw": self.obj.flags,
+            "flags_hex": f"0x{self.obj.flags:02X}",
+            "flags": list(self.flag_names),
+            "ts_raw": self.obj.ts,
+            "time_us": _frame_time_us(self.obj),
+            "delta_us": self.delta_us,
+            "length": len(self.obj.payload),
+            "payload_hex": self.obj.payload.hex(" "),
+            "payload_ascii": self.payload_ascii,
+            "crc8": self.crc_byte,
+            "crc8_hex": f"0x{self.crc_byte:02X}",
+            "wire_hex": self.wire_bytes.hex(" "),
+            "rule_label": self.rule_label,
+        }
+
+
+@dataclass(frozen=True)
+class LeadSegment:
+    """A contiguous period during which a single (lane, slot) leads the race."""
+
+    lane: int
+    slot: int
+    do_id: int
+    mode: str
+    start_us: int
+    end_us: int
+    frame_count: int
+    byte_count: int
+    won_explicit: bool
+    lost_explicit: bool
+    had_errors: bool
+    had_drops: bool
+    first_index: int
+    last_index: int
+
+    @property
+    def duration_us(self) -> int:
+        return max(self.end_us - self.start_us, 0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lane": self.lane,
+            "slot": self.slot,
+            "do_id": self.do_id,
+            "mode": self.mode,
+            "start_us": self.start_us,
+            "end_us": self.end_us,
+            "duration_us": self.duration_us,
+            "frame_count": self.frame_count,
+            "byte_count": self.byte_count,
+            "won_explicit": self.won_explicit,
+            "lost_explicit": self.lost_explicit,
+            "had_errors": self.had_errors,
+            "had_drops": self.had_drops,
+            "first_index": self.first_index,
+            "last_index": self.last_index,
+        }
+
+
+@dataclass(frozen=True)
+class SlotSummary:
+    slot: int
+    lane: int
+    do_ids: tuple[int, ...]
+    modes: tuple[str, ...]
+    frames: int
+    bytes: int
+    won: int
+    lost_lead: int
+    lost: int
+    merged: int
+    errors: int
+    rule_label: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "lane": self.lane,
+            "do_ids": [f"0x{d:02X}" for d in self.do_ids],
+            "modes": list(self.modes),
+            "frames": self.frames,
+            "bytes": self.bytes,
+            "won": self.won,
+            "lost_lead": self.lost_lead,
+            "lost": self.lost,
+            "merged": self.merged,
+            "errors": self.errors,
+            "rule_label": self.rule_label,
+        }
+
+
+@dataclass(frozen=True)
+class LaneSummary:
+    lane: int
+    slots: tuple[int, ...]
+    frames: int
+    bytes: int
+    won: int
+    lost_lead: int
+    lost: int
+    merged: int
+    errors: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lane": self.lane,
+            "slots": list(self.slots),
+            "frames": self.frames,
+            "bytes": self.bytes,
+            "won": self.won,
+            "lost_lead": self.lost_lead,
+            "lost": self.lost,
+            "merged": self.merged,
+            "errors": self.errors,
+        }
+
+
+@dataclass(frozen=True)
+class TimelineAnalysis:
+    """Aggregated protocol race and DO-frame telemetry over a capture."""
+
+    records: list[FrameRecord]
+    skipped: int
+    damaged: int
+    trailing_bytes: bytes
+    total_bytes: int
+    start_us: int
+    end_us: int
+    duration_us: int
+    total_payload_bytes: int
+    bytes_per_sec: float
+    frames_per_sec: float
+    lanes: dict[int, LaneSummary]
+    slots: dict[int, SlotSummary]
+    segments: list[LeadSegment]
+    anomalies: list[str]
+    rules_map: dict[int, Rule] = field(default_factory=dict)
+
+    def filter(
+        self,
+        *,
+        lane: int | None = None,
+        slot: int | None = None,
+        do_id: int | None = None,
+        mode: str | None = None,
+        flag: str | None = None,
+        payload_contains: str | None = None,
+        min_us: int | None = None,
+        max_us: int | None = None,
+    ) -> TimelineAnalysis:
+        """Return a new TimelineAnalysis containing only matching frames."""
+        needle = payload_contains.lower().strip() if payload_contains else None
+        needle_hex = re.sub(r"\s+", "", needle) if needle else None
+        kept: list[DataObject] = []
+        for rec in self.records:
+            obj = rec.obj
+            if lane is not None and obj.lane != lane:
+                continue
+            if slot is not None and obj.slot != slot:
+                continue
+            if do_id is not None and obj.do_id != do_id:
+                continue
+            if mode is not None and obj.mode != mode:
+                continue
+            if flag is not None and (flag not in FLAG_NAMES or not getattr(obj, flag)):
+                continue
+            if min_us is not None and _frame_time_us(obj) < min_us:
+                continue
+            if max_us is not None and _frame_time_us(obj) > max_us:
+                continue
+            if needle:
+                hex_compact = obj.payload.hex()
+                ascii_low = rec.payload_ascii.lower()
+                if needle_hex not in hex_compact and needle not in ascii_low:
+                    continue
+            kept.append(obj)
+        decoded = DecodeResult(
+            frames=kept,
+            skipped=self.skipped,
+            damaged=self.damaged,
+            trailing_bytes=self.trailing_bytes,
+            total_bytes=self.total_bytes,
+        )
+        return analyze_frames(decoded, rules_map=self.rules_map)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "summary": {
+                "frame_count": len(self.records),
+                "total_payload_bytes": self.total_payload_bytes,
+                "total_wire_bytes": self.total_bytes,
+                "skipped_bytes": self.skipped,
+                "damaged_frames": self.damaged,
+                "trailing_bytes": len(self.trailing_bytes),
+                "start_us": self.start_us,
+                "end_us": self.end_us,
+                "duration_us": self.duration_us,
+                "bytes_per_sec": round(self.bytes_per_sec, 2),
+                "frames_per_sec": round(self.frames_per_sec, 2),
+            },
+            "lanes": {str(k): v.to_dict() for k, v in sorted(self.lanes.items())},
+            "slots": {str(k): v.to_dict() for k, v in sorted(self.slots.items())},
+            "segments": [seg.to_dict() for seg in self.segments],
+            "anomalies": list(self.anomalies),
+            "frames": [rec.tlv_dict() for rec in self.records],
+        }
+
+
+@dataclass(frozen=True)
+class LearnerTransition:
+    cycle: int
+    from_state: str
+    to_state: str
+
+
+@dataclass(frozen=True)
+class LearnVerdict:
+    """Decoded protocol-learning verdict from model/emu_model.Learner."""
+
+    done: bool
+    credible: bool
+    mode: str
+    code: str
+    busiest_pin: int
+    partner_pin: int
+    roles: tuple[str, str, str, str]
+    diff_pairs: tuple[str, ...]
+    same_pairs: tuple[str, ...]
+    unit_n: int
+    unit_d: int
+    symbol_clocks: float | None
+    symbol_rate_hz: float | None
+    edge_counts: tuple[int, int, int, int]
+    cycles_taken: int
+    transitions: tuple[LearnerTransition, ...]
+    raw_registers: dict[str, int]
+    suggested_rule: Rule | None = None
+    suggested_rule_spec: str | None = None
+    suggested_rule_words: tuple[int, int, int, int] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "done": self.done,
+            "credible": self.credible,
+            "mode": self.mode,
+            "code": self.code,
+            "busiest_pin": f"ui{self.busiest_pin}",
+            "partner_pin": f"ui{self.partner_pin}",
+            "roles": {f"ui{i}": role for i, role in enumerate(self.roles)},
+            "diff_pairs": list(self.diff_pairs),
+            "same_pairs": list(self.same_pairs),
+            "unit_n": self.unit_n,
+            "unit_d": self.unit_d,
+            "symbol_clocks": round(self.symbol_clocks, 4) if self.symbol_clocks is not None else None,
+            "symbol_rate_hz": round(self.symbol_rate_hz, 2) if self.symbol_rate_hz is not None else None,
+            "edge_counts": {f"ui{i}": c for i, c in enumerate(self.edge_counts)},
+            "cycles_taken": self.cycles_taken,
+            "transitions": [
+                {"cycle": t.cycle, "from": t.from_state, "to": t.to_state}
+                for t in self.transitions
+            ],
+            "raw_registers": dict(self.raw_registers),
+            "suggested_rule_spec": self.suggested_rule_spec,
+            "suggested_rule_words": (
+                [f"0x{w:04X}" for w in self.suggested_rule_words]
+                if self.suggested_rule_words is not None
+                else None
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class CrcHypothesis:
+    index: int
+    key: str
+    label: str
+    poly: int
+    width: int
+    starts_with_ones: bool
+    inverted: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "key": self.key,
+            "label": self.label,
+            "poly": f"0x{self.poly:X}",
+            "width": self.width,
+            "starts_with_ones": self.starts_with_ones,
+            "inverted": self.inverted,
+        }
+
+
+@dataclass(frozen=True)
+class CrcHuntResult:
+    frames_judged: int
+    alive_mask: int
+    unique: bool
+    best: CrcHypothesis | None
+    surviving: tuple[CrcHypothesis, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "frames_judged": self.frames_judged,
+            "alive_mask": f"0x{self.alive_mask:04X}",
+            "unique": self.unique,
+            "best": self.best.to_dict() if self.best else None,
+            "surviving": [h.to_dict() for h in self.surviving],
+        }
+
+
+# ------------------------------------------------------------------ Decoding
+def describe_rule(rule: Rule, clk_hz: int = DEFAULT_CLK_HZ) -> str:
+    """Short human-readable summary of a toolchain/rules.Rule."""
+    hz = float(Fraction(clk_hz) / Fraction(rule.clocks))
+    if hz >= 1_000_000:
+        rate_str = f"{hz / 1_000_000:.2f} MHz"
+    elif hz >= 1_000:
+        rate_str = f"{hz / 1_000:.1f} kHz"
+    else:
+        rate_str = f"{hz:.1f} Hz"
+    parts = [rule.mode, rule.code, rate_str, f"{rule.bits}b"]
+    if rule.crc:
+        parts.append(rule.crc)
+    if rule.msb:
+        parts.append("MSB")
+    return " ".join(parts)
+
+
+def decode_do_stream(data: bytes, *, chunk_size: int | None = None) -> DecodeResult:
+    """Decode binary DO TLV frames via toolchain/do_parser.Parser."""
+    raw = bytes(data)
+    parser = Parser()
+    frames: list[DataObject] = []
+    if chunk_size is None or chunk_size <= 0:
+        frames.extend(parser.feed(raw))
+    else:
+        for offset in range(0, len(raw), chunk_size):
+            frames.extend(parser.feed(raw[offset : offset + chunk_size]))
+    return DecodeResult(
+        frames=frames,
+        skipped=parser.skipped,
+        damaged=parser.damaged,
+        trailing_bytes=bytes(parser.buf),
+        total_bytes=len(raw),
+    )
+
+
+def decode_do_hex(text: str) -> DecodeResult:
+    """Decode whitespace/comment-tolerant hexadecimal text containing DO frames."""
+    cleaned_lines = [line.split("#", 1)[0].split(";", 1)[0] for line in text.splitlines()]
+    hex_str = re.sub(r"[^0-9a-fA-F]", "", "".join(cleaned_lines))
+    if len(hex_str) % 2:
+        raise ValueError(f"hex input has an odd number of hex digits ({len(hex_str)})")
+    return decode_do_stream(bytes.fromhex(hex_str))
+
+
+def decode_do_jsonl(text: str) -> DecodeResult:
+    """Decode JSON-lines output produced by `toolchain/do_parser.py --json`."""
+    frames: list[DataObject] = []
+    total_wire = 0
+    for line_no, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"JSONL line {line_no}: {exc}") from None
+        mode = item.get("mode", "single")
+        if mode not in DO_MODES:
+            raise ValueError(f"JSONL line {line_no}: unknown mode '{mode}'")
+        lane = int(item.get("lane", 0))
+        if lane not in (0, 1):
+            raise ValueError(f"JSONL line {line_no}: lane must be 0 or 1")
+        flags = (
+            (WON if item.get("won") else 0)
+            | (LOST_LEAD if item.get("lost_lead") else 0)
+            | (LANE if lane else 0)
+            | (LOST if item.get("lost") else 0)
+            | (MERGED if item.get("merged") else 0)
+            | (ERRORS if item.get("errors") else 0)
+            | (DO_MODES.index(mode) << 6)
+        )
+        time_us = int(item.get("us", 0))
+        payload = bytes.fromhex(item.get("payload", ""))
+        if len(payload) > MAX_PAYLOAD:
+            raise ValueError(f"JSONL line {line_no}: payload length {len(payload)} exceeds {MAX_PAYLOAD}")
+        slot = int(item.get("slot", 0))
+        do_id = int(item.get("do", 0))
+        if not (0 <= slot <= 7 and 0 <= do_id <= 255):
+            raise ValueError(f"JSONL line {line_no}: slot {slot} or do_id {do_id} out of range")
+        obj = DataObject(do_id=do_id, slot=slot, flags=flags, ts=time_us & 0xFFFF, payload=payload, time=time_us)
+        frames.append(obj)
+        total_wire += len(obj.to_bytes())
+    return DecodeResult(frames=frames, skipped=0, damaged=0, trailing_bytes=b"", total_bytes=total_wire)
+
+
+def load_capture(source: str | bytes, *, fmt: str = "auto") -> DecodeResult:
+    """Load a binary, hex, or JSONL DO-frame capture from bytes, path, or '-' (stdin)."""
+    if isinstance(source, (bytes, bytearray)):
+        raw = bytes(source)
+    elif source == "-":
+        raw = sys.stdin.buffer.read()
+    else:
+        with open(source, "rb") as fh:
+            raw = fh.read()
+
+    if fmt == "bin":
+        return decode_do_stream(raw)
+    if fmt == "hex":
+        return decode_do_hex(raw.decode("utf-8"))
+    if fmt == "json":
+        return decode_do_jsonl(raw.decode("utf-8"))
+    if fmt != "auto":
+        raise ValueError(f"unknown capture format '{fmt}'")
+
+    # Auto-detect: if raw contains SYNC and looks binary (or is empty), parse as binary first.
+    if not raw or SYNC in raw:
+        return decode_do_stream(raw)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return decode_do_stream(raw)
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        return decode_do_jsonl(text)
+    if re.fullmatch(r"[\s0-9a-fA-F#;:\-,]*", text):
+        return decode_do_hex(text)
+    return decode_do_stream(raw)
+
+
+def parse_rule_specs(specs: Iterable[str]) -> dict[int, Rule]:
+    """Parse one or more toolchain/rules.py specification strings into {slot: Rule}."""
+    mapping: dict[int, Rule] = {}
+    for spec in specs:
+        slot, rule = parse_rule_spec(spec)
+        if not 0 <= slot <= 7:
+            raise ValueError(f"slot {slot} out of range 0..7")
+        mapping[slot] = rule
+    return mapping
+
+
+# ------------------------------------------------------------------ Analytics
+def analyze_frames(
+    decoded: DecodeResult | Sequence[DataObject],
+    *,
+    rules_map: dict[int, Rule] | None = None,
+    clk_hz: int = DEFAULT_CLK_HZ,
+) -> TimelineAnalysis:
+    """Compute per-lane, per-slot, leadership segment, and anomaly analytics."""
+    if isinstance(decoded, DecodeResult):
+        frames = list(decoded.frames)
+        skipped = decoded.skipped
+        damaged = decoded.damaged
+        trailing = decoded.trailing_bytes
+        total_bytes = decoded.total_bytes
+    else:
+        frames = list(decoded)
+        skipped = 0
+        damaged = 0
+        trailing = b""
+        total_bytes = sum(len(f.to_bytes()) for f in frames)
+
+    rules_dict = dict(rules_map or {})
+    records: list[FrameRecord] = []
+    prev_time: int | None = None
+    anomalies: list[str] = []
+
+    for idx, obj in enumerate(frames):
+        t_us = _frame_time_us(obj)
+        delta = 0 if prev_time is None else t_us - prev_time
+        if prev_time is not None and delta < 0:
+            anomalies.append(f"Frame #{idx}: non-monotonic timestamp ({t_us} us < {prev_time} us)")
+        prev_time = t_us
+        label = describe_rule(rules_dict[obj.slot], clk_hz=clk_hz) if obj.slot in rules_dict else ""
+        records.append(FrameRecord(index=idx, obj=obj, delta_us=delta, wire_bytes=obj.to_bytes(), rule_label=label))
+
+    # Per-lane and per-slot rollups
+    lane_acc: dict[int, dict[str, Any]] = {}
+    slot_acc: dict[int, dict[str, Any]] = {}
+    for rec in records:
+        obj = rec.obj
+        la = lane_acc.setdefault(
+            obj.lane,
+            {"slots": set(), "frames": 0, "bytes": 0, "won": 0, "lost_lead": 0, "lost": 0, "merged": 0, "errors": 0},
+        )
+        la["slots"].add(obj.slot)
+        la["frames"] += 1
+        la["bytes"] += len(obj.payload)
+        for flag in FLAG_NAMES:
+            la[flag] += int(getattr(obj, flag))
+
+        sa = slot_acc.setdefault(
+            obj.slot,
+            {
+                "lane": obj.lane,
+                "do_ids": set(),
+                "modes": set(),
+                "frames": 0,
+                "bytes": 0,
+                "won": 0,
+                "lost_lead": 0,
+                "lost": 0,
+                "merged": 0,
+                "errors": 0,
+            },
+        )
+        sa["do_ids"].add(obj.do_id)
+        sa["modes"].add(obj.mode)
+        sa["frames"] += 1
+        sa["bytes"] += len(obj.payload)
+        for flag in FLAG_NAMES:
+            sa[flag] += int(getattr(obj, flag))
+
+    lanes = {
+        k: LaneSummary(
+            lane=k,
+            slots=tuple(sorted(v["slots"])),
+            frames=v["frames"],
+            bytes=v["bytes"],
+            won=v["won"],
+            lost_lead=v["lost_lead"],
+            lost=v["lost"],
+            merged=v["merged"],
+            errors=v["errors"],
+        )
+        for k, v in sorted(lane_acc.items())
+    }
+    slots = {
+        k: SlotSummary(
+            slot=k,
+            lane=v["lane"],
+            do_ids=tuple(sorted(v["do_ids"])),
+            modes=tuple(sorted(v["modes"])),
+            frames=v["frames"],
+            bytes=v["bytes"],
+            won=v["won"],
+            lost_lead=v["lost_lead"],
+            lost=v["lost"],
+            merged=v["merged"],
+            errors=v["errors"],
+            rule_label=describe_rule(rules_dict[k], clk_hz=clk_hz) if k in rules_dict else "",
+        )
+        for k, v in sorted(slot_acc.items())
+    }
+
+    # Reconstruct contiguous leadership segments
+    segments: list[LeadSegment] = []
+    active: dict[str, Any] | None = None
+
+    def close_active() -> None:
+        nonlocal active
+        if active is not None:
+            segments.append(LeadSegment(**active))
+            active = None
+
+    for rec in records:
+        obj = rec.obj
+        t_us = _frame_time_us(obj)
+        same_owner = (
+            active is not None
+            and active["lane"] == obj.lane
+            and active["slot"] == obj.slot
+            and active["do_id"] == obj.do_id
+            and not obj.won
+        )
+        if not same_owner:
+            close_active()
+            active = {
+                "lane": obj.lane,
+                "slot": obj.slot,
+                "do_id": obj.do_id,
+                "mode": obj.mode,
+                "start_us": t_us,
+                "end_us": t_us,
+                "frame_count": 0,
+                "byte_count": 0,
+                "won_explicit": obj.won,
+                "lost_explicit": False,
+                "had_errors": False,
+                "had_drops": False,
+                "first_index": rec.index,
+                "last_index": rec.index,
+            }
+        assert active is not None
+        active["end_us"] = max(active["end_us"], t_us)
+        active["frame_count"] += 1
+        active["byte_count"] += len(obj.payload)
+        active["had_errors"] |= obj.errors
+        active["had_drops"] |= obj.lost
+        active["last_index"] = rec.index
+        if obj.lost_lead:
+            active["lost_explicit"] = True
+            close_active()
+    close_active()
+
+    # Global metrics and anomalies
+    if records:
+        start_us = min(_frame_time_us(r.obj) for r in records)
+        end_us = max(_frame_time_us(r.obj) for r in records)
+        duration_us = max(end_us - start_us, 0)
+    else:
+        start_us = end_us = duration_us = 0
+    total_payload = sum(len(r.obj.payload) for r in records)
+    seconds = duration_us / 1_000_000.0 if duration_us > 0 else 0.0
+    bps = total_payload / seconds if seconds > 0 else 0.0
+    fps = len(records) / seconds if seconds > 0 else 0.0
+
+    if damaged:
+        anomalies.append(f"{damaged} damaged frame(s) rejected by CRC/header checks")
+    if skipped:
+        anomalies.append(f"{skipped} byte(s) skipped outside valid AA 55 frames")
+    if trailing:
+        anomalies.append(f"{len(trailing)} incomplete trailing byte(s) left in parser buffer")
+    lost_frames = sum(1 for r in records if r.obj.lost)
+    err_frames = sum(1 for r in records if r.obj.errors)
+    if lost_frames:
+        anomalies.append(f"{lost_frames} frame(s) report buffer drops (FLAGS bit 3: lost)")
+    if err_frames:
+        anomalies.append(f"{err_frames} frame(s) report bad-word errors since previous frame (FLAGS bit 5: errors)")
+
+    return TimelineAnalysis(
+        records=records,
+        skipped=skipped,
+        damaged=damaged,
+        trailing_bytes=trailing,
+        total_bytes=total_bytes,
+        start_us=start_us,
+        end_us=end_us,
+        duration_us=duration_us,
+        total_payload_bytes=total_payload,
+        bytes_per_sec=bps,
+        frames_per_sec=fps,
+        lanes=lanes,
+        slots=slots,
+        segments=segments,
+        anomalies=anomalies,
+        rules_map=rules_dict,
+    )
+
+
+# ------------------------------------------------------------------ Protocol Learner & CRC Hunter
+def _suggest_rule_from_verdict(
+    mode: str,
+    code: str,
+    roles: tuple[str, str, str, str],
+    unit_n: int,
+    unit_d: int,
+    do_id: int = 0x70,
+    slot: int = 7,
+) -> tuple[Rule | None, str | None, tuple[int, int, int, int] | None]:
+    """Build a valid toolchain/rules.Rule from a credible Learner verdict when possible."""
+    if unit_n <= 0 or unit_d <= 0:
+        return None, None, None
+    pins = tuple(ROLE_TO_RULE_PIN[r] for r in roles)
+    # Trim trailing quiet pins for concise display while preserving positions of active pins.
+    trimmed = list(pins)
+    while len(trimmed) > 1 and trimmed[-1] == "-":
+        trimmed.pop()
+    clocks = Fraction(unit_d, unit_n)
+    rule = Rule(
+        clocks=clocks,
+        pins=tuple(trimmed),
+        do_id=do_id,
+        mode=mode,
+        code=code,
+        bits=8,
+        msb=(mode == "clocked"),
+    )
+    try:
+        words = tuple(rule.words())
+    except ValueError:
+        return None, None, None
+    spec_parts = [
+        f"slot={slot}",
+        f"clocks={clocks.numerator}/{clocks.denominator}" if clocks.denominator != 1 else f"clocks={clocks.numerator}",
+        f"pins={','.join(trimmed)}",
+        f"mode={mode}",
+        f"code={code}",
+        f"do=0x{do_id:02X}",
+    ]
+    if rule.msb:
+        spec_parts.append("msb")
+    return rule, " ".join(spec_parts), (words[0], words[1], words[2], words[3])
+
+
+def analyze_waveform(
+    samples: Sequence[int],
+    *,
+    rest: int | None = None,
+    pin_mask: int = 0,
+    stop_cycle: int | None = None,
+    clk_hz: int = DEFAULT_CLK_HZ,
+    do_id: int = 0x70,
+    slot: int = 7,
+) -> LearnVerdict:
+    """Run model/emu_model.Learner on a 4-pin ui[3:0] sample stream and decode its verdict."""
+    learner = Learner()
+    init_level = (samples[0] & 0xF) if (rest is None and samples) else ((rest or 0) & 0xF)
+    sync_pipe = [init_level, init_level, init_level]
+    arm_cmd = 1 | ((pin_mask & 0xF) << 4)
+    transitions: list[LearnerTransition] = []
+    edge_counts = [0, 0, 0, 0]
+    prev_state = learner.state
+    cycles_taken = 0
+
+    for cycle, raw_level in enumerate(samples):
+        lvl = raw_level & 0xF
+        s_now = sync_pipe[1] & 0xF
+        s_edges = (sync_pipe[1] ^ sync_pipe[2]) & 0xF
+        for pin in range(4):
+            if s_edges >> pin & 1:
+                edge_counts[pin] += 1
+        cmd = arm_cmd if cycle == 0 else (2 if stop_cycle is not None and cycle == stop_cycle else None)
+        learner.step(s_now, s_edges, cmd)
+        if learner.state != prev_state:
+            transitions.append(
+                LearnerTransition(
+                    cycle=cycle,
+                    from_state=LEARNER_STATE_NAMES[prev_state],
+                    to_state=LEARNER_STATE_NAMES[learner.state],
+                )
+            )
+            prev_state = learner.state
+        sync_pipe = [lvl, sync_pipe[0], sync_pipe[1]]
+        cycles_taken = cycle + 1
+        if learner.done:
+            break
+
+    reg_learn = learner.read(LEARN)
+    reg_roles = learner.read(REG_ROLES)
+    reg_pairs = learner.read(PAIRS)
+    reg_n = learner.read(UNIT_N)
+    reg_d = learner.read(UNIT_D)
+
+    mode_code = reg_learn & 3
+    line_code = reg_learn >> 2 & 3
+    busiest = reg_learn >> 4 & 3
+    partner = reg_learn >> 6 & 3
+    credible = bool(reg_learn >> 8 & 1)
+    done = bool(reg_learn >> 15 & 1)
+
+    roles = tuple(ROLE_NAMES[reg_roles >> (2 * i) & 3] for i in range(4))
+    diff_pairs = tuple(PAIR_LABELS[i] for i in range(6) if reg_pairs >> i & 1)
+    same_pairs = tuple(PAIR_LABELS[i] for i in range(6) if reg_pairs >> (8 + i) & 1)
+
+    symbol_clocks = (reg_d / reg_n) if (credible and reg_n > 0) else None
+    symbol_rate_hz = (clk_hz * reg_n / reg_d) if (credible and reg_n > 0 and reg_d > 0) else None
+
+    suggested_rule = None
+    suggested_spec = None
+    suggested_words = None
+    if credible:
+        suggested_rule, suggested_spec, suggested_words = _suggest_rule_from_verdict(
+            MODE_NAMES[mode_code],
+            CODE_NAMES[line_code],
+            roles,  # type: ignore[arg-type]
+            reg_n,
+            reg_d,
+            do_id=do_id,
+            slot=slot,
+        )
+
+    return LearnVerdict(
+        done=done,
+        credible=credible,
+        mode=MODE_NAMES[mode_code],
+        code=CODE_NAMES[line_code],
+        busiest_pin=busiest,
+        partner_pin=partner,
+        roles=(roles[0], roles[1], roles[2], roles[3]),
+        diff_pairs=diff_pairs,
+        same_pairs=same_pairs,
+        unit_n=reg_n,
+        unit_d=reg_d,
+        symbol_clocks=symbol_clocks,
+        symbol_rate_hz=symbol_rate_hz,
+        edge_counts=(edge_counts[0], edge_counts[1], edge_counts[2], edge_counts[3]),
+        cycles_taken=cycles_taken,
+        transitions=tuple(transitions),
+        raw_registers={
+            "learn": reg_learn,
+            "roles": reg_roles,
+            "pairs": reg_pairs,
+            "unit_n": reg_n,
+            "unit_d": reg_d,
+        },
+        suggested_rule=suggested_rule,
+        suggested_rule_spec=suggested_spec,
+        suggested_rule_words=suggested_words,
+    )
+
+
+def _crc_hypothesis(index: int) -> CrcHypothesis:
+    p = index >> 2
+    ones = bool(index >> 1 & 1)
+    inv = bool(index & 1)
+    key_base, label, poly, width = CRC_POLY_META[p]
+    key = key_base + ("+ones" if ones else "") + ("+inv" if inv else "")
+    return CrcHypothesis(
+        index=index,
+        key=key,
+        label=label,
+        poly=poly,
+        width=width,
+        starts_with_ones=ones,
+        inverted=inv,
+    )
+
+
+def analyze_crc_frames(bit_frames: Sequence[Sequence[int]]) -> CrcHuntResult:
+    """Run model/emu_model.CrcHunter over decoded bit frames (list of 0/1 bits each)."""
+    hunter = CrcHunter()
+    # HUNT bits: 0=START, 1=END, 2=ARM, 3=T1, 4=ON
+    h_start, h_end, h_arm, h_on = 1 << 0, 1 << 1, 1 << 2, 1 << 4
+    for frame_idx, bits in enumerate(bit_frames):
+        cmd = (h_arm | h_start | h_on) if frame_idx == 0 else (h_start | h_on)
+        hunter.step([None, None], cmd)
+        for bit in bits:
+            hunter.step([int(bit) & 1, None], None)
+        hunter.step([None, None], h_end | h_on)
+
+    reg_hunt = hunter.read(HUNT)
+    alive_mask = hunter.read(REG_CRCS)
+    frames_judged = reg_hunt >> 8 & 0xF
+    has_any = bool(reg_hunt >> 4 & 1)
+    unique = bool(reg_hunt >> 5 & 1)
+    best_idx = reg_hunt & 0xF
+    surviving = tuple(_crc_hypothesis(i) for i in range(16) if alive_mask >> i & 1)
+    best = _crc_hypothesis(best_idx) if has_any else None
+    return CrcHuntResult(
+        frames_judged=frames_judged,
+        alive_mask=alive_mask,
+        unique=unique,
+        best=best,
+        surviving=surviving,
+    )
+
+
+def load_waveform_samples(path: str) -> list[int]:
+    """Load 4-pin ui[3:0] samples from JSON array, CSV, or whitespace-separated integers."""
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read().strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        data = json.loads(text)
+        if not isinstance(data, list):
+            raise ValueError("JSON waveform must be a list of integers (0..15)")
+        return [int(v) & 0xF for v in data]
+    samples: list[int] = []
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0]
+        for token in re.split(r"[\s,;]+", line):
+            if not token:
+                continue
+            samples.append(int(token, 0) & 0xF)
+    return samples
+
+
+# ------------------------------------------------------------------ Demo synthesizers
+def _render_edges_to_samples(lines: Sequence[Sequence[float]], total_cycles: int) -> list[int]:
+    """Convert [(init_level, t1, t2, ...), ...] into per-cycle 4-bit ui[3:0] samples."""
+    level = 0
+    events: list[tuple[int, int]] = []
+    for pin, line in enumerate(lines[:4]):
+        init = int(line[0]) & 1
+        level |= init << pin
+        for t in line[1:]:
+            cyc = int(round(t))
+            if 0 <= cyc < total_cycles:
+                events.append((cyc, pin))
+    events.sort(key=lambda item: item[0])
+    out = [0] * total_cycles
+    ev_i = 0
+    n_ev = len(events)
+    cur = level
+    for cyc in range(total_cycles):
+        while ev_i < n_ev and events[ev_i][0] == cyc:
+            cur ^= 1 << events[ev_i][1]
+            ev_i += 1
+        out[cyc] = cur
+    return out
+
+
+def synthesize_demo_waveform(kind: str, *, unit: int = 16, seed: int = 7) -> tuple[list[int], int]:
+    """Generate deterministic 4-pin ui[3:0] waveforms for interactive learning demos."""
+    rng = random.Random(seed)
+    u = max(int(unit), 6)
+    kind_low = kind.lower()
+
+    if kind_low == "silent":
+        return [0xF] * 512, 0xF
+
+    def line_builder(init: int = 1) -> tuple[list[float], Callable[[float, int], None]]:
+        buf: list[float] = [float(init)]
+        state = [init]
+
+        def set_lvl(t: float, lvl: int) -> None:
+            lvl &= 1
+            if lvl != state[0]:
+                buf.append(t)
+                state[0] = lvl
+
+        return buf, set_lvl
+
+    if kind_low in ("uart", "rs485", "redundant"):
+        a_buf, set_a = line_builder(1)
+        t = 12.0 * u
+        msg = b"JaneStreet-Protocol-ASIC-UART-Demo-0123456789!?"
+        for idx in range(60):
+            b = msg[idx % len(msg)] ^ (rng.getrandbits(8) if idx % 3 == 0 else 0)
+            for bit in [0] + [(b >> i) & 1 for i in range(8)] + [1]:
+                set_a(t, bit)
+                t += u
+            if idx % 5 == 4:
+                t += 4 * u
+        if kind_low == "uart":
+            samples = _render_edges_to_samples([a_buf], int(t) + 20 * u)
+            return samples, 0b0001
+        inv = 1 if kind_low == "rs485" else 0
+        b_buf = [float(int(a_buf[0]) ^ inv)] + list(a_buf[1:])
+        samples = _render_edges_to_samples([a_buf, b_buf], int(t) + 20 * u)
+        return samples, (0b0001 | ((1 ^ inv) << 1))
+
+    if kind_low == "spi":
+        sck_buf, set_sck = line_builder(0)
+        mosi_buf, set_mosi = line_builder(1)
+        cs_buf, set_cs = line_builder(1)
+        t = 12.0 * u
+        for frame_i in range(12):
+            set_cs(t, 0)
+            for _ in range(3):
+                b = rng.getrandbits(8)
+                for bit_i in range(7, -1, -1):
+                    set_mosi(t, (b >> bit_i) & 1)
+                    t += u
+                    set_sck(t, 1)
+                    t += u
+                    set_sck(t, 0)
+            t += u
+            set_cs(t, 1)
+            t += 6 * u
+        # ui0=data (MOSI), ui1=clock (SCK), ui2=frame (CS#)
+        samples = _render_edges_to_samples([mosi_buf, sck_buf, cs_buf], int(t) + 16 * u)
+        return samples, 0b0101
+
+    if kind_low == "manchester":
+        m_buf, set_m = line_builder(0)
+        t = 20.0 * u
+        for _ in range(6):
+            # Preamble (16 alternating bits) + SFD 0xD5 + 6 payload bytes
+            bits = [1, 0] * 7 + [1, 1] + [1, 0, 1, 0, 1, 0, 1, 1]
+            for _ in range(6):
+                b = rng.getrandbits(8)
+                bits.extend((b >> i) & 1 for i in range(8))
+            for bit in bits:
+                set_m(t, bit ^ 1)
+                t += u
+                set_m(t, bit)
+                t += u
+            set_m(t, 1)
+            t += 4 * u
+            set_m(t, 0)
+            t += 20 * u
+        samples = _render_edges_to_samples([m_buf], int(t) + 20 * u)
+        return samples, 0
+
+    if kind_low == "usb":
+        dm_buf, set_dm = line_builder(1)
+        dp_buf, set_dp = line_builder(0)
+        t = 20.0 * u
+        for _ in range(18):
+            raw_bits = [0, 0, 0, 0, 0, 0, 0, 1]  # USB SYNC
+            for _ in range(3):
+                b = rng.getrandbits(8)
+                raw_bits.extend((b >> i) & 1 for i in range(8))
+            # Apply USB bit stuffing (insert 0 after six 1s)
+            stuffed: list[int] = []
+            ones = 0
+            for bit in raw_bits:
+                stuffed.append(bit)
+                ones = ones + 1 if bit else 0
+                if ones == 6:
+                    stuffed.append(0)
+                    ones = 0
+            lvl = 1
+            for bit in stuffed:
+                lvl ^= 1 - bit
+                set_dm(t, lvl)
+                set_dp(t, lvl ^ 1)
+                t += u
+            # EOP (SE0 for 2 bits, then J)
+            set_dm(t, 0)
+            set_dp(t, 0)
+            t += 2 * u
+            set_dm(t, 1)
+            set_dp(t, 0)
+            t += 18 * u
+        samples = _render_edges_to_samples([dm_buf, dp_buf], int(t) + 20 * u)
+        return samples, 0b0001
+
+    raise ValueError(f"unknown demo signal kind '{kind}' (choose: uart, spi, manchester, rs485, redundant, usb, silent)")
+
+
+def synthesize_demo_capture() -> tuple[bytes, dict[int, Rule]]:
+    """Build a realistic multi-protocol DO-frame race binary stream + rule dictionary."""
+    rule_specs = [
+        "slot=0 rate=115200 pins=data mode=single code=levels do=0x10",
+        "slot=1 rate=2000000 pins=data,clock,frame mode=clocked code=levels msb do=0x21",
+        "slot=2 rate=1000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32",
+    ]
+    rules_map = parse_rule_specs(rule_specs)
+
+    mode_single = 0 << 6
+    mode_clocked = 1 << 6
+    frames = [
+        # Lane 0, slot 0 (UART) wins and streams ASCII telemetry
+        DataObject(0x10, 0, mode_single | WON, 1000, b"HELLO "),
+        DataObject(0x10, 0, mode_single | MERGED, 1420, b"UART-01!"),
+        DataObject(0x10, 0, mode_single | ERRORS, 1890, b"OK:42"),
+        # Lane 1, slot 1 (SPI clocked) overtakes lane 0
+        DataObject(0x10, 0, mode_single | LOST_LEAD, 2350, b"BYE"),
+        DataObject(0x21, 1, mode_clocked | LANE | WON, 2410, b"\xDE\xAD\xBE\xEF\x01\x02"),
+        DataObject(0x21, 1, mode_clocked | LANE | MERGED, 2760, b"\xCA\xFE\xBA\xBE\x03\x04\x05\x06"),
+        DataObject(0x21, 1, mode_clocked | LANE | LOST, 3120, b"\x11\x22\x33\x44\x55\x66\x77\x88"),
+        DataObject(0x21, 1, mode_clocked | LANE | LOST_LEAD, 3600, b"\x99\xAA"),
+        # Lane 0, slot 2 (Manchester + CRC-16) takes over
+        DataObject(0x32, 2, mode_single | WON, 4050, b"MANCH#1"),
+        DataObject(0x32, 2, mode_single, 4580, b"MANCH#2"),
+    ]
+    # Include a couple of stray idle bytes and one intentionally CRC-corrupted frame
+    # to demonstrate parser resynchronization.
+    corrupted = bytearray(DataObject(0x10, 0, mode_single, 2000, b"BAD").to_bytes())
+    corrupted[-1] ^= 0xFF
+    chunks = [b"\xFF\x00"]
+    for idx, frame in enumerate(frames):
+        chunks.append(frame.to_bytes())
+        if idx == 2:
+            chunks.append(bytes(corrupted))
+    return b"".join(chunks), rules_map
+
+
+# ------------------------------------------------------------------ ASCII Renderers
+def render_ascii_timeline(
+    analysis: TimelineAnalysis,
+    *,
+    width: int = 96,
+    show_payload: bool = True,
+    show_slots: bool = True,
+    max_frames: int | None = None,
+) -> str:
+    """Render a complete ASCII protocol race timeline, slot breakdown, and frame table."""
+    width = max(width, 60)
+    sep = "=" * width
+    sub = "-" * width
+    lines: list[str] = [sep, "PROTOCOL DO-FRAME TIMELINE ANALYZER".center(width), sep]
+
+    lines.append(
+        f"Frames: {len(analysis.records)}  |  Payload: {analysis.total_payload_bytes} B  |  "
+        f"Wire: {analysis.total_bytes} B  |  Span: {analysis.start_us}..{analysis.end_us} us "
+        f"({analysis.duration_us} us)"
+    )
+    lines.append(
+        f"Rate: {analysis.frames_per_sec:.1f} frames/s, {analysis.bytes_per_sec:.1f} B/s  |  "
+        f"Parser: {analysis.skipped} skipped B, {analysis.damaged} damaged, "
+        f"{len(analysis.trailing_bytes)} trailing B"
+    )
+
+    if analysis.anomalies:
+        lines.append("")
+        lines.append("Diagnostics:")
+        for note in analysis.anomalies:
+            lines.append(f"  [!] {note}")
+
+    if not analysis.records:
+        lines.append("")
+        lines.append("(no valid DO frames decoded)")
+        lines.append(sep)
+        return "\n".join(lines)
+
+    # Race swimlane chart (Lane 0 / Lane 1)
+    lines.append("")
+    lines.append("Race Swimlane Timeline  (legend: W=won  L=lost_lead  !=errors  ~=lost  +=merged  0..7=slot)")
+    bar_w = max(width - 14, 30)
+    span = max(analysis.duration_us, 1)
+
+    for lane in (0, 1):
+        row = ["."] * bar_w
+        # Paint leadership segments first
+        for seg in analysis.segments:
+            if seg.lane != lane:
+                continue
+            x0 = int((seg.start_us - analysis.start_us) * (bar_w - 1) / span)
+            x1 = int((seg.end_us - analysis.start_us) * (bar_w - 1) / span)
+            ch = str(seg.slot)
+            for pos in range(max(0, x0), min(bar_w - 1, x1) + 1):
+                row[pos] = ch
+        # Overlay notable frame markers
+        for rec in analysis.records:
+            if rec.obj.lane != lane:
+                continue
+            pos = int((_frame_time_us(rec.obj) - analysis.start_us) * (bar_w - 1) / span)
+            if rec.obj.errors:
+                row[pos] = "!"
+            elif rec.obj.lost:
+                row[pos] = "~"
+            elif rec.obj.lost_lead:
+                row[pos] = "L"
+            elif rec.obj.won:
+                row[pos] = "W"
+            elif rec.obj.merged and row[pos] == ".":
+                row[pos] = "+"
+        lines.append(f"  Lane {lane} |{''.join(row)}|")
+
+    t_start = f"{analysis.start_us}us"
+    t_mid = f"{analysis.start_us + analysis.duration_us // 2}us"
+    t_end = f"{analysis.end_us}us"
+    mid_pad = max((bar_w - len(t_start) - len(t_mid) - len(t_end)) // 2, 1)
+    right_pad = max(bar_w - len(t_start) - len(t_mid) - len(t_end) - mid_pad, 1)
+    lines.append(f"          {t_start}{' ' * mid_pad}{t_mid}{' ' * right_pad}{t_end}")
+
+    # Leadership segments summary
+    if analysis.segments:
+        lines.append("")
+        lines.append("Leadership Segments:")
+        for seg in analysis.segments:
+            tags = []
+            if seg.won_explicit:
+                tags.append("WON")
+            if seg.lost_explicit:
+                tags.append("LOST_LEAD")
+            if seg.had_drops:
+                tags.append("DROPS")
+            if seg.had_errors:
+                tags.append("ERRORS")
+            tag_s = f" [{', '.join(tags)}]" if tags else ""
+            lines.append(
+                f"  Lane {seg.lane} Slot {seg.slot} (DO 0x{seg.do_id:02X}, {seg.mode:<12}): "
+                f"{seg.start_us:>8}..{seg.end_us:<8} us ({seg.duration_us:>6} us)  "
+                f"{seg.frame_count:>3} frames, {seg.byte_count:>4} B{tag_s}"
+            )
+
+    # Per-slot table
+    if show_slots and analysis.slots:
+        lines.append("")
+        lines.append("Per-Slot Summary:")
+        lines.append("  Slot Lane  DO_IDs     Modes           Frames  Bytes  W  L  D  M  E  Rule")
+        lines.append("  " + "-" * (width - 2))
+        for s in analysis.slots.values():
+            do_s = ",".join(f"0x{d:02X}" for d in s.do_ids)
+            mode_s = ",".join(s.modes)
+            lines.append(
+                f"  {s.slot:>4} {s.lane:>4}  {do_s:<9}  {mode_s:<14}  "
+                f"{s.frames:>6}  {s.bytes:>5}  {s.won:>1}  {s.lost_lead:>1}  "
+                f"{s.lost:>1}  {s.merged:>1}  {s.errors:>1}  {s.rule_label}"
+            )
+
+    # Frame event table
+    if show_payload:
+        lines.append("")
+        lines.append("Decoded DO Frames:")
+        lines.append("   #     Time(us)  +Delta  DO_ID  S L Mode         Len  Payload (hex)                  ASCII            Flags")
+        lines.append("  " + sub[2:])
+        shown = analysis.records[:max_frames] if max_frames is not None else analysis.records
+        for rec in shown:
+            obj = rec.obj
+            hex_p = obj.payload.hex(" ")
+            if len(hex_p) > 30:
+                hex_p = hex_p[:27] + "..."
+            asc_p = rec.payload_ascii
+            if len(asc_p) > 16:
+                asc_p = asc_p[:13] + "..."
+            flg = ",".join(rec.flag_names)
+            lines.append(
+                f"  {rec.index:>3}  {_frame_time_us(obj):>10}  {rec.delta_us:>6}  0x{obj.do_id:02X}   "
+                f"{obj.slot} {obj.lane} {obj.mode:<12} {len(obj.payload):>3}  "
+                f"{hex_p:<30} {asc_p:<16} {flg}"
+            )
+        if max_frames is not None and len(analysis.records) > max_frames:
+            lines.append(f"  ... ({len(analysis.records) - max_frames} more frame(s) omitted)")
+
+    lines.append(sep)
+    return "\n".join(lines)
+
+
+def render_ascii_frame_detail(record: FrameRecord) -> str:
+    """Render a byte-level TLV wire dissection for a single DO frame."""
+    obj = record.obj
+    raw = record.wire_bytes
+    crc_calc = crc8(raw[2:-1])
+    lines = [
+        f"DO Frame #{record.index}  ({len(raw)} wire bytes, {len(obj.payload)} payload bytes)",
+        f"  Wire : {raw.hex(' ').upper()}",
+        f"  [0..1] SYNC   : {raw[0]:02X} {raw[1]:02X}",
+        f"  [2]    DO_ID  : 0x{obj.do_id:02X} ({obj.do_id})",
+        f"  [3]    SLOT   : {obj.slot}" + (f"  ({record.rule_label})" if record.rule_label else ""),
+        f"  [4]    FLAGS  : 0x{obj.flags:02X} (0b{obj.flags:08b})",
+        f"                  bits[7:6] mode      = {obj.flags >> 6} ({obj.mode})",
+        f"                  bit[5]    errors    = {int(obj.errors)}",
+        f"                  bit[4]    merged    = {int(obj.merged)}",
+        f"                  bit[3]    lost      = {int(obj.lost)}",
+        f"                  bit[2]    lane      = {obj.lane}",
+        f"                  bit[1]    lost_lead = {int(obj.lost_lead)}",
+        f"                  bit[0]    won       = {int(obj.won)}",
+        f"  [5..6] TS     : 0x{obj.ts:04X} ({obj.ts} us raw, {_frame_time_us(obj)} us unwrapped, +{record.delta_us} us)",
+        f"  [7]    LEN    : {len(obj.payload)}",
+        f"  [8..{7 + len(obj.payload)}] VALUE  : {obj.payload.hex(' ') if obj.payload else '(empty)'}",
+        f"                  ASCII: {record.payload_ascii!r}",
+        f"  [{len(raw) - 1}]    CRC-8  : 0x{raw[-1]:02X} (SMBUS poly 0x07 check=0x{crc_calc:02X}, {'OK' if crc_calc == raw[-1] else 'MISMATCH'})",
+    ]
+    return "\n".join(lines)
+
+
+def render_ascii_waveform(
+    samples: Sequence[int],
+    *,
+    verdict: LearnVerdict | None = None,
+    width: int = 72,
+    start_cycle: int = 0,
+    step: int = 1,
+    pin_labels: Sequence[str] | None = None,
+) -> str:
+    """Render a 4-pin (ui0..ui3) digital logic analyzer trace in plain ASCII."""
+    width = max(width, 16)
+    step = max(int(step), 1)
+    start = max(int(start_cycle), 0)
+    if not samples or start >= len(samples):
+        return "(empty waveform window)"
+
+    window = [samples[i] & 0xF for i in range(start, min(len(samples), start + width * step), step)]
+    end_cyc = start + (len(window) - 1) * step
+    lines = [f"Waveform ui[3:0]  cycles {start}..{end_cyc}  (step={step} clk/col, {len(window)} cols)"]
+
+    for pin in range(4):
+        if pin_labels and pin < len(pin_labels):
+            lbl = pin_labels[pin]
+        elif verdict is not None:
+            role_tag = ROLE_SHORT[verdict.roles[pin]]
+            lbl = f"ui{pin} [{role_tag}]"
+        else:
+            lbl = f"ui{pin}"
+        trace_chars: list[str] = []
+        prev: int | None = None
+        for val in window:
+            bit = (val >> pin) & 1
+            if prev is None:
+                trace_chars.append("-" if bit else "_")
+            elif bit != prev:
+                trace_chars.append("/" if bit else "\\")
+            else:
+                trace_chars.append("-" if bit else "_")
+            prev = bit
+        lines.append(f"  {lbl:<10} |{''.join(trace_chars)}|")
+
+    ruler = [" "] * len(window)
+    for col in range(0, len(window), 16):
+        mark = str(start + col * step)
+        for i, ch in enumerate(mark):
+            if col + i < len(ruler):
+                ruler[col + i] = ch
+    lines.append(f"  {'cycle':<10}  {''.join(ruler)}")
+    return "\n".join(lines)
+
+
+def render_ascii_verdict(verdict: LearnVerdict, *, clk_hz: int = DEFAULT_CLK_HZ) -> str:
+    """Render a formatted ASCII report of a hardware Learner verdict."""
+    status = "CREDIBLE" if verdict.credible else ("NOT CREDIBLE" if verdict.done else "INCOMPLETE")
+    lines = [
+        "=" * 78,
+        f"PROTOCOL LEARNER VERDICT  [{status}]  ({verdict.cycles_taken} clocks @ {clk_hz / 1e6:.1f} MHz)",
+        "=" * 78,
+        f"  Mode       : {verdict.mode}    Line code: {verdict.code}",
+        f"  Busiest pin: ui{verdict.busiest_pin}    Partner pin: ui{verdict.partner_pin}",
+    ]
+    if verdict.symbol_clocks is not None and verdict.symbol_rate_hz is not None:
+        lines.append(
+            f"  Symbol time: {verdict.unit_d}/{verdict.unit_n} = {verdict.symbol_clocks:.3f} clocks  "
+            f"({verdict.symbol_rate_hz:,.1f} sym/s)"
+        )
+    else:
+        lines.append(f"  Symbol time: n/a (raw unit_d={verdict.unit_d}, unit_n={verdict.unit_n})")
+
+    lines.append("  Pin roles  : " + ", ".join(f"ui{i}={verdict.roles[i]}({verdict.edge_counts[i]} edges)" for i in range(4)))
+    lines.append(f"  Diff pairs : {', '.join(verdict.diff_pairs) if verdict.diff_pairs else 'none'}")
+    lines.append(f"  Same pairs : {', '.join(verdict.same_pairs) if verdict.same_pairs else 'none'}")
+    if verdict.transitions:
+        path = " -> ".join(f"{t.to_state}@{t.cycle}" for t in verdict.transitions)
+        lines.append(f"  FSM trace  : IDLE -> {path}")
+    if verdict.suggested_rule_spec and verdict.suggested_rule_words:
+        words_hex = " ".join(f"{w:04X}" for w in verdict.suggested_rule_words)
+        lines.append(f"  Rule spec  : {verdict.suggested_rule_spec}")
+        lines.append(f"  Rule words : {words_hex}")
+    lines.append("=" * 78)
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ Self-Contained HTML Renderer
+def _safe_json_for_script(obj: Any) -> str:
+    """Serialize JSON safe for inline <script> embedding (no raw </script> breakout)."""
+    return json.dumps(obj, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def _downsample_waveform_for_html(samples: Sequence[int], max_points: int) -> tuple[list[int], int]:
+    """Subsample long waveforms while preserving bounded SVG/JSON size."""
+    n = len(samples)
+    if n <= max_points or max_points <= 0:
+        return [s & 0xF for s in samples], 1
+    step = max((n + max_points - 1) // max_points, 1)
+    return [samples[i] & 0xF for i in range(0, n, step)], step
+
+
+def render_html_report(
+    analysis: TimelineAnalysis | None = None,
+    *,
+    waveform: Sequence[int] | None = None,
+    verdict: LearnVerdict | None = None,
+    crc_result: CrcHuntResult | None = None,
+    title: str = "Protocol Learning & DO-Frame Analyzer",
+    clk_hz: int = DEFAULT_CLK_HZ,
+    max_wave_samples: int = 1600,
+) -> str:
+    """Render a completely self-contained offline HTML5 report with SVG + interactive JS."""
+    safe_title = html_lib.escape(title)
+    wave_points, wave_step = _downsample_waveform_for_html(waveform or [], max_wave_samples)
+
+    payload_data = {
+        "clk_hz": clk_hz,
+        "analysis": analysis.to_dict() if analysis is not None else None,
+        "verdict": verdict.to_dict() if verdict is not None else None,
+        "crc": crc_result.to_dict() if crc_result is not None else None,
+        "waveform": {
+            "samples": wave_points,
+            "step": wave_step,
+            "original_len": len(waveform) if waveform is not None else 0,
+        },
+    }
+    embedded_json = _safe_json_for_script(payload_data)
+
+    # Server-rendered static fallback KPI summary so even non-JS viewers see key metrics immediately
+    kpi_cards: list[str] = []
+    if analysis is not None:
+        kpi_cards.extend(
+            [
+                f'<div class="kpi"><div class="kpi-label">DO Frames</div><div class="kpi-val">{len(analysis.records)}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Payload Bytes</div><div class="kpi-val">{analysis.total_payload_bytes}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Time Span</div><div class="kpi-val">{analysis.duration_us} &micro;s</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Damaged / Skipped</div><div class="kpi-val">{analysis.damaged} / {analysis.skipped} B</div></div>',
+            ]
+        )
+    if verdict is not None:
+        rate_txt = f"{verdict.symbol_rate_hz / 1e3:,.1f} ksym/s" if verdict.symbol_rate_hz else "n/a"
+        kpi_cards.extend(
+            [
+                f'<div class="kpi"><div class="kpi-label">Learned Mode</div><div class="kpi-val">{html_lib.escape(verdict.mode)}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Line Code</div><div class="kpi-val">{html_lib.escape(verdict.code)}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Symbol Rate</div><div class="kpi-val">{html_lib.escape(rate_txt)}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Credible</div><div class="kpi-val">{"YES" if verdict.credible else "NO"}</div></div>',
+            ]
+        )
+    if not kpi_cards:
+        kpi_cards.append('<div class="kpi"><div class="kpi-label">Status</div><div class="kpi-val">No data loaded</div></div>')
+
+    anomalies_html = ""
+    if analysis is not None and analysis.anomalies:
+        items = "".join(f"<li>{html_lib.escape(a)}</li>" for a in analysis.anomalies)
+        anomalies_html = f'<section class="card warn-card"><h2>Diagnostics</h2><ul>{items}</ul></section>'
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{safe_title}</title>
+<style>
+:root {{
+  --bg: #0d1117;
+  --panel: #161b22;
+  --panel-alt: #1c232d;
+  --border: #30363d;
+  --fg: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --err: #f85149;
+  --purple: #bc8cff;
+  --cyan: #39c5cf;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  padding: 20px;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--sans);
+  line-height: 1.45;
+}}
+.wrap {{ max-width: 1360px; margin: 0 auto; }}
+header {{
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 12px;
+  margin-bottom: 18px;
+}}
+header h1 {{ margin: 0; font-size: 1.45rem; letter-spacing: 0.01em; }}
+header .meta {{ color: var(--muted); font-size: 0.88rem; font-family: var(--mono); }}
+.kpi-grid {{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}}
+.kpi {{
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}}
+.kpi-label {{ font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }}
+.kpi-val {{ font-size: 1.35rem; font-weight: 600; font-family: var(--mono); margin-top: 4px; color: var(--accent); }}
+.card {{
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 18px;
+}}
+.warn-card {{ border-color: var(--warn); }}
+.card h2 {{
+  margin: 0 0 12px 0;
+  font-size: 1.05rem;
+  color: var(--fg);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}}
+.controls {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 12px;
+}}
+.controls label {{ font-size: 0.82rem; color: var(--muted); display: flex; align-items: center; gap: 6px; }}
+.controls select, .controls input[type="text"], .controls input[type="range"] {{
+  background: var(--panel-alt);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}}
+.controls button {{
+  background: var(--panel-alt);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 10px;
+  cursor: pointer;
+  font-size: 0.82rem;
+}}
+.controls button:hover {{ border-color: var(--accent); color: var(--accent); }}
+.svg-box {{
+  width: 100%;
+  overflow-x: auto;
+  background: #0a0e14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+}}
+svg text {{ font-family: var(--mono); user-select: none; }}
+.split {{
+  display: grid;
+  grid-template-columns: 1.55fr 1fr;
+  gap: 16px;
+}}
+@media (max-width: 960px) {{ .split {{ grid-template-columns: 1fr; }} }}
+table {{
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: 0.82rem;
+}}
+th, td {{
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}}
+th {{ color: var(--muted); font-weight: 600; background: var(--panel-alt); position: sticky; top: 0; }}
+tr.frame-row {{ cursor: pointer; }}
+tr.frame-row:hover {{ background: rgba(88, 166, 255, 0.12); }}
+tr.frame-row.selected {{ background: rgba(88, 166, 255, 0.24); }}
+.table-scroll {{ max-height: 360px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; }}
+.badge {{
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-family: var(--mono);
+  margin-right: 4px;
+  border: 1px solid var(--border);
+}}
+.b-won {{ background: rgba(63,185,80,0.2); color: var(--ok); border-color: var(--ok); }}
+.b-lost_lead {{ background: rgba(210,153,34,0.2); color: var(--warn); border-color: var(--warn); }}
+.b-errors {{ background: rgba(248,81,73,0.22); color: var(--err); border-color: var(--err); }}
+.b-lost {{ background: rgba(188,140,255,0.2); color: var(--purple); border-color: var(--purple); }}
+.b-merged {{ background: rgba(57,197,207,0.18); color: var(--cyan); border-color: var(--cyan); }}
+.tlv-bytes {{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 10px 0;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+}}
+.tlv-chip {{
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+}}
+.tlv-sync {{ border-color: var(--accent); color: var(--accent); }}
+.tlv-hdr {{ border-color: var(--cyan); color: var(--cyan); }}
+.tlv-val {{ border-color: var(--ok); color: var(--ok); }}
+.tlv-crc {{ border-color: var(--purple); color: var(--purple); }}
+pre.mono-box {{
+  background: #0a0e14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  overflow-x: auto;
+  margin: 8px 0 0 0;
+}}
+.hidden {{ display: none; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{safe_title}</h1>
+    <div class="meta">uo6 Binary DO-Frame TLV &amp; ui[3:0] Protocol Learner | {clk_hz / 1e6:.1f} MHz</div>
+  </header>
+
+  <div class="kpi-grid">{"".join(kpi_cards)}</div>
+  {anomalies_html}
+
+  <section id="sec-timeline" class="card hidden">
+    <h2>
+      <span>Interactive DO-Frame Protocol Timeline</span>
+      <span id="filter-count" style="font-size:0.82rem;color:var(--muted);font-family:var(--mono);"></span>
+    </h2>
+    <div class="controls">
+      <label>Lane <select id="f-lane"><option value="all">All</option><option value="0">0</option><option value="1">1</option></select></label>
+      <label>Slot <select id="f-slot"><option value="all">All</option></select></label>
+      <label>Mode <select id="f-mode"><option value="all">All</option><option value="single">single</option><option value="clocked">clocked</option><option value="differential">differential</option><option value="redundant">redundant</option></select></label>
+      <label>Flag <select id="f-flag"><option value="all">All</option><option value="won">won</option><option value="lost_lead">lost_lead</option><option value="lost">lost</option><option value="merged">merged</option><option value="errors">errors</option></select></label>
+      <label>Search <input id="f-search" type="text" placeholder="hex or ASCII"></label>
+      <label>Zoom <input id="f-zoom" type="range" min="1" max="8" step="0.5" value="1"></label>
+      <button id="f-reset" type="button">Reset Filters</button>
+    </div>
+    <div class="svg-box"><svg id="timeline-svg" width="1100" height="190"></svg></div>
+  </section>
+
+  <section id="sec-frames" class="card hidden">
+    <h2><span>Decoded TLV Packets &amp; Wire Inspector</span></h2>
+    <div class="split">
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>#</th><th>Time (&micro;s)</th><th>+&Delta;</th><th>DO</th><th>Slot</th><th>Lane</th><th>Mode</th><th>Len</th><th>Payload (hex)</th><th>Flags</th></tr>
+          </thead>
+          <tbody id="frame-tbody"></tbody>
+        </table>
+      </div>
+      <div>
+        <div id="inspector-empty" style="color:var(--muted);font-size:0.88rem;">Click any frame in the timeline or table to inspect its AA 55 TLV bytes, FLAGS bitfield, and CRC-8.</div>
+        <div id="inspector-body" class="hidden"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-slots" class="card hidden">
+    <h2><span>Per-Slot &amp; Leadership Breakdown</span></h2>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>Slot</th><th>Lane</th><th>DO IDs</th><th>Modes</th><th>Frames</th><th>Bytes</th><th>Won</th><th>Lost Lead</th><th>Drops</th><th>Merged</th><th>Errors</th><th>Rule</th></tr>
+        </thead>
+        <tbody id="slot-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="sec-waveform" class="card hidden">
+    <h2><span>4-Pin Logic Waveform (ui[3:0]) &amp; Protocol Learner</span></h2>
+    <div class="controls">
+      <label>Window <input id="w-zoom" type="range" min="40" max="1600" step="20" value="400"></label>
+      <label>Pan <input id="w-pan" type="range" min="0" max="100" step="1" value="0"></label>
+      <span id="w-info" style="font-size:0.82rem;color:var(--muted);font-family:var(--mono);"></span>
+    </div>
+    <div class="svg-box"><svg id="wave-svg" width="1100" height="220"></svg></div>
+    <div id="verdict-box"></div>
+  </section>
+
+  <section id="sec-crc" class="card hidden">
+    <h2><span>CRC Hunter Hypotheses</span></h2>
+    <div id="crc-box"></div>
+  </section>
+</div>
+
+<script id="report-data" type="application/json">{embedded_json}</script>
+<script>
+(function() {{
+  const DATA = JSON.parse(document.getElementById("report-data").textContent);
+  const SLOT_COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff", "#39c5cf", "#f778ba", "#ffa657", "#79c0ff"];
+
+  function esc(s) {{
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }}
+
+  function svgEl(tag, attrs, text) {{
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs || {{}})) el.setAttribute(k, String(v));
+    if (text !== undefined) el.textContent = String(text);
+    return el;
+  }}
+
+  // ---- DO-Frame Timeline & Inspector
+  if (DATA.analysis) {{
+    const A = DATA.analysis;
+    document.getElementById("sec-timeline").classList.remove("hidden");
+    document.getElementById("sec-frames").classList.remove("hidden");
+    document.getElementById("sec-slots").classList.remove("hidden");
+
+    const fLane = document.getElementById("f-lane");
+    const fSlot = document.getElementById("f-slot");
+    const fMode = document.getElementById("f-mode");
+    const fFlag = document.getElementById("f-flag");
+    const fSearch = document.getElementById("f-search");
+    const fZoom = document.getElementById("f-zoom");
+    const fReset = document.getElementById("f-reset");
+    const tbody = document.getElementById("frame-tbody");
+    const svg = document.getElementById("timeline-svg");
+    let selectedIndex = A.frames.length ? A.frames[0].index : null;
+
+    Object.keys(A.slots).sort((a, b) => Number(a) - Number(b)).forEach((s) => {{
+      const opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = "Slot " + s;
+      fSlot.appendChild(opt);
+    }});
+
+    const slotTbody = document.getElementById("slot-tbody");
+    Object.values(A.slots).forEach((s) => {{
+      const tr = document.createElement("tr");
+      tr.innerHTML = "<td>" + s.slot + "</td><td>" + s.lane + "</td><td>" + esc(s.do_ids.join(", "))
+        + "</td><td>" + esc(s.modes.join(", ")) + "</td><td>" + s.frames + "</td><td>" + s.bytes
+        + "</td><td>" + s.won + "</td><td>" + s.lost_lead + "</td><td>" + s.lost + "</td><td>" + s.merged
+        + "</td><td>" + s.errors + "</td><td>" + esc(s.rule_label || "-") + "</td>";
+      slotTbody.appendChild(tr);
+    }});
+
+    function renderInspector(frame) {{
+      const empty = document.getElementById("inspector-empty");
+      const body = document.getElementById("inspector-body");
+      if (!frame) {{
+        empty.classList.remove("hidden");
+        body.classList.add("hidden");
+        return;
+      }}
+      empty.classList.add("hidden");
+      body.classList.remove("hidden");
+      const rawBytes = frame.wire_hex ? frame.wire_hex.split(" ") : [];
+      const chips = rawBytes.map((b, i) => {{
+        let cls = "tlv-val", lbl = "V" + (i - 8);
+        if (i < 2) {{ cls = "tlv-sync"; lbl = i === 0 ? "SYNC0" : "SYNC1"; }}
+        else if (i === 2) {{ cls = "tlv-hdr"; lbl = "DO_ID"; }}
+        else if (i === 3) {{ cls = "tlv-hdr"; lbl = "SLOT"; }}
+        else if (i === 4) {{ cls = "tlv-hdr"; lbl = "FLAGS"; }}
+        else if (i === 5) {{ cls = "tlv-hdr"; lbl = "TS_LO"; }}
+        else if (i === 6) {{ cls = "tlv-hdr"; lbl = "TS_HI"; }}
+        else if (i === 7) {{ cls = "tlv-hdr"; lbl = "LEN"; }}
+        else if (i === rawBytes.length - 1) {{ cls = "tlv-crc"; lbl = "CRC8"; }}
+        return '<span class="tlv-chip ' + cls + '" title="' + lbl + '">' + lbl + ': ' + esc(b.toUpperCase()) + '</span>';
+      }}).join("");
+
+      const bits = frame.flags_raw.toString(2).padStart(8, "0");
+      body.innerHTML =
+        '<div style="font-family:var(--mono);font-size:0.9rem;margin-bottom:6px;"><strong>Frame #' + frame.index + '</strong> &mdash; DO ' + esc(frame.do_id_hex)
+        + ' | Slot ' + frame.slot + ' | Lane ' + frame.lane + ' | ' + esc(frame.mode) + '</div>'
+        + (frame.rule_label ? '<div style="color:var(--cyan);font-family:var(--mono);font-size:0.8rem;margin-bottom:6px;">Rule: ' + esc(frame.rule_label) + '</div>' : '')
+        + '<div class="tlv-bytes">' + chips + '</div>'
+        + '<pre class="mono-box">'
+        + 'Time     : ' + frame.time_us + ' us (+' + frame.delta_us + ' us, raw ts=0x' + frame.ts_raw.toString(16).padStart(4, "0").toUpperCase() + ')\\n'
+        + 'FLAGS    : ' + esc(frame.flags_hex) + ' (0b' + bits + ') [' + esc(frame.flags.join(", ") || "none") + ']\\n'
+        + 'Payload  : [' + frame.length + ' B] ' + esc(frame.payload_hex || "(empty)") + '\\n'
+        + 'ASCII    : ' + esc(frame.payload_ascii || "(empty)") + '\\n'
+        + 'CRC-8    : ' + esc(frame.crc8_hex) + ' (SMBUS poly 0x07 verified)'
+        + '</pre>';
+    }}
+
+    function getFiltered() {{
+      const lane = fLane.value, slot = fSlot.value, mode = fMode.value, flag = fFlag.value;
+      const q = fSearch.value.trim().toLowerCase();
+      const qHex = q.replace(/\\s+/g, "");
+      return A.frames.filter((f) => {{
+        if (lane !== "all" && String(f.lane) !== lane) return false;
+        if (slot !== "all" && String(f.slot) !== slot) return false;
+        if (mode !== "all" && f.mode !== mode) return false;
+        if (flag !== "all" && !f.flags.includes(flag)) return false;
+        if (q) {{
+          const hexC = f.payload_hex.replace(/\\s+/g, "").toLowerCase();
+          if (!hexC.includes(qHex) && !f.payload_ascii.toLowerCase().includes(q)) return false;
+        }}
+        return true;
+      }});
+    }}
+
+    function renderAll() {{
+      const rows = getFiltered();
+      document.getElementById("filter-count").textContent = rows.length + " / " + A.frames.length + " frames";
+      tbody.innerHTML = "";
+      rows.forEach((f) => {{
+        const tr = document.createElement("tr");
+        tr.className = "frame-row" + (f.index === selectedIndex ? " selected" : "");
+        const badges = f.flags.map((fl) => '<span class="badge b-' + fl + '">' + fl + '</span>').join("");
+        tr.innerHTML = "<td>" + f.index + "</td><td>" + f.time_us + "</td><td>+" + f.delta_us + "</td><td>"
+          + esc(f.do_id_hex) + "</td><td>" + f.slot + "</td><td>" + f.lane + "</td><td>" + esc(f.mode)
+          + "</td><td>" + f.length + "</td><td>" + esc(f.payload_hex) + "</td><td>" + badges + "</td>";
+        tr.addEventListener("click", () => {{
+          selectedIndex = f.index;
+          renderAll();
+        }});
+        tbody.appendChild(tr);
+      }});
+
+      const sel = rows.find((f) => f.index === selectedIndex) || rows[0] || null;
+      if (sel) selectedIndex = sel.index;
+      renderInspector(sel);
+
+      // Draw SVG swimlane timeline
+      const zoom = Number(fZoom.value) || 1;
+      const W = Math.round(1080 * zoom);
+      const H = 185;
+      const padL = 74, padR = 24, innerW = W - padL - padR;
+      svg.setAttribute("width", String(W));
+      svg.setAttribute("height", String(H));
+      svg.innerHTML = "";
+
+      const startUs = A.summary.start_us;
+      const spanUs = Math.max(A.summary.duration_us, 1);
+      const xOf = (t) => padL + ((t - startUs) / spanUs) * innerW;
+
+      [0, 1].forEach((lane) => {{
+        const y = 34 + lane * 62;
+        svg.appendChild(svgEl("rect", {{ x: padL, y: y, width: innerW, height: 42, fill: "#131820", stroke: "#262d36", rx: 4 }}));
+        svg.appendChild(svgEl("text", {{ x: 12, y: y + 25, fill: "#c9d1d9", "font-size": 12 }}, "Lane " + lane));
+      }});
+
+      // Leadership segments
+      A.segments.forEach((seg) => {{
+        const y = 38 + seg.lane * 62;
+        const x0 = xOf(seg.start_us);
+        const x1 = Math.max(xOf(seg.end_us), x0 + 10);
+        const col = SLOT_COLORS[seg.slot % SLOT_COLORS.length];
+        svg.appendChild(svgEl("rect", {{ x: x0, y: y, width: x1 - x0, height: 34, fill: col, "fill-opacity": 0.22, stroke: col, "stroke-width": 1.2, rx: 4 }}));
+        svg.appendChild(svgEl("text", {{ x: x0 + 4, y: y + 13, fill: col, "font-size": 10 }}, "S" + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0")));
+      }});
+
+      // Individual frames
+      rows.forEach((f) => {{
+        const y = 58 + f.lane * 62;
+        const cx = xOf(f.time_us);
+        const col = f.flags.includes("errors") ? "#f85149" : f.flags.includes("lost") ? "#bc8cff" : SLOT_COLORS[f.slot % SLOT_COLORS.length];
+        const r = f.index === selectedIndex ? 7 : 5;
+        const circle = svgEl("circle", {{ cx: cx, cy: y, r: r, fill: col, stroke: f.index === selectedIndex ? "#ffffff" : "#0d1117", "stroke-width": f.index === selectedIndex ? 2 : 1, style: "cursor:pointer" }});
+        const tip = svgEl("title", {{}}, "#" + f.index + " @" + f.time_us + "us DO " + f.do_id_hex + " S" + f.slot + " [" + f.length + "B] " + f.flags.join(","));
+        circle.appendChild(tip);
+        circle.addEventListener("click", () => {{ selectedIndex = f.index; renderAll(); }});
+        svg.appendChild(circle);
+      }});
+
+      // Time axis ticks
+      const ticks = 6;
+      for (let i = 0; i <= ticks; i++) {{
+        const t = Math.round(startUs + (spanUs * i) / ticks);
+        const x = xOf(t);
+        svg.appendChild(svgEl("line", {{ x1: x, y1: 158, x2: x, y2: 164, stroke: "#8b949e" }}));
+        svg.appendChild(svgEl("text", {{ x: x, y: 177, fill: "#8b949e", "font-size": 10, "text-anchor": i === 0 ? "start" : i === ticks ? "end" : "middle" }}, t + " us"));
+      }}
+    }}
+
+    [fLane, fSlot, fMode, fFlag, fZoom].forEach((el) => el.addEventListener("input", renderAll));
+    fSearch.addEventListener("input", renderAll);
+    fReset.addEventListener("click", () => {{
+      fLane.value = fSlot.value = fMode.value = fFlag.value = "all";
+      fSearch.value = "";
+      fZoom.value = "1";
+      renderAll();
+    }});
+    renderAll();
+  }}
+
+  // ---- 4-Pin Logic Waveform & Learner Verdict
+  if ((DATA.waveform && DATA.waveform.samples.length) || DATA.verdict) {{
+    document.getElementById("sec-waveform").classList.remove("hidden");
+    const samples = DATA.waveform ? DATA.waveform.samples : [];
+    const step = DATA.waveform ? DATA.waveform.step : 1;
+    const wZoom = document.getElementById("w-zoom");
+    const wPan = document.getElementById("w-pan");
+    const wInfo = document.getElementById("w-info");
+    const wSvg = document.getElementById("wave-svg");
+    const roles = DATA.verdict ? DATA.verdict.roles : {{}};
+    const PIN_COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff"];
+
+    function drawWave() {{
+      wSvg.innerHTML = "";
+      if (!samples.length) {{
+        wSvg.appendChild(svgEl("text", {{ x: 16, y: 30, fill: "#8b949e", "font-size": 12 }}, "No waveform samples supplied."));
+        return;
+      }}
+      const winSize = Math.min(Number(wZoom.value) || 400, samples.length);
+      const maxStart = Math.max(samples.length - winSize, 0);
+      const startIdx = Math.round((Number(wPan.value) / 100) * maxStart);
+      const slice = samples.slice(startIdx, startIdx + winSize);
+      wInfo.textContent = "Cycles " + (startIdx * step) + " .. " + ((startIdx + slice.length - 1) * step) + " (step=" + step + " clk)";
+
+      const W = 1080, H = 215, padL = 110, padR = 20, innerW = W - padL - padR;
+      wSvg.setAttribute("width", String(W));
+      wSvg.setAttribute("height", String(H));
+
+      for (let pin = 0; pin < 4; pin++) {{
+        const yHi = 24 + pin * 46;
+        const yLo = yHi + 26;
+        const role = roles["ui" + pin] || "";
+        const lbl = "ui" + pin + (role ? " [" + role + "]" : "");
+        wSvg.appendChild(svgEl("text", {{ x: 10, y: yHi + 17, fill: PIN_COLORS[pin], "font-size": 12 }}, lbl));
+        wSvg.appendChild(svgEl("line", {{ x1: padL, y1: yLo + 4, x2: padL + innerW, y2: yLo + 4, stroke: "#1f2630" }}));
+
+        const pts = [];
+        const dx = innerW / Math.max(slice.length, 1);
+        for (let i = 0; i < slice.length; i++) {{
+          const bit = (slice[i] >> pin) & 1;
+          const x = padL + i * dx;
+          const y = bit ? yHi : yLo;
+          if (i > 0) {{
+            const prevBit = (slice[i - 1] >> pin) & 1;
+            if (prevBit !== bit) pts.push(x.toFixed(1) + "," + (prevBit ? yHi : yLo));
+          }}
+          pts.push(x.toFixed(1) + "," + y);
+        }}
+        if (slice.length) {{
+          const lastBit = (slice[slice.length - 1] >> pin) & 1;
+          pts.push((padL + innerW).toFixed(1) + "," + (lastBit ? yHi : yLo));
+        }}
+        wSvg.appendChild(svgEl("polyline", {{ points: pts.join(" "), fill: "none", stroke: PIN_COLORS[pin], "stroke-width": 1.7 }}));
+      }}
+    }}
+
+    [wZoom, wPan].forEach((el) => el.addEventListener("input", drawWave));
+    drawWave();
+
+    if (DATA.verdict) {{
+      const V = DATA.verdict;
+      const fsm = V.transitions.map((t) => t.to + "@" + t.cycle).join(" -> ");
+      document.getElementById("verdict-box").innerHTML =
+        '<pre class="mono-box">'
+        + 'Verdict     : ' + (V.credible ? "CREDIBLE" : (V.done ? "NOT CREDIBLE" : "INCOMPLETE")) + ' (' + V.cycles_taken + ' clocks)\\n'
+        + 'Mode / Code : ' + esc(V.mode) + ' / ' + esc(V.code) + '   Busiest: ' + esc(V.busiest_pin) + '   Partner: ' + esc(V.partner_pin) + '\\n'
+        + 'Timing      : unit_d/unit_n = ' + V.unit_d + '/' + V.unit_n + (V.symbol_clocks ? ' (' + V.symbol_clocks + ' clk/sym, ' + V.symbol_rate_hz + ' sym/s)' : '') + '\\n'
+        + 'Pairs       : diff=[' + esc(V.diff_pairs.join(", ") || "none") + ']  same=[' + esc(V.same_pairs.join(", ") || "none") + ']\\n'
+        + 'FSM Trace   : IDLE' + (fsm ? ' -> ' + esc(fsm) : '') + '\\n'
+        + (V.suggested_rule_spec ? 'Rule Spec   : ' + esc(V.suggested_rule_spec) + '\\nRule Words  : ' + esc((V.suggested_rule_words || []).join(" ")) : 'Rule Spec   : (not representable as a single dictionary rule)')
+        + '</pre>';
+    }}
+  }}
+
+  // ---- CRC Hunter
+  if (DATA.crc) {{
+    document.getElementById("sec-crc").classList.remove("hidden");
+    const C = DATA.crc;
+    const rows = C.surviving.map((h) =>
+      "<tr><td>" + h.index + "</td><td>" + esc(h.key) + "</td><td>" + esc(h.label) + "</td><td>" + esc(h.poly)
+      + "</td><td>" + (h.starts_with_ones ? "ones" : "zeros") + "</td><td>" + (h.inverted ? "inverted" : "as-is") + "</td></tr>"
+    ).join("");
+    document.getElementById("crc-box").innerHTML =
+      '<div style="font-family:var(--mono);font-size:0.85rem;margin-bottom:8px;">Frames judged: ' + C.frames_judged
+      + ' | Alive mask: ' + esc(C.alive_mask) + ' | Unique: ' + (C.unique ? "YES" : "NO")
+      + (C.best ? ' | Best: <strong>' + esc(C.best.key) + '</strong>' : '') + '</div>'
+      + '<table><thead><tr><th>#</th><th>Rule Key</th><th>CRC</th><th>Poly</th><th>Init</th><th>Sent</th></tr></thead><tbody>'
+      + (rows || '<tr><td colspan="6">No surviving hypotheses</td></tr>') + '</tbody></table>';
+  }}
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+# ------------------------------------------------------------------ Interactive REPL
+class InteractiveSession:
+    """Interactive command-line session for exploring DO captures and protocol learning."""
+
+    def __init__(self, *, clk_hz: int = DEFAULT_CLK_HZ, out: TextIO | None = None):
+        self.clk_hz = clk_hz
+        self.out = out if out is not None else sys.stdout
+        self.rules_map: dict[int, Rule] = {}
+        self.decoded: DecodeResult | None = None
+        self.analysis: TimelineAnalysis | None = None
+        self.filtered: TimelineAnalysis | None = None
+        self.waveform: list[int] | None = None
+        self.verdict: LearnVerdict | None = None
+        self.crc_result: CrcHuntResult | None = None
+
+    def _emit(self, text: str) -> None:
+        print(text, file=self.out)
+
+    def execute(self, line: str) -> bool:
+        """Execute one interactive command; return False to quit."""
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            return True
+        try:
+            parts = shlex.split(stripped)
+        except ValueError as exc:
+            self._emit(f"error: {exc}")
+            return True
+        cmd, args = parts[0].lower(), parts[1:]
+
+        if cmd in ("quit", "exit", "q"):
+            return False
+
+        if cmd in ("help", "?"):
+            self._emit(
+                "Commands:\n"
+                "  demo [race|uart|spi|manchester|rs485|redundant|usb]   load demo capture or signal\n"
+                "  load <path> [auto|bin|hex|json]                       load DO capture file\n"
+                "  rule <slot=... ...>                                   add a toolchain/rules.py slot annotation\n"
+                "  summary                                               show current DO analysis summary\n"
+                "  timeline [width]                                      render ASCII DO timeline\n"
+                "  frame <idx>                                           dissect a single DO frame's TLV bytes\n"
+                "  filter [lane=N slot=N mode=M flag=F text=S | clear]   filter active DO frames\n"
+                "  learn <uart|spi|manchester|rs485|redundant|usb> [u]   run Learner on demo waveform\n"
+                "  wave [start] [step] [width]                           render ASCII 4-pin waveform\n"
+                "  html <output.html>                                    write self-contained HTML report\n"
+                "  json <output.json>                                    write JSON telemetry summary\n"
+                "  quit                                                  exit interactive mode"
+            )
+            return True
+
+        try:
+            if cmd == "demo":
+                what = args[0].lower() if args else "race"
+                if what == "race":
+                    raw, rmap = synthesize_demo_capture()
+                    self.rules_map.update(rmap)
+                    self.decoded = decode_do_stream(raw)
+                    self.analysis = analyze_frames(self.decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
+                    self.filtered = self.analysis
+                    self.waveform, rest = synthesize_demo_waveform("spi", unit=16)
+                    self.verdict = analyze_waveform(self.waveform, rest=rest, clk_hz=self.clk_hz)
+                    self._emit(f"Loaded demo race ({len(self.analysis.records)} frames) + SPI learning waveform.")
+                else:
+                    unit = int(args[1]) if len(args) > 1 else 16
+                    self.waveform, rest = synthesize_demo_waveform(what, unit=unit)
+                    self.verdict = analyze_waveform(self.waveform, rest=rest, clk_hz=self.clk_hz)
+                    self._emit(render_ascii_verdict(self.verdict, clk_hz=self.clk_hz))
+                return True
+
+            if cmd == "load":
+                if not args:
+                    self._emit("usage: load <path> [auto|bin|hex|json]")
+                    return True
+                fmt = args[1] if len(args) > 1 else "auto"
+                self.decoded = load_capture(args[0], fmt=fmt)
+                self.analysis = analyze_frames(self.decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
+                self.filtered = self.analysis
+                self._emit(
+                    f"Loaded {len(self.analysis.records)} frame(s) from {args[0]} "
+                    f"({self.analysis.skipped} skipped B, {self.analysis.damaged} damaged)."
+                )
+                return True
+
+            if cmd == "rule":
+                if not args:
+                    self._emit("usage: rule slot=0 rate=115200 pins=data do=0x10")
+                    return True
+                slot, rule = parse_rule_spec(" ".join(args))
+                self.rules_map[slot] = rule
+                if self.decoded is not None:
+                    self.analysis = analyze_frames(self.decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
+                    self.filtered = self.analysis
+                self._emit(f"Registered slot {slot}: {describe_rule(rule, clk_hz=self.clk_hz)}")
+                return True
+
+            if cmd == "summary":
+                target = self.filtered or self.analysis
+                if target is None:
+                    self._emit("No capture loaded. Use 'load <path>' or 'demo'.")
+                else:
+                    self._emit(render_ascii_timeline(target, show_payload=False))
+                return True
+
+            if cmd == "timeline":
+                target = self.filtered or self.analysis
+                if target is None:
+                    self._emit("No capture loaded. Use 'load <path>' or 'demo'.")
+                else:
+                    w = int(args[0]) if args else 96
+                    self._emit(render_ascii_timeline(target, width=w))
+                return True
+
+            if cmd == "frame":
+                target = self.filtered or self.analysis
+                if target is None or not args:
+                    self._emit("usage: frame <index>")
+                    return True
+                idx = int(args[0])
+                if not 0 <= idx < len(target.records):
+                    self._emit(f"error: frame index {idx} out of range 0..{len(target.records) - 1}")
+                    return True
+                self._emit(render_ascii_frame_detail(target.records[idx]))
+                return True
+
+            if cmd == "filter":
+                if self.analysis is None:
+                    self._emit("No capture loaded.")
+                    return True
+                if not args or args[0].lower() == "clear":
+                    self.filtered = self.analysis
+                    self._emit(f"Filter cleared ({len(self.filtered.records)} frames).")
+                    return True
+                kwargs: dict[str, Any] = {}
+                for token in args:
+                    k, sep, v = token.partition("=")
+                    if not sep:
+                        raise ValueError(f"expected key=value, got '{token}'")
+                    k = k.lower()
+                    if k in ("lane", "slot", "do_id", "min_us", "max_us"):
+                        kwargs[k] = int(v, 0)
+                    elif k == "do":
+                        kwargs["do_id"] = int(v, 0)
+                    elif k in ("mode", "flag"):
+                        kwargs[k] = v.lower()
+                    elif k in ("text", "payload"):
+                        kwargs["payload_contains"] = v
+                    else:
+                        raise ValueError(f"unknown filter key '{k}'")
+                self.filtered = self.analysis.filter(**kwargs)
+                self._emit(f"Filter matched {len(self.filtered.records)} / {len(self.analysis.records)} frame(s).")
+                return True
+
+            if cmd == "learn":
+                kind = args[0] if args else "uart"
+                unit = int(args[1]) if len(args) > 1 else 16
+                self.waveform, rest = synthesize_demo_waveform(kind, unit=unit)
+                self.verdict = analyze_waveform(self.waveform, rest=rest, clk_hz=self.clk_hz)
+                self._emit(render_ascii_verdict(self.verdict, clk_hz=self.clk_hz))
+                return True
+
+            if cmd == "wave":
+                if not self.waveform:
+                    self._emit("No waveform loaded. Use 'learn <kind>' or 'demo'.")
+                    return True
+                start = int(args[0]) if len(args) > 0 else 0
+                step = int(args[1]) if len(args) > 1 else 2
+                width = int(args[2]) if len(args) > 2 else 72
+                self._emit(render_ascii_waveform(self.waveform, verdict=self.verdict, width=width, start_cycle=start, step=step))
+                return True
+
+            if cmd == "html":
+                if not args:
+                    self._emit("usage: html <output.html>")
+                    return True
+                doc = render_html_report(
+                    self.filtered or self.analysis,
+                    waveform=self.waveform,
+                    verdict=self.verdict,
+                    crc_result=self.crc_result,
+                    clk_hz=self.clk_hz,
+                )
+                with open(args[0], "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(doc)
+                self._emit(f"Wrote self-contained HTML report to {args[0]} ({len(doc)} bytes).")
+                return True
+
+            if cmd == "json":
+                if not args:
+                    self._emit("usage: json <output.json>")
+                    return True
+                payload = {
+                    "analysis": (self.filtered or self.analysis).to_dict() if (self.filtered or self.analysis) else None,
+                    "verdict": self.verdict.to_dict() if self.verdict else None,
+                    "crc": self.crc_result.to_dict() if self.crc_result else None,
+                }
+                with open(args[0], "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(payload, fh, indent=2)
+                self._emit(f"Wrote JSON telemetry to {args[0]}.")
+                return True
+
+            self._emit(f"Unknown command '{cmd}'. Type 'help' for commands.")
+        except (ValueError, OSError) as exc:
+            self._emit(f"error: {exc}")
+        return True
+
+    def run(self, inp: TextIO | None = None) -> int:
+        stream = inp if inp is not None else sys.stdin
+        is_tty = hasattr(stream, "isatty") and stream.isatty()
+        if is_tty:
+            self._emit("Protocol & DO-Frame Visualizer REPL (type 'help' for commands, 'quit' to exit)")
+        while True:
+            if is_tty:
+                self.out.write("proto-viz> ")
+                self.out.flush()
+            line = stream.readline()
+            if not line:
+                break
+            if not self.execute(line):
+                break
+        return 0
+
+
+# ------------------------------------------------------------------ CLI
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="protocol_visualizer",
+        description="Interactive protocol-learning and binary DO-frame waveform analyzer",
+    )
+    ap.add_argument("--clk", type=int, default=DEFAULT_CLK_HZ, help="core clock frequency in Hz (default %(default)s)")
+    sub = ap.add_subparsers(dest="command")
+
+    p_an = sub.add_parser("analyze", help="decode binary/hex/JSONL DO frames and render ASCII/HTML timelines")
+    p_an.add_argument("source", nargs="?", default="-", help="capture file or '-' for stdin")
+    p_an.add_argument("--format", choices=("auto", "bin", "hex", "json"), default="auto", help="input format")
+    p_an.add_argument("--rule", action="append", default=[], help="toolchain/rules.py slot spec (repeatable)")
+    p_an.add_argument("--lane", type=int, choices=(0, 1), default=None, help="filter to a single lane")
+    p_an.add_argument("--slot", type=int, default=None, help="filter to a single slot (0..7)")
+    p_an.add_argument("--mode", choices=DO_MODES, default=None, help="filter by redundancy mode")
+    p_an.add_argument("--flag", choices=FLAG_NAMES, default=None, help="filter to frames having a flag")
+    p_an.add_argument("--width", type=int, default=96, help="ASCII output width")
+    p_an.add_argument("--frame", type=int, default=None, help="also print detailed TLV dissection of frame N")
+    p_an.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
+    p_an.add_argument("--json-out", metavar="PATH", help="write JSON telemetry summary")
+    p_an.add_argument("--title", default="DO-Frame Protocol Timeline", help="HTML report title")
+
+    p_ln = sub.add_parser("learn", help="run the hardware Learner on a 4-pin waveform and visualize it")
+    p_ln.add_argument("source", nargs="?", help="JSON/CSV/text file of 4-bit ui[3:0] samples")
+    p_ln.add_argument("--demo", choices=("uart", "spi", "manchester", "rs485", "redundant", "usb", "silent"), help="synthesize a demo waveform")
+    p_ln.add_argument("--unit", type=int, default=16, help="clocks per symbol for --demo (default %(default)s)")
+    p_ln.add_argument("--seed", type=int, default=7, help="RNG seed for --demo")
+    p_ln.add_argument("--mask", type=int, default=0, help="4-bit learner pin mask (0=all four)")
+    p_ln.add_argument("--step", type=int, default=2, help="clocks per ASCII waveform column")
+    p_ln.add_argument("--width", type=int, default=72, help="ASCII waveform columns")
+    p_ln.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
+    p_ln.add_argument("--title", default="Protocol Learner Waveform Analysis", help="HTML report title")
+
+    p_dm = sub.add_parser("demo", help="run a self-contained multi-protocol race + waveform demo")
+    p_dm.add_argument("--signal", choices=("uart", "spi", "manchester", "rs485", "redundant", "usb"), default="spi")
+    p_dm.add_argument("--unit", type=int, default=16, help="clocks per symbol for demo waveform")
+    p_dm.add_argument("--width", type=int, default=96, help="ASCII output width")
+    p_dm.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
+    p_dm.add_argument("--title", default="Protocol ASIC Demo Analysis", help="HTML report title")
+
+    sub.add_parser("interactive", help="start the interactive protocol analyzer REPL")
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.command is None:
+        ap.print_help()
+        return 2
+
+    try:
+        if args.command == "interactive":
+            return InteractiveSession(clk_hz=args.clk).run()
+
+        if args.command == "analyze":
+            rmap = parse_rule_specs(args.rule)
+            decoded = load_capture(args.source, fmt=args.format)
+            analysis = analyze_frames(decoded, rules_map=rmap, clk_hz=args.clk)
+            if any(v is not None for v in (args.lane, args.slot, args.mode, args.flag)):
+                analysis = analysis.filter(lane=args.lane, slot=args.slot, mode=args.mode, flag=args.flag)
+            print(render_ascii_timeline(analysis, width=args.width))
+            if args.frame is not None:
+                if not 0 <= args.frame < len(analysis.records):
+                    raise ValueError(f"frame index {args.frame} out of range")
+                print()
+                print(render_ascii_frame_detail(analysis.records[args.frame]))
+            if args.html:
+                doc = render_html_report(analysis, title=args.title, clk_hz=args.clk)
+                with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(doc)
+            if args.json_out:
+                with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(analysis.to_dict(), fh, indent=2)
+            return 0
+
+        if args.command == "learn":
+            if args.demo:
+                samples, rest = synthesize_demo_waveform(args.demo, unit=args.unit, seed=args.seed)
+            elif args.source:
+                samples = load_waveform_samples(args.source)
+                rest = None
+            else:
+                raise ValueError("specify a sample file or --demo <kind>")
+            verdict = analyze_waveform(samples, rest=rest, pin_mask=args.mask, clk_hz=args.clk)
+            print(render_ascii_verdict(verdict, clk_hz=args.clk))
+            print()
+            print(render_ascii_waveform(samples, verdict=verdict, width=args.width, step=args.step))
+            if args.html:
+                doc = render_html_report(waveform=samples, verdict=verdict, title=args.title, clk_hz=args.clk)
+                with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(doc)
+            return 0
+
+        if args.command == "demo":
+            raw, rmap = synthesize_demo_capture()
+            decoded = decode_do_stream(raw)
+            analysis = analyze_frames(decoded, rules_map=rmap, clk_hz=args.clk)
+            samples, rest = synthesize_demo_waveform(args.signal, unit=args.unit)
+            verdict = analyze_waveform(samples, rest=rest, clk_hz=args.clk)
+            print(render_ascii_timeline(analysis, width=args.width))
+            print()
+            print(render_ascii_verdict(verdict, clk_hz=args.clk))
+            print()
+            print(render_ascii_waveform(samples, verdict=verdict, width=min(args.width, 76), step=2))
+            if args.html:
+                doc = render_html_report(analysis, waveform=samples, verdict=verdict, title=args.title, clk_hz=args.clk)
+                with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(doc)
+            return 0
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

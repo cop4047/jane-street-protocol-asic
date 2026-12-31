@@ -2365,6 +2365,13 @@ def render_html_report(
     wave_points, wave_step = _downsample_waveform_for_html(waveform or [], max_wave_samples)
 
     effective_rules = rules if rules is not None else (analysis.rules_map if analysis is not None else {})
+    if rules is None and not effective_rules and verdict is not None and verdict.suggested_rule is not None:
+        s_slot = 7
+        if verdict.suggested_rule_spec:
+            m_slot = re.search(r"\bslot=(\d+)\b", verdict.suggested_rule_spec)
+            if m_slot:
+                s_slot = int(m_slot.group(1))
+        effective_rules = {s_slot: verdict.suggested_rule}
     rules_payload: list[dict[str, Any]] = []
     for slot_idx, rule_obj in sorted(effective_rules.items()):
         entry = decode_rule_words(rule_obj.words(), clk_hz=clk_hz)
@@ -3189,7 +3196,12 @@ pre.mono-box {{
       const rect = wSvg.getBoundingClientRect();
       const padL = 110, padR = 20, W = 1080, innerW = W - padL - padR;
       const sx = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * W;
-      if (sx < padL || sx > padL + innerW) return;
+      if (sx < padL || sx > padL + innerW) {{
+        if (wCursor) wCursor.textContent = "";
+        const hl = document.getElementById("w-hover-line");
+        if (hl) hl.setAttribute("visibility", "hidden");
+        return;
+      }}
       const pos = Math.min(Math.max(Math.floor(((sx - padL) / innerW) * curSlice.length), 0), curSlice.length - 1);
       const val = curSlice[pos] & 0xF;
       const cyc = (curStartIdx + pos) * step;
@@ -3343,7 +3355,7 @@ class InteractiveSession:
                 fmt = args[1] if len(args) > 1 else "auto"
                 bit_clocks = int(args[2]) if len(args) > 2 else 20
                 bit_index = int(args[3]) if len(args) > 3 and args[3].lower() != "auto" else None
-                signal_name = args[4] if len(args) > 4 else None
+                signal_name = args[4] if len(args) > 4 and args[4].lower() != "auto" else None
                 raw_clk = args[5] if len(args) > 5 else "auto"
                 clock_name = None if raw_clk.lower() == "none" else raw_clk
                 sample_period = int(args[6]) if len(args) > 6 else None
@@ -3628,6 +3640,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ln.add_argument("--step", type=int, default=2, help="clocks per ASCII waveform column")
     p_ln.add_argument("--width", type=int, default=72, help="ASCII waveform columns")
     p_ln.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
+    p_ln.add_argument("--json-out", metavar="PATH", help="write JSON learner verdict summary")
     p_ln.add_argument("--title", default="Protocol Learner Waveform Analysis", help="HTML report title")
 
     p_crc = sub.add_parser("crc", help="run the 16-hypothesis hardware CrcHunter on decoded frames")
@@ -3649,6 +3662,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dm.add_argument("--unit", type=int, default=16, help="clocks per symbol for demo waveform")
     p_dm.add_argument("--width", type=int, default=96, help="ASCII output width")
     p_dm.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
+    p_dm.add_argument("--json-out", metavar="PATH", help="write JSON demo telemetry summary")
     p_dm.add_argument("--title", default="Protocol ASIC Demo Analysis", help="HTML report title")
 
     sub.add_parser("interactive", help="start the interactive protocol analyzer REPL")
@@ -3663,6 +3677,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
+        if args.clk <= 0:
+            raise ValueError("--clk must be positive")
         if args.command == "interactive":
             return InteractiveSession(clk_hz=args.clk).run()
 
@@ -3736,6 +3752,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 doc = render_html_report(waveform=samples, verdict=verdict, title=args.title, clk_hz=args.clk)
                 with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(doc)
+            if args.json_out:
+                with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(verdict.to_dict(), fh, indent=2)
             return 0
 
         if args.command == "crc":
@@ -3769,6 +3788,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             if len(args.words) != 4:
                 raise ValueError(f"expected 4 16-bit rule words (or pass --bytes), got {len(args.words)}")
+            if args.slot is not None and not 0 <= args.slot <= 7:
+                raise ValueError(f"slot {args.slot} out of range 0..7")
             words = [int(w, 16) if not w.lower().startswith("0x") else int(w, 0) for w in args.words]
             entry = decode_rule_words(words, clk_hz=args.clk)
             print(render_ascii_rule_words(entry, slot=args.slot, clk_hz=args.clk))
@@ -3793,6 +3814,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 doc = render_html_report(analysis, waveform=samples, verdict=verdict, title=args.title, clk_hz=args.clk)
                 with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(doc)
+            if args.json_out:
+                rules_list = [
+                    {**decode_rule_words(rule_obj.words(), clk_hz=args.clk).to_dict(), "slot": slot_idx}
+                    for slot_idx, rule_obj in sorted(rmap.items())
+                ]
+                with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump({"analysis": analysis.to_dict(), "verdict": verdict.to_dict(), "rules": rules_list}, fh, indent=2)
             return 0
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)

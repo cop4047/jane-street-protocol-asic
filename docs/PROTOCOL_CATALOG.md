@@ -20,7 +20,7 @@ All instruction counts below are verified directly with `toolchain/asm.py`, and 
 | CRC engine (hardware) | Per-thread 32-bit programmable right-shifting LFSR (`polyl`/`polyh`, `crcl`/`crch`) |
 | Autonomous signal units | 4-pin `ui[3:0]` protocol learner, 16-hypothesis CRC hunter, 8-slot 64-bit rule dictionary, 2-lane race engine, `uo[6]` DO-frame UART, 16-word thread-to-thread bridge |
 
-> **Pin reservation:** `ui[5:7]` and `uo[7]` belong to the host SPI link. The remaining 20 pins (`ui[4:0]`, `uo[6:0]`, `uio[7:0]`) are available to protocol programs. During an active race, `uo[6]` is driven by the DO-frame UART; during a bridged race (`RACE_ON | RACE_BRIDGE`), `uo[3:0]` are routed by role from thread 1's active rule slot.
+> **Pin reservation:** `ui[7:5]` and `uo[7]` belong to the host SPI link. The remaining 20 pins (`ui[4:0]`, `uo[6:0]`, `uio[7:0]`) are available to protocol programs. During an active race, `uo[6]` is driven by the DO-frame UART; during a bridged race (`RACE_ON | RACE_BRIDGE`), `uo[3:0]` are routed by role from thread 1's active rule slot.
 
 ---
 
@@ -272,7 +272,7 @@ python3 tools/protocol_visualizer.py learn logic_la.vcd --signal mosi,sck,cs,- -
 python3 tools/protocol_visualizer.py learn edge_only.vcd --signal ui_in --clock "" --sample-period 10 --html learned.html
 
 # Synthesize and learn built-in signals (uart, spi, manchester, rs485, redundant, usb, silent)
-python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi_learn.html
+python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi_learn.html --json-out spi_verdict.json
 
 # Run the 16-hypothesis hardware CRC hunter on hex or bitstring frames
 python3 tools/protocol_visualizer.py crc --hex b1d65dd1 4e29a3d9 f0aa555a 35cc96db --html crc.html
@@ -282,7 +282,7 @@ python3 tools/protocol_visualizer.py rule-decode 0c35 1006 8002 0000 --slot 0
 python3 tools/protocol_visualizer.py rule-decode --bytes 00 35 0c 06 10 02 80 00 00
 
 # Full end-to-end demo (multi-protocol DO race + SPI learner waveform)
-python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
+python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html --json-out demo_summary.json
 ```
 
 ### Interactive Exploration REPL

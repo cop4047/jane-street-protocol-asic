@@ -1445,3 +1445,76 @@ def test_decode_rule_bytes_cli_repl_and_filter_bounds(tmp_path, capsys):
     assert 'id="w-first-edge"' in doc and 'id="w-reset"' in doc and 'id="w-cursor"' in doc
 
 
+def test_won_and_lost_lead_same_frame_and_cli_json_and_guards(tmp_path, capsys):
+    # A single frame carrying both WON and LOST_LEAD closes its own 1-frame leadership segment immediately
+    f_one = DataObject(0x10, 0, WON | LOST_LEAD, 100, b"ONE", time=100)
+    f_two = DataObject(0x10, 0, 0, 200, b"TWO", time=200)
+    an = pv.analyze_frames([f_one, f_two])
+    assert len(an.segments) == 2
+    assert an.segments[0].won_explicit is True and an.segments[0].lost_explicit is True and an.segments[0].frame_count == 1
+    assert an.segments[1].won_explicit is False and an.segments[1].lost_explicit is False and an.segments[1].frame_count == 1
+
+    # CLI guards: --clk <= 0 and rule-decode --slot out of 0..7
+    assert pv.main(["--clk", "0", "demo"]) == 1
+    assert "positive" in capsys.readouterr().err
+    assert pv.main(["rule-decode", "0c35", "1006", "8002", "0000", "--slot", "8"]) == 1
+    assert "out of range" in capsys.readouterr().err
+
+    # CLI learn --json-out + --html populates suggested rule slot 7 in HTML Rule Dictionary panel
+    learn_html = tmp_path / "learn_sug.html"
+    learn_json = tmp_path / "learn_sug.json"
+    assert pv.main(["learn", "--demo", "spi", "--unit", "16", "--html", str(learn_html), "--json-out", str(learn_json)]) == 0
+    capsys.readouterr()
+    verdict_json = json.loads(learn_json.read_text(encoding="utf-8"))
+    assert verdict_json["credible"] is True and verdict_json["mode"] == "clocked"
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', learn_html.read_text(encoding="utf-8"), re.S)
+    assert m is not None
+    embedded_learn = json.loads(m.group(1))
+    assert len(embedded_learn["rules"]) == 1 and embedded_learn["rules"][0]["slot"] == 7
+
+    # CLI demo --json-out exports analysis, verdict, and rules
+    demo_json = tmp_path / "demo_out.json"
+    assert pv.main(["demo", "--signal", "uart", "--unit", "16", "--json-out", str(demo_json)]) == 0
+    capsys.readouterr()
+    demo_data = json.loads(demo_json.read_text(encoding="utf-8"))
+    assert demo_data["analysis"]["summary"]["frame_count"] == 10
+    assert demo_data["verdict"]["mode"] == "single"
+    assert [r["slot"] for r in demo_data["rules"]] == [0, 1, 2]
+
+
+def test_repl_load_vcd_auto_signal_and_aliased_vcd_ids(tmp_path):
+    # Aliased VCD variable IDs across scopes (tb.uo_out and tb.dut.uo_out share id '"')
+    raw_do = make_frame(b"ALIAS", do_id=0x51, slot=0, flags=WON, ts=33)
+    uo_trace = pv.encode_do_uart_waveform(raw_do, bit_clocks=4, idle_before=4, idle_after=4, bit_index=6)
+    lines = [
+        "$timescale 1ns $end",
+        "$scope module tb $end",
+        '$var wire 8 " uo_out [7:0] $end',
+        "$scope module dut $end",
+        '$var wire 8 " uo_out [7:0] $end',
+        "$upscope $end",
+        "$upscope $end",
+        "$enddefinitions $end",
+        "#0",
+        "$dumpvars",
+        f'b{uo_trace[0]:08b} "',
+        "$end",
+    ]
+    prev = uo_trace[0]
+    for cyc, val in enumerate(uo_trace[1:], 1):
+        if val != prev:
+            lines.extend([f"#{cyc * 5}", f'b{val:08b} "'])
+            prev = val
+    lines.append(f"#{len(uo_trace) * 5}")
+    vcd_path = tmp_path / "aliased.vcd"
+    vcd_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # REPL load using 'auto' placeholder for signal so clock=none and sample_period=5 can be passed
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    assert session.run(io.StringIO(f"load {vcd_path} vcd 4 auto auto none 5\nquit\n")) == 0
+    assert "Loaded 1 frame(s)" in out_buf.getvalue()
+    assert session.analysis is not None and session.analysis.records[0].obj.payload == b"ALIAS"
+
+
+

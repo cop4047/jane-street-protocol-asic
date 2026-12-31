@@ -1813,6 +1813,202 @@ def test_filter_inverted_time_window_and_html_exact_pan_controls():
     assert "scrollIntoView" in doc
 
 
+def test_render_ascii_frame_detail_empty_and_single_byte_ranges():
+    f_empty = DataObject(0x10, 0, WON, 100, b"", time=100)
+    f_one = DataObject(0x10, 0, 0, 200, b"\xAB", time=200)
+    f_three = DataObject(0x10, 0, 0, 300, b"XYZ", time=300)
+    an = pv.analyze_frames([f_empty, f_one, f_three])
+
+    d0 = pv.render_ascii_frame_detail(an.records[0])
+    assert "[8..7]" not in d0
+    assert "[--]" in d0 and "(empty)" in d0 and "OK" in d0
+
+    d1 = pv.render_ascii_frame_detail(an.records[1])
+    assert "[8..8]" not in d1
+    assert "  [8]    VALUE  : ab" in d1 and "OK" in d1
+
+    d2 = pv.render_ascii_frame_detail(an.records[2])
+    assert "  [8..10] VALUE  : 58 59 5a" in d2
+
+
+def test_stream_reassembly_latency_stats_ascii_html_and_repl(tmp_path, capsys):
+    raw, rmap = pv.synthesize_demo_capture()
+    an = pv.analyze_frames(pv.decode_do_stream(raw), rules_map=rmap)
+
+    assert len(an.streams) == 3
+    s0, s1, s2 = an.streams
+    assert (s0.slot, s0.do_id, s0.frame_count) == (0, 0x10, 4)
+    assert s0.payload == b"HELLO UART-01!OK:42BYE"
+    assert s0.min_delta_us == 420 and s0.max_delta_us == 470 and s0.errors == 1
+    assert (s1.slot, s1.do_id, s1.frame_count, s1.drops) == (1, 0x21, 4, 1)
+    assert s1.payload.startswith(b"\xDE\xAD\xBE\xEF") and s1.payload.endswith(b"\x99\xAA")
+    assert (s2.slot, s2.do_id, s2.payload) == (2, 0x32, b"MANCH#1MANCH#2")
+    assert s2.min_delta_us == 530 and s2.avg_delta_us == 530.0 and s2.max_delta_us == 530
+
+    # Serialized JSON includes reassembled streams
+    d = an.to_dict()
+    assert len(d["streams"]) == 3
+    assert d["streams"][0]["payload_ascii"] == "HELLO UART-01!OK:42BYE"
+
+    # ASCII streams renderer + CLI --streams + REPL streams
+    st_txt = pv.render_ascii_streams(an)
+    assert "REASSEMBLED DO PAYLOAD STREAMS" in st_txt
+    assert "HELLO UART-01!OK:42BYE" in st_txt
+    assert "MANCH#1MANCH#2" in st_txt
+
+    cap_path = tmp_path / "demo_streams.bin"
+    cap_path.write_bytes(raw)
+    assert pv.main(["analyze", str(cap_path), "--streams"]) == 0
+    cli_out = capsys.readouterr().out
+    assert "REASSEMBLED DO PAYLOAD STREAMS" in cli_out and "HELLO UART-01!OK:42BYE" in cli_out
+
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    assert session.run(io.StringIO("demo race\nstreams\nquit\n")) == 0
+    assert "HELLO UART-01!OK:42BYE" in out_buf.getvalue()
+
+    # HTML includes streams table, CSV export, Prev/Next edge controls, suggested learned slot 7, and zero external URLs
+    samples, rest = pv.synthesize_demo_waveform("spi", unit=16)
+    verdict = pv.analyze_waveform(samples, rest=rest)
+    doc = pv.render_html_report(an, waveform=samples, verdict=verdict)
+    assert 'id="f-export-csv"' in doc
+    assert 'id="stream-tbody"' in doc
+    assert 'id="w-prev-edge"' in doc and 'id="w-next-edge"' in doc
+    urls = set(re.findall(r"https?://[^\s'\"<>]+", doc))
+    assert urls <= {"http://www.w3.org/2000/svg"}
+
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', doc, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert len(embedded["analysis"]["streams"]) == 3
+    assert [r["slot"] for r in embedded["rules"]] == [0, 1, 2, 7]
+    assert embedded["rules"][-1].get("suggested") is True
+
+
+def test_vcd_inspect_bit_selected_clock_spaced_range_and_vcd_export_roundtrip(tmp_path, capsys):
+    # 1) Spaced VCD range [7 : 0] + bit-selected clock ctrl[1]
+    vcd_spaced_clk = (
+        "$timescale 10 ns $end\n"
+        "$scope module top $end\n"
+        "$var wire 4 ! ctrl [3 : 0] $end\n"
+        '$var wire 8 " data [7 : 0] $end\n'
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "#0\n$dumpvars\nb0000 !\nb00000000 \"\n$end\n"
+        "#10\nb0010 !\nb00010001 \"\n"
+        "#20\nb0000 !\n"
+        "#30\nb0010 !\nb00100010 \"\n"
+        "#40\nb0000 !\n"
+    )
+    info = pv.inspect_vcd_header(vcd_spaced_clk)
+    assert info.timescale == "10 ns"
+    assert info.start_time == 0 and info.end_time == 40 and info.timestamp_count == 5
+    assert [(s.full_name, s.width, s.msb, s.lsb) for s in info.signals] == [
+        ("top.ctrl", 4, 3, 0),
+        ("top.data", 8, 7, 0),
+    ]
+    assert pv.parse_vcd_waveform(vcd_spaced_clk, signal="data", clock="ctrl[1]", mask=0xFF) == [0x11, 0x22]
+    with pytest.raises(ValueError, match="must be 1 bit wide"):
+        pv.parse_vcd_waveform(vcd_spaced_clk, signal="data", clock="ctrl", mask=0xFF)
+
+    # CLI vcd-info + JSON export
+    vcd_path = tmp_path / "spaced.vcd"
+    vcd_path.write_text(vcd_spaced_clk, encoding="utf-8")
+    info_json = tmp_path / "vcd_info.json"
+    assert pv.main(["vcd-info", str(vcd_path), "--json-out", str(info_json)]) == 0
+    cli_out = capsys.readouterr().out
+    assert "VCD SIGNAL INVENTORY" in cli_out and "top.ctrl" in cli_out and "top.data" in cli_out
+    assert json.loads(info_json.read_text(encoding="utf-8"))["end_time"] == 40
+
+    # 2) write_vcd_waveform lossless round-trip for ui_in, uo_out, and uo6
+    ui_seq = [0x01, 0x03, 0x07, 0x05, 0x00, 0x0F]
+    uo_seq = [0x40, 0x00, 0x41, 0x40, 0x02, 0x40]
+    exported_vcd = pv.write_vcd_waveform(ui_seq, uo_samples=uo_seq)
+    assert pv.parse_vcd_waveform(exported_vcd, signal="ui_in", clock="clk", mask=0xFF) == ui_seq
+    assert pv.parse_vcd_waveform(exported_vcd, signal="uo_out", clock="clk", mask=0xFF) == uo_seq
+    assert pv.parse_vcd_waveform(exported_vcd, signal="uo6", clock="clk", mask=0xFF) == [(v >> 6) & 1 for v in uo_seq]
+
+    # REPL vcd-info and vcd-export
+    repl_vcd = tmp_path / "repl_out.vcd"
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = f"vcd-info {vcd_path}\nlearn uart 12\nvcd-export {repl_vcd}\nquit\n"
+    assert session.run(io.StringIO(script)) == 0
+    rep = out_buf.getvalue()
+    assert "VCD SIGNAL INVENTORY" in rep
+    assert "Wrote IEEE 1364 VCD waveform" in rep
+    assert repl_vcd.is_file()
+    assert pv.load_waveform_samples(str(repl_vcd), signal="ui_in", clock="clk") == session.waveform
+
+
+def test_simulate_race_and_bridge_capture_cli_and_vcd_roundtrip(tmp_path, capsys):
+    # 1) Direct Python API: race.s + bridge.s on Emu, checking both uo[6] DO frames and bridged uo[0]
+    rmap = pv.parse_rule_specs(
+        [
+            "slot=0 clocks=20 pins=data mode=single code=levels do=0x55",
+            "slot=1 clocks=20 pins=data mode=single code=levels do=0x56",
+        ]
+    )
+    payload = b"SIM-BRIDGE-OK!"
+    ui_stim = pv.encode_do_uart_waveform(payload, bit_clocks=20, idle_before=40, idle_after=40, bit_index=0)
+    sim = pv.simulate_race_capture(rmap, ui_stim, baud_clocks=20, bridge_to=1, tail_cycles=6000)
+
+    assert sim.uart_result.framing_errors == 0
+    assert sim.analysis.damaged == 0
+    assert len(sim.analysis.records) >= 1
+    assert sim.analysis.records[0].obj.do_id == 0x55
+    assert any(payload in st.payload for st in sim.analysis.streams)
+    # Bridged UART on uo[0] carries the same payload
+    bridged = pv.decode_do_uart_waveform(sim.uo_samples, bit_clocks=20, bit_index=0)
+    assert payload in bridged.raw_bytes
+
+    # Validation guards
+    with pytest.raises(ValueError, match="baud_clocks"):
+        pv.simulate_race_capture(rmap, ui_stim, baud_clocks=0)
+    with pytest.raises(ValueError, match="not defined"):
+        pv.simulate_race_capture({0: rmap[0]}, ui_stim, bridge_to=2)
+    with pytest.raises(ValueError, match="at least one rule"):
+        pv.simulate_race_capture({}, ui_stim, auto_learn=False)
+
+    # 2) CLI simulate -> VCD + HTML + JSON -> re-analyze generated VCD with auto bit-clocks!
+    vcd_out = tmp_path / "sim_race.vcd"
+    html_out = tmp_path / "sim_race.html"
+    json_out = tmp_path / "sim_race.json"
+    rc = pv.main(
+        [
+            "simulate",
+            "--signal",
+            "uart",
+            "--payload",
+            "CLI-RACE-VCD-0123456789!?",
+            "--unit",
+            "40",
+            "--baud-clocks",
+            "20",
+            "--vcd-out",
+            str(vcd_out),
+            "--html",
+            str(html_out),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc == 0
+    sim_stdout = capsys.readouterr().out
+    assert "PROTOCOL DO-FRAME TIMELINE ANALYZER" in sim_stdout
+    assert "REASSEMBLED DO PAYLOAD STREAMS" in sim_stdout
+    assert vcd_out.is_file() and html_out.is_file() and json_out.is_file()
+    sim_json = json.loads(json_out.read_text(encoding="utf-8"))
+    assert sim_json["analysis"]["summary"]["frame_count"] >= 1
+
+    # Re-analyze the exported VCD from scratch with auto UART bit-clock detection
+    re_dec = pv.load_capture(str(vcd_out), fmt="vcd", signal="uo_out[6]", clock="clk", bit_clocks="auto")
+    assert re_dec.uart_bit_clocks == 20
+    assert len(re_dec.frames) >= 1
+    assert b"CLI-RACE-VCD-0123456789!?" in b"".join(f.payload for f in re_dec.frames)
+
+
+
 
 
 

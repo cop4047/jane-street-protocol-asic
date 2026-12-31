@@ -42,6 +42,7 @@ for _subdir in ("toolchain", "model"):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import asm  # noqa: E402
 import do_parser  # noqa: E402
 from do_parser import (  # noqa: E402
     ERRORS,
@@ -66,6 +67,7 @@ from emu_model import (  # noqa: E402
     CrcHunter,
     DATA,
     DIFFERENTIAL,
+    Emu,
     FRAME,
     HUNT,
     LC_MANCH,
@@ -310,6 +312,94 @@ class LaneSummary:
 
 
 @dataclass(frozen=True)
+class StreamSummary:
+    """Reassembled DO payload stream and inter-frame latency stats per (slot, do_id)."""
+
+    slot: int
+    do_id: int
+    lanes: tuple[int, ...]
+    modes: tuple[str, ...]
+    frame_count: int
+    total_bytes: int
+    payload: bytes
+    min_delta_us: int | None
+    avg_delta_us: float | None
+    max_delta_us: int | None
+    drops: int
+    errors: int
+    rule_label: str = ""
+
+    @property
+    def payload_ascii(self) -> str:
+        return "".join(chr(b) if 32 <= b <= 126 else "." for b in self.payload)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "slot": self.slot,
+            "do_id": self.do_id,
+            "do_id_hex": f"0x{self.do_id:02X}",
+            "lanes": list(self.lanes),
+            "modes": list(self.modes),
+            "frame_count": self.frame_count,
+            "total_bytes": self.total_bytes,
+            "payload_hex": self.payload.hex(" "),
+            "payload_ascii": self.payload_ascii,
+            "min_delta_us": self.min_delta_us,
+            "avg_delta_us": round(self.avg_delta_us, 2) if self.avg_delta_us is not None else None,
+            "max_delta_us": self.max_delta_us,
+            "drops": self.drops,
+            "errors": self.errors,
+            "rule_label": self.rule_label,
+        }
+
+
+@dataclass(frozen=True)
+class VcdSignalInfo:
+    """Metadata for one declared variable inside an IEEE 1364 VCD header."""
+
+    var_type: str
+    width: int
+    id_code: str
+    full_name: str
+    short_name: str
+    raw_ref: str
+    msb: int
+    lsb: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "var_type": self.var_type,
+            "width": self.width,
+            "id_code": self.id_code,
+            "full_name": self.full_name,
+            "short_name": self.short_name,
+            "raw_ref": self.raw_ref,
+            "msb": self.msb,
+            "lsb": self.lsb,
+        }
+
+
+@dataclass(frozen=True)
+class VcdHeaderInfo:
+    """Summary of an IEEE 1364 VCD file's timescale, signals, and timestamp range."""
+
+    timescale: str
+    signals: tuple[VcdSignalInfo, ...]
+    start_time: int | None
+    end_time: int | None
+    timestamp_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "timescale": self.timescale,
+            "start_time": self.start_time,
+            "end_time": self.end_time,
+            "timestamp_count": self.timestamp_count,
+            "signals": [s.to_dict() for s in self.signals],
+        }
+
+
+@dataclass(frozen=True)
 class TimelineAnalysis:
     """Aggregated protocol race and DO-frame telemetry over a capture."""
 
@@ -332,6 +422,7 @@ class TimelineAnalysis:
     clk_hz: int = DEFAULT_CLK_HZ
     uart_framing_errors: int = 0
     uart_bit_clocks: int | None = None
+    streams: tuple[StreamSummary, ...] = ()
 
     def filter(
         self,
@@ -414,6 +505,7 @@ class TimelineAnalysis:
             "lanes": {str(k): v.to_dict() for k, v in sorted(self.lanes.items())},
             "slots": {str(k): v.to_dict() for k, v in sorted(self.slots.items())},
             "segments": [seg.to_dict() for seg in self.segments],
+            "streams": [st.to_dict() for st in self.streams],
             "anomalies": list(self.anomalies),
             "frames": [rec.tlv_dict() for rec in self.records],
         }
@@ -1205,6 +1297,54 @@ def analyze_frames(
             lane_list = ", ".join(str(x) for x in sorted(v["lanes_seen"]))
             anomalies.append(f"Slot {k} appeared on multiple lanes ({lane_list})")
 
+    # Per-(slot, do_id) reassembled payload streams and inter-frame latency stats
+    stream_acc: dict[tuple[int, int], dict[str, Any]] = {}
+    for rec in records:
+        obj = rec.obj
+        key = (obj.slot, obj.do_id)
+        t_us = _frame_time_us(obj)
+        st = stream_acc.setdefault(
+            key,
+            {
+                "lanes": set(),
+                "modes": set(),
+                "frame_count": 0,
+                "payload": bytearray(),
+                "deltas": [],
+                "prev_us": None,
+                "drops": 0,
+                "errors": 0,
+            },
+        )
+        st["lanes"].add(obj.lane)
+        st["modes"].add(obj.mode)
+        st["frame_count"] += 1
+        st["payload"].extend(obj.payload)
+        if st["prev_us"] is not None:
+            st["deltas"].append(t_us - st["prev_us"])
+        st["prev_us"] = t_us
+        st["drops"] += int(obj.lost)
+        st["errors"] += int(obj.errors)
+
+    streams = tuple(
+        StreamSummary(
+            slot=sl,
+            do_id=did,
+            lanes=tuple(sorted(v["lanes"])),
+            modes=tuple(sorted(v["modes"])),
+            frame_count=v["frame_count"],
+            total_bytes=len(v["payload"]),
+            payload=bytes(v["payload"]),
+            min_delta_us=min(v["deltas"]) if v["deltas"] else None,
+            avg_delta_us=(sum(v["deltas"]) / len(v["deltas"])) if v["deltas"] else None,
+            max_delta_us=max(v["deltas"]) if v["deltas"] else None,
+            drops=v["drops"],
+            errors=v["errors"],
+            rule_label=describe_rule(rules_dict[sl], clk_hz=clk_hz) if sl in rules_dict else "",
+        )
+        for (sl, did), v in sorted(stream_acc.items())
+    )
+
     return TimelineAnalysis(
         records=records,
         skipped=skipped,
@@ -1225,6 +1365,7 @@ def analyze_frames(
         clk_hz=clk_hz,
         uart_framing_errors=uart_framing_errors,
         uart_bit_clocks=uart_bit_clocks,
+        streams=streams,
     )
 
 
@@ -1629,7 +1770,7 @@ def parse_vcd_waveform(
                 id_code = fields[2]
                 raw_ref = fields[3]
                 if len(fields) >= 5 and fields[4].startswith("["):
-                    raw_ref = f"{raw_ref}{fields[4]}"
+                    raw_ref = f"{raw_ref}{''.join(fields[4:])}"
                 # Strip bus range [hi:lo] for short_name, while keeping single-bit selects like uo_out[6] distinct
                 m_rng = _VCD_RANGE_RE.search(raw_ref)
                 if m_rng:
@@ -1655,18 +1796,29 @@ def parse_vcd_waveform(
     if not header_done or not vcd_vars:
         raise ValueError("invalid VCD input: missing $enddefinitions or $var declarations")
 
-    # Resolve clock signal
-    clk_var: tuple[str, str, str, str, str, int, int, int] | None = None
+    # Resolve clock signal (supports both 1-bit scalars and vector bit-selects like ctrl[0])
+    clk_id: str | None = None
+    clk_shift = 0
+    clk_var_id_for_infer: str | None = None
     if clock == "auto":
         for candidate in ("clk", "clock"):
-            clk_var = _resolve_vcd_var(vcd_vars, candidate)
-            if clk_var is not None:
+            clk_found = _resolve_vcd_var(vcd_vars, candidate)
+            if clk_found is not None:
+                clk_id = clk_found[4]
+                clk_var_id_for_infer = clk_found[4]
                 break
     elif clock:
-        clk_var = _resolve_vcd_var(vcd_vars, clock)
-        if clk_var is None:
+        clk_sel = _resolve_vcd_selector(vcd_vars, clock)
+        if clk_sel is None:
             avail = ", ".join(v[2] for v in vcd_vars[:12])
             raise ValueError(f"VCD clock signal {clock!r} not found (available: {avail})")
+        clk_id, clk_w, clk_shift, _ = clk_sel
+        if clk_w != 1:
+            raise ValueError(
+                f"VCD clock signal {clock!r} must be 1 bit wide (got {clk_w} bits; select a bit like '{clock}[0]')"
+            )
+        if not (_VCD_BIT_SELECT_RE.match(clock) and _resolve_vcd_var(vcd_vars, clock) is None):
+            clk_var_id_for_infer = clk_id
 
     # Resolve target data signal(s): either a single bus/scalar/slice or comma-separated 1-bit pins
     pin_specs: list[tuple[str, int] | None] | None = None
@@ -1716,7 +1868,7 @@ def parse_vcd_waveform(
                 pin_specs = [(v[4], 0) if v is not None else None for v in ui_pins]
                 sig_width = 4
             else:
-                non_clk = [v for v in vcd_vars if clk_var is None or v[4] != clk_var[4]]
+                non_clk = [v for v in vcd_vars if clk_var_id_for_infer is None or v[4] != clk_var_id_for_infer]
                 if len(non_clk) == 1:
                     sig_id = non_clk[0][4]
                     sig_width = non_clk[0][5]
@@ -1725,7 +1877,7 @@ def parse_vcd_waveform(
                     avail = ", ".join(v[2] for v in vcd_vars[:12])
                     raise ValueError(f"could not infer VCD signal; pass signal=<name> (available: {avail})")
         else:
-            non_clk = [v for v in vcd_vars if clk_var is None or v[4] != clk_var[4]]
+            non_clk = [v for v in vcd_vars if clk_var_id_for_infer is None or v[4] != clk_var_id_for_infer]
             if len(non_clk) == 1:
                 sig_id = non_clk[0][4]
                 sig_width = non_clk[0][5]
@@ -1734,7 +1886,6 @@ def parse_vcd_waveform(
                 avail = ", ".join(v[2] for v in vcd_vars[:12])
                 raise ValueError(f"could not infer VCD signal; pass signal=<name> (available: {avail})")
 
-    clk_id = clk_var[4] if clk_var is not None else None
     pin_bit_map: dict[str, list[tuple[int, int]]] = {}
     if pin_specs is not None:
         for dest_pos, spec in enumerate(pin_specs):
@@ -1837,7 +1988,7 @@ def parse_vcd_waveform(
             val = _parse_vcd_vector(tok[1:])
             update_sig(var_id, val)
             if clk_id is not None and var_id == clk_id:
-                cur_clk = val & 1
+                cur_clk = (val >> clk_shift) & 1
         elif tok[0] in "rRsS":
             if idx < n_tok:
                 idx += 1
@@ -1846,7 +1997,7 @@ def parse_vcd_waveform(
             val = _parse_vcd_scalar(tok[0])
             update_sig(var_id, val)
             if clk_id is not None and var_id == clk_id:
-                cur_clk = val
+                cur_clk = (val >> clk_shift) & 1
 
     if has_timestamp:
         flush_time(None)
@@ -1896,6 +2047,265 @@ def load_waveform_samples(
         assert isinstance(res, list)
         return res
     return _parse_int_samples(text, mask=mask)
+
+
+def inspect_vcd_header(text: str) -> VcdHeaderInfo:
+    """Inspect an IEEE 1364 VCD dump and return its timescale, declared signals, and time span."""
+    cleaned = text.lstrip("\ufeff")
+    tokens = cleaned.split()
+    n_tok = len(tokens)
+    idx = 0
+    scope: list[str] = []
+    timescale = ""
+    signals: list[VcdSignalInfo] = []
+    header_done = False
+
+    while idx < n_tok:
+        tok = tokens[idx]
+        idx += 1
+        if tok == "$timescale":
+            parts: list[str] = []
+            while idx < n_tok and tokens[idx] != "$end":
+                parts.append(tokens[idx])
+                idx += 1
+            idx += 1
+            timescale = " ".join(parts)
+        elif tok == "$scope":
+            if idx + 1 < n_tok:
+                scope.append(tokens[idx + 1])
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            idx += 1
+        elif tok == "$upscope":
+            if scope:
+                scope.pop()
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            idx += 1
+        elif tok == "$var":
+            fields: list[str] = []
+            while idx < n_tok and tokens[idx] != "$end":
+                fields.append(tokens[idx])
+                idx += 1
+            idx += 1
+            if len(fields) >= 4:
+                var_type = fields[0]
+                try:
+                    width = int(fields[1])
+                except ValueError:
+                    width = 1
+                id_code = fields[2]
+                raw_ref = fields[3]
+                if len(fields) >= 5 and fields[4].startswith("["):
+                    raw_ref = f"{raw_ref}{''.join(fields[4:])}"
+                m_rng = _VCD_RANGE_RE.search(raw_ref)
+                if m_rng:
+                    msb_idx, lsb_idx = int(m_rng.group(1)), int(m_rng.group(2))
+                    short_name = raw_ref[: m_rng.start()]
+                else:
+                    msb_idx, lsb_idx = max(width - 1, 0), 0
+                    short_name = raw_ref
+                full_name = ".".join((*scope, short_name)) if scope else short_name
+                signals.append(
+                    VcdSignalInfo(
+                        var_type=var_type,
+                        width=width,
+                        id_code=id_code,
+                        full_name=full_name,
+                        short_name=short_name,
+                        raw_ref=raw_ref,
+                        msb=msb_idx,
+                        lsb=lsb_idx,
+                    )
+                )
+        elif tok == "$enddefinitions":
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            idx += 1
+            header_done = True
+            break
+        elif tok.startswith("$"):
+            while idx < n_tok and tokens[idx] != "$end":
+                idx += 1
+            idx += 1
+
+    if not header_done or not signals:
+        raise ValueError("invalid VCD input: missing $enddefinitions or $var declarations")
+
+    start_t: int | None = None
+    end_t: int | None = None
+    ts_count = 0
+    while idx < n_tok:
+        tok = tokens[idx]
+        idx += 1
+        if tok.startswith("#"):
+            try:
+                t_val = int(tok[1:])
+            except ValueError:
+                continue
+            if start_t is None:
+                start_t = t_val
+            end_t = t_val
+            ts_count += 1
+        elif tok[0] in "bBrRsS" and idx < n_tok:
+            idx += 1
+
+    return VcdHeaderInfo(
+        timescale=timescale or "unknown",
+        signals=tuple(signals),
+        start_time=start_t,
+        end_time=end_t,
+        timestamp_count=ts_count,
+    )
+
+
+def write_vcd_waveform(
+    ui_samples: Sequence[int],
+    *,
+    uo_samples: Sequence[int] | None = None,
+    timescale: str = "1ns",
+    half_period: int = 10,
+    scope: str = "proto_emu",
+) -> str:
+    """Serialize per-cycle ui[7:0] (and optional uo[7:0]) traces to standard IEEE 1364 VCD text."""
+    if half_period < 1:
+        raise ValueError("half_period must be >= 1")
+    n = len(ui_samples)
+    if uo_samples is not None and len(uo_samples) != n:
+        raise ValueError(f"uo_samples length ({len(uo_samples)}) must match ui_samples length ({n})")
+
+    lines = [
+        "$version protocol_visualizer $end",
+        f"$timescale {timescale} $end",
+        f"$scope module {scope} $end",
+        "$var wire 1 ! clk $end",
+        '$var wire 8 " ui_in [7:0] $end',
+    ]
+    if uo_samples is not None:
+        lines.append("$var wire 8 # uo_out [7:0] $end")
+        lines.append("$var wire 1 $ uo6 $end")
+    lines.extend(["$upscope $end", "$enddefinitions $end", "#0", "$dumpvars", "0!"])
+
+    init_ui = (int(ui_samples[0]) & 0xFF) if n else 0
+    lines.append(f'b{init_ui:08b} "')
+    init_uo = (int(uo_samples[0]) & 0xFF) if (uo_samples is not None and n) else 0
+    if uo_samples is not None:
+        lines.append(f"b{init_uo:08b} #")
+        lines.append(f"{(init_uo >> 6) & 1}$")
+    lines.append("$end")
+
+    prev_ui = init_ui
+    prev_uo = init_uo
+    t = half_period
+    for i in range(n):
+        ui_v = int(ui_samples[i]) & 0xFF
+        lines.append(f"#{t}")
+        lines.append("1!")
+        if ui_v != prev_ui:
+            lines.append(f'b{ui_v:08b} "')
+            prev_ui = ui_v
+        if uo_samples is not None:
+            uo_v = int(uo_samples[i]) & 0xFF
+            if uo_v != prev_uo:
+                lines.append(f"b{uo_v:08b} #")
+                if ((uo_v ^ prev_uo) >> 6) & 1:
+                    lines.append(f"{(uo_v >> 6) & 1}$")
+                prev_uo = uo_v
+        t += half_period
+        lines.append(f"#{t}")
+        lines.append("0!")
+        t += half_period
+    return "\n".join(lines) + "\n"
+
+
+@dataclass(frozen=True)
+class SimulationResult:
+    """Result of running assembled examples/race.s (and optional examples/bridge.s) on Emu."""
+
+    analysis: TimelineAnalysis
+    uart_result: UartDecodeResult
+    ui_samples: list[int]
+    uo_samples: list[int]
+    verdict: LearnVerdict
+    rules_map: dict[int, Rule]
+    baud_clocks: int
+    bridge_to: int | None = None
+    auto_learn: bool = False
+    cycles_simulated: int = 0
+
+
+def simulate_race_capture(
+    rules_map: dict[int, Rule],
+    ui_samples: Sequence[int],
+    *,
+    baud_clocks: int = 20,
+    auto_learn: bool = False,
+    bridge_to: int | None = None,
+    tail_cycles: int | None = None,
+    clk_hz: int = DEFAULT_CLK_HZ,
+) -> SimulationResult:
+    """Assemble examples/race.s (+ optional examples/bridge.s) and run bit-accurate Emu simulation."""
+    if not 1 <= baud_clocks <= 256:
+        raise ValueError(f"baud_clocks {baud_clocks} out of range 1..256")
+    eff_tail = max(4000, baud_clocks * 260) if tail_cycles is None else tail_cycles
+    if eff_tail < 0:
+        raise ValueError("tail_cycles must be >= 0")
+    if bridge_to is not None and not 0 <= bridge_to <= 7:
+        raise ValueError(f"bridge_to slot {bridge_to} out of range 0..7")
+    if bridge_to is not None and bridge_to not in rules_map:
+        raise ValueError(f"bridge_to slot {bridge_to} is not defined in rules_map")
+    if not rules_map and not auto_learn:
+        raise ValueError("provide at least one rule slot or enable auto_learn=True")
+
+    race_path = os.path.join(REPO_ROOT, "examples", "race.s")
+    with open(race_path, "r", encoding="utf-8") as fh:
+        race_src = fh.read()
+    race_defines: dict[str, int] = {"AUTO": 1 if (auto_learn and bridge_to is None) else 0}
+    if bridge_to is not None:
+        race_defines["BRIDGE"] = 1
+    p_race = asm.assemble(race_src, defines=race_defines)
+
+    emu = Emu()
+    emu.load(0, p_race.words[0])
+    if bridge_to is not None:
+        bridge_path = os.path.join(REPO_ROOT, "examples", "bridge.s")
+        with open(bridge_path, "r", encoding="utf-8") as fh:
+            bridge_src = fh.read()
+        p_bridge = asm.assemble(bridge_src, defines={"TO": bridge_to})
+        emu.load(1, p_bridge.words[1])
+    else:
+        emu.load(1, p_race.words[1])
+
+    for slot_idx, rule_obj in rules_map.items():
+        if not 0 <= slot_idx <= 7:
+            raise ValueError(f"slot {slot_idx} out of range 0..7")
+        emu.rules.slots[slot_idx] = rule_obj.words()
+    emu.race.baud = baud_clocks - 1
+    emu.start(0)
+    emu.start(1)
+
+    rest_ui = (int(ui_samples[-1]) & 0xF) if ui_samples else 0
+    full_ui = [int(s) & 0xF for s in ui_samples] + [rest_ui] * eff_tail
+    uo_samples: list[int] = []
+    for ui_val in full_ui:
+        emu.step(ui_in=ui_val)
+        uo_samples.append(emu.uo_out)
+
+    uart_res = decode_do_uart_waveform(uo_samples, bit_clocks=baud_clocks, bit_index=6)
+    analysis = analyze_frames(uart_res.decoded, rules_map=rules_map, clk_hz=clk_hz)
+    verdict = analyze_waveform(full_ui, clk_hz=clk_hz)
+    return SimulationResult(
+        analysis=analysis,
+        uart_result=uart_res,
+        ui_samples=full_ui,
+        uo_samples=uo_samples,
+        verdict=verdict,
+        rules_map=dict(rules_map),
+        baud_clocks=baud_clocks,
+        bridge_to=bridge_to,
+        auto_learn=auto_learn,
+        cycles_simulated=len(full_ui),
+    )
 
 
 # ------------------------------------------------------------------ Demo synthesizers
@@ -2239,11 +2649,72 @@ def render_ascii_timeline(
     return "\n".join(lines)
 
 
+def render_ascii_streams(analysis: TimelineAnalysis, *, width: int = 96) -> str:
+    """Render reassembled per-(slot, DO_ID) payload streams and inter-frame latency stats."""
+    width = max(width, 60)
+    sep = "=" * width
+    lines = [sep, "REASSEMBLED DO PAYLOAD STREAMS".center(width), sep]
+    if not analysis.streams:
+        lines.append("(no decoded DO streams)")
+        lines.append(sep)
+        return "\n".join(lines)
+    for st in analysis.streams:
+        lat = (
+            f"delta min/avg/max={st.min_delta_us}/{st.avg_delta_us:.1f}/{st.max_delta_us} us"
+            if st.min_delta_us is not None and st.avg_delta_us is not None and st.max_delta_us is not None
+            else "single frame"
+        )
+        lane_s = ",".join(str(x) for x in st.lanes)
+        mode_s = ",".join(st.modes)
+        lines.append(
+            f"  Slot {st.slot}  DO 0x{st.do_id:02X}  lane={lane_s}  mode={mode_s}  "
+            f"frames={st.frame_count}  bytes={st.total_bytes}  ({lat})"
+        )
+        if st.rule_label:
+            lines.append(f"    Rule  : {st.rule_label}")
+        hex_str = st.payload.hex(" ") if st.payload else "(empty)"
+        lines.append(f"    Hex   : {hex_str}")
+        lines.append(f"    ASCII : {st.payload_ascii!r}")
+        if st.drops or st.errors:
+            lines.append(f"    Flags : drops={st.drops}  errors={st.errors}")
+    lines.append(sep)
+    return "\n".join(lines)
+
+
+def render_ascii_vcd_info(info: VcdHeaderInfo, *, source: str = "") -> str:
+    """Render a formatted ASCII inventory of signals and timing inside an IEEE 1364 VCD file."""
+    hdr = f"VCD SIGNAL INVENTORY ({source})" if source else "VCD SIGNAL INVENTORY"
+    span_txt = (
+        f"{info.start_time}..{info.end_time} ({info.timestamp_count} timestamps)"
+        if info.start_time is not None and info.end_time is not None
+        else f"none ({info.timestamp_count} timestamps)"
+    )
+    lines = [
+        "=" * 78,
+        hdr,
+        "=" * 78,
+        f"  Timescale : {info.timescale}    Time span: {span_txt}    Signals: {len(info.signals)}",
+        "  ID    Type   Width  Range       Full Signal Name",
+        "  " + "-" * 74,
+    ]
+    for sig in info.signals:
+        rng = f"[{sig.msb}:{sig.lsb}]" if sig.width > 1 else f"[{sig.lsb}]"
+        lines.append(f"  {sig.id_code:<4}  {sig.var_type:<5}  {sig.width:>5}  {rng:<10}  {sig.full_name}")
+    lines.append("=" * 78)
+    return "\n".join(lines)
+
+
 def render_ascii_frame_detail(record: FrameRecord) -> str:
     """Render a byte-level TLV wire dissection for a single DO frame."""
     obj = record.obj
     raw = record.wire_bytes
     crc_calc = crc8(raw[2:-1])
+    if len(obj.payload) == 0:
+        val_range = "[--]  "
+    elif len(obj.payload) == 1:
+        val_range = "[8]   "
+    else:
+        val_range = f"[8..{7 + len(obj.payload)}]"
     lines = [
         f"DO Frame #{record.index}  ({len(raw)} wire bytes, {len(obj.payload)} payload bytes)",
         f"  Wire : {raw.hex(' ').upper()}",
@@ -2260,7 +2731,7 @@ def render_ascii_frame_detail(record: FrameRecord) -> str:
         f"                  bit[0]    won       = {int(obj.won)}",
         f"  [5..6] TS     : 0x{obj.ts:04X} ({obj.ts} us raw, {_frame_time_us(obj)} us unwrapped, +{record.delta_us} us)",
         f"  [7]    LEN    : {len(obj.payload)}",
-        f"  [8..{7 + len(obj.payload)}] VALUE  : {obj.payload.hex(' ') if obj.payload else '(empty)'}",
+        f"  {val_range:<6} VALUE  : {obj.payload.hex(' ') if obj.payload else '(empty)'}",
         f"                  ASCII: {record.payload_ascii!r}",
         f"  [{len(raw) - 1}]    CRC-8  : 0x{raw[-1]:02X} (SMBUS poly 0x07 check=0x{crc_calc:02X}, {'OK' if crc_calc == raw[-1] else 'MISMATCH'})",
     ]
@@ -2537,20 +3008,25 @@ def render_html_report(
     wave_points, wave_step = _downsample_waveform_for_html(wave_seq, max_wave_samples)
     wave_edges = _extract_waveform_edges(wave_seq)
 
-    effective_rules = rules if rules is not None else (analysis.rules_map if analysis is not None else {})
-    if rules is None and not effective_rules and verdict is not None and verdict.suggested_rule is not None:
+    effective_rules = dict(rules) if rules is not None else dict(analysis.rules_map if analysis is not None else {})
+    suggested_slot: int | None = None
+    if rules is None and verdict is not None and verdict.suggested_rule is not None:
         s_slot = 7
         if verdict.suggested_rule_spec:
             m_slot = re.search(r"\bslot=(\d+)\b", verdict.suggested_rule_spec)
             if m_slot:
                 s_slot = int(m_slot.group(1))
-        effective_rules = {s_slot: verdict.suggested_rule}
+        if s_slot not in effective_rules:
+            effective_rules[s_slot] = verdict.suggested_rule
+            suggested_slot = s_slot
     rules_payload: list[dict[str, Any]] = []
     for slot_idx, rule_obj in sorted(effective_rules.items()):
         entry = decode_rule_words(rule_obj.words(), clk_hz=clk_hz)
         item = entry.to_dict()
         item["slot"] = slot_idx
         item["rule_label"] = describe_rule(rule_obj, clk_hz=clk_hz)
+        if suggested_slot is not None and slot_idx == suggested_slot:
+            item["suggested"] = True
         rules_payload.append(item)
 
     payload_data = {
@@ -2808,6 +3284,7 @@ pre.mono-box {{
       <label>Zoom <input id="f-zoom" type="range" min="1" max="8" step="0.5" value="1"></label>
       <button id="f-reset" type="button">Reset Filters</button>
       <button id="f-export" type="button">Export JSON</button>
+      <button id="f-export-csv" type="button">Export CSV</button>
     </div>
     <div class="svg-box"><svg id="timeline-svg" width="1100" height="190"></svg></div>
   </section>
@@ -2849,6 +3326,15 @@ pre.mono-box {{
         <tbody id="seg-tbody"></tbody>
       </table>
     </div>
+    <h3 style="margin:14px 0 8px 0;font-size:0.92rem;color:var(--muted);">Reassembled DO Payload Streams</h3>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>Slot</th><th>DO</th><th>Frames</th><th>Bytes</th><th>&Delta;t min/avg/max (&micro;s)</th><th>Reassembled Hex</th><th>ASCII</th></tr>
+        </thead>
+        <tbody id="stream-tbody"></tbody>
+      </table>
+    </div>
   </section>
 
   <section id="sec-rules" class="card hidden">
@@ -2869,6 +3355,8 @@ pre.mono-box {{
       <label>Window <input id="w-zoom" type="range" min="40" max="1600" step="20" value="400"></label>
       <label>Pan <input id="w-pan" type="range" min="0" max="0" step="1" value="0"></label>
       <button id="w-first-edge" type="button">First Edge</button>
+      <button id="w-prev-edge" type="button">Prev Edge</button>
+      <button id="w-next-edge" type="button">Next Edge</button>
       <button id="w-reset" type="button">Reset View</button>
       <span id="w-info" style="font-size:0.82rem;color:var(--muted);font-family:var(--mono);"></span>
       <span id="w-cursor" style="font-size:0.82rem;color:var(--cyan);font-family:var(--mono);"></span>
@@ -2916,6 +3404,7 @@ pre.mono-box {{
     const fZoom = document.getElementById("f-zoom");
     const fReset = document.getElementById("f-reset");
     const fExport = document.getElementById("f-export");
+    const fExportCsv = document.getElementById("f-export-csv");
     const tbody = document.getElementById("frame-tbody");
     const svg = document.getElementById("timeline-svg");
     let selectedIndex = A.frames.length ? A.frames[0].index : null;
@@ -2977,6 +3466,35 @@ pre.mono-box {{
             renderAll();
           }});
           segTbody.appendChild(tr);
+        }});
+      }}
+    }}
+
+    const streamTbody = document.getElementById("stream-tbody");
+    if (streamTbody) {{
+      const streams = Array.isArray(A.streams) ? A.streams : [];
+      if (!streams.length) {{
+        streamTbody.innerHTML = '<tr><td colspan="7" style="color:var(--muted);">No reassembled streams</td></tr>';
+      }} else {{
+        streams.forEach((st) => {{
+          const tr = document.createElement("tr");
+          tr.className = "frame-row";
+          tr.title = "Click to filter timeline to Slot " + st.slot;
+          const lat = st.min_delta_us !== null ? (st.min_delta_us + " / " + st.avg_delta_us + " / " + st.max_delta_us) : "-";
+          const hexPreview = st.payload_hex.length > 60 ? st.payload_hex.slice(0, 57) + "..." : (st.payload_hex || "(empty)");
+          const ascPreview = st.payload_ascii.length > 32 ? st.payload_ascii.slice(0, 29) + "..." : (st.payload_ascii || "(empty)");
+          tr.innerHTML = "<td>" + st.slot + "</td><td>" + esc(st.do_id_hex) + "</td><td>" + st.frame_count
+            + "</td><td>" + st.total_bytes + "</td><td>" + esc(lat) + "</td><td>" + esc(hexPreview)
+            + "</td><td>" + esc(ascPreview) + "</td>";
+          tr.addEventListener("click", () => {{
+            fSlot.value = String(st.slot);
+            fLane.value = "all";
+            fMode.value = "all";
+            fFlag.value = "all";
+            fSearch.value = "";
+            renderAll();
+          }});
+          streamTbody.appendChild(tr);
         }});
       }}
     }}
@@ -3236,6 +3754,24 @@ pre.mono-box {{
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }});
     }}
+    if (fExportCsv) {{
+      fExportCsv.addEventListener("click", () => {{
+        const rows = getFiltered();
+        const csvCell = (v) => '"' + String(v).replace(/"/g, '""') + '"';
+        const header = ["index", "time_us", "delta_us", "do_id", "slot", "lane", "mode", "length", "payload_hex", "payload_ascii", "flags", "crc8"];
+        const lines = [header.join(",")].concat(rows.map((f) => [
+          f.index, f.time_us, f.delta_us, f.do_id_hex, f.slot, f.lane, f.mode,
+          f.length, f.payload_hex, f.payload_ascii, f.flags.join("|"), f.crc8_hex
+        ].map(csvCell).join(",")));
+        const blob = new Blob([lines.join("\\n") + "\\n"], {{ type: "text/csv" }});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "do_frames_filtered.csv";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }});
+    }}
     document.addEventListener("keydown", (ev) => {{
       if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
       if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
@@ -3265,7 +3801,7 @@ pre.mono-box {{
       const flags = [r.msb ? "MSB" : "", r.clkinv ? "CLKINV" : "", r.datainv ? "DATAINV" : ""].filter(Boolean).join(",");
       const syncCrc = "sync=" + r.sync_hex + (r.crc ? " " + r.crc : "") + (flags ? " [" + flags + "]" : "");
       const cfgStr = "r=" + r.hw_regs.r_cfg + " t=" + r.hw_regs.t_cfg;
-      tr.innerHTML = "<td>" + r.slot + "</td><td>" + esc(r.words.join(" ")) + "</td><td>" + esc(r.do_id_hex)
+      tr.innerHTML = "<td>" + r.slot + (r.suggested ? ' <span class="badge b-won">learned</span>' : "") + "</td><td>" + esc(r.words.join(" ")) + "</td><td>" + esc(r.do_id_hex)
         + "</td><td>" + esc(r.mode + " / " + r.code) + "</td><td>" + r.bits + "</td><td>" + esc(rateStr)
         + "</td><td>" + esc(rolesStr) + "</td><td>" + esc(syncCrc) + "</td><td>" + esc(cfgStr) + "</td>";
       rTbody.appendChild(tr);
@@ -3283,6 +3819,8 @@ pre.mono-box {{
     const wZoom = document.getElementById("w-zoom");
     const wPan = document.getElementById("w-pan");
     const wFirstEdge = document.getElementById("w-first-edge");
+    const wPrevEdge = document.getElementById("w-prev-edge");
+    const wNextEdge = document.getElementById("w-next-edge");
     const wReset = document.getElementById("w-reset");
     const wInfo = document.getElementById("w-info");
     const wCursor = document.getElementById("w-cursor");
@@ -3535,7 +4073,40 @@ pre.mono-box {{
       const hl = document.getElementById("w-hover-line");
       if (hl) hl.setAttribute("visibility", "hidden");
     }});
+    function stepEdge(dir) {{
+      if (!hasWave) return;
+      if (edges && edges.length > 1) {{
+        const curPos = Number(wPan.value) || 0;
+        const winCyc = Math.min(Number(wZoom.value) || 600, origLen);
+        const lead = Math.max(4, Math.round(winCyc * 0.05));
+        const refCyc = curPos + lead;
+        let idx = edgeIdxAt(refCyc);
+        if (dir > 0) {{
+          if (idx + 1 < edges.length) panToPos(edges[idx + 1][0]);
+        }} else {{
+          if (edges[idx][0] >= refCyc && idx > 0) idx -= 1;
+          panToPos(edges[Math.max(idx, 0)][0]);
+        }}
+        drawWave();
+      }} else {{
+        const curPos = Number(wPan.value) || 0;
+        const refIdx = curPos + 4;
+        if (dir > 0) {{
+          for (let i = Math.min(refIdx + 1, samples.length - 1); i < samples.length; i++) {{
+            if ((samples[i] & 0xF) !== (samples[i - 1] & 0xF)) {{ panToPos(i); drawWave(); return; }}
+          }}
+        }} else {{
+          for (let i = Math.max(refIdx - 1, 1); i >= 1; i--) {{
+            if ((samples[i] & 0xF) !== (samples[i - 1] & 0xF)) {{ panToPos(i); drawWave(); return; }}
+          }}
+          panToPos(0);
+          drawWave();
+        }}
+      }}
+    }}
     if (wFirstEdge) wFirstEdge.addEventListener("click", () => {{ panToPos(firstEdgePos); drawWave(); }});
+    if (wPrevEdge) wPrevEdge.addEventListener("click", () => stepEdge(-1));
+    if (wNextEdge) wNextEdge.addEventListener("click", () => stepEdge(1));
     if (wReset) wReset.addEventListener("click", () => {{
       const totalSpan = edges ? origLen : samples.length;
       wZoom.value = String(Math.min(edges ? 600 : 400, Math.max(40, totalSpan)));
@@ -3616,6 +4187,7 @@ class InteractiveSession:
         self.filtered: TimelineAnalysis | None = None
         self._active_filter: dict[str, Any] | None = None
         self.waveform: list[int] | None = None
+        self.uo_waveform: list[int] | None = None
         self.verdict: LearnVerdict | None = None
         self.crc_result: CrcHuntResult | None = None
 
@@ -3646,11 +4218,14 @@ class InteractiveSession:
                 "  rules                                                              list registered rule slots & words\n"
                 "  rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>                 decode 4x16-bit words or 9-byte rules.s hex\n"
                 "  summary                                                            show current DO analysis summary\n"
+                "  streams                                                            show reassembled per-(slot, DO_ID) payload streams\n"
                 "  timeline [width]                                                   render ASCII DO timeline\n"
                 "  frame <idx>                                                        dissect a single DO frame's TLV bytes\n"
                 "  frame-wave <idx>                                                   render uo[6] 8N1 bit-level waveform of frame\n"
                 "  filter [lane=N slot=N do=X mode=M flag=F min_us=T max_us=T text=S | clear]  filter active DO frames\n"
                 "  learn <kind|path> [unit|sig] [clk] [period]                        run Learner on demo signal or sample/VCD file\n"
+                "  vcd-info <path>                                                    list signals and time span in a VCD dump\n"
+                "  vcd-export <output.vcd>                                            export current ui/uo waveform to IEEE 1364 VCD\n"
                 "  crc [--hex] [--lsb] <frame> [frame ...]                            run 16-hypothesis CrcHunter on frames\n"
                 "  wave [start] [step] [width]                                        render ASCII 4-pin waveform\n"
                 "  html <output.html>                                                 write self-contained HTML report\n"
@@ -3756,6 +4331,38 @@ class InteractiveSession:
                     self._emit("No capture loaded. Use 'load <path>' or 'demo'.")
                 else:
                     self._emit(render_ascii_timeline(target, show_payload=False))
+                return True
+
+            if cmd == "streams":
+                target = self.filtered or self.analysis
+                if target is None:
+                    self._emit("No capture loaded. Use 'load <path>' or 'demo'.")
+                else:
+                    w = int(args[0]) if args else 96
+                    self._emit(render_ascii_streams(target, width=w))
+                return True
+
+            if cmd == "vcd-info":
+                if not args:
+                    self._emit("usage: vcd-info <path.vcd>")
+                    return True
+                with open(args[0], "r", encoding="utf-8-sig") as fh:
+                    info = inspect_vcd_header(fh.read())
+                self._emit(render_ascii_vcd_info(info, source=args[0]))
+                return True
+
+            if cmd == "vcd-export":
+                if not args:
+                    self._emit("usage: vcd-export <output.vcd>")
+                    return True
+                if not self.waveform:
+                    self._emit("No waveform loaded. Use 'learn <kind>' or 'demo'.")
+                    return True
+                uo_seq = self.uo_waveform if (self.uo_waveform is not None and len(self.uo_waveform) == len(self.waveform)) else None
+                vcd_text = write_vcd_waveform(self.waveform, uo_samples=uo_seq)
+                with open(args[0], "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(vcd_text)
+                self._emit(f"Wrote IEEE 1364 VCD waveform to {args[0]} ({len(self.waveform)} cycles).")
                 return True
 
             if cmd == "timeline":
@@ -3957,6 +4564,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--width", type=int, default=96, help="ASCII output width")
     p_an.add_argument("--frame", type=int, default=None, help="also print detailed TLV dissection of frame N")
     p_an.add_argument("--frame-wave", action="store_true", help="also print uo[6] 8N1 bit-level waveform for --frame N")
+    p_an.add_argument("--streams", action="store_true", help="also print reassembled per-(slot, DO_ID) payload streams")
     p_an.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
     p_an.add_argument("--json-out", metavar="PATH", help="write JSON telemetry summary")
     p_an.add_argument("--title", default="DO-Frame Protocol Timeline", help="HTML report title")
@@ -3991,6 +4599,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rd.add_argument("--bytes", action="store_true", help="interpret arguments as 9-byte examples/rules.s hex payloads")
     p_rd.add_argument("--slot", type=int, default=None, help="optional slot number label (0..7, ignored with --bytes)")
     p_rd.add_argument("--json-out", metavar="PATH", help="write JSON decoded rule dictionary entry (or list with --bytes)")
+
+    p_vi = sub.add_parser("vcd-info", help="inspect signals, widths, timescale, and time span of an IEEE 1364 VCD file")
+    p_vi.add_argument("source", help="VCD file path or '-' for stdin")
+    p_vi.add_argument("--json-out", metavar="PATH", help="write JSON VCD signal inventory")
+
+    p_sim = sub.add_parser("simulate", help="run assembled examples/race.s (+ optional bridge.s) on Emu and analyze uo[6] + ui[3:0]")
+    p_sim.add_argument("--rule", action="append", default=[], help="toolchain/rules.py slot spec (repeatable)")
+    p_sim.add_argument("--signal", choices=("uart", "spi", "manchester", "rs485", "redundant"), default=None, help="built-in ui[3:0] traffic generator")
+    p_sim.add_argument("--wave", metavar="PATH", default=None, help="VCD/JSON/CSV ui[3:0] sample file to drive into Emu")
+    p_sim.add_argument("--vcd-signal", default=None, help="VCD signal selector when --wave is a VCD file")
+    p_sim.add_argument("--clock", default="auto", help="VCD clock signal when --wave is a VCD file")
+    p_sim.add_argument("--payload", default="RACE-SIM-PAYLOAD!", help="ASCII payload for --signal uart (default %(default)r)")
+    p_sim.add_argument("--unit", type=int, default=20, help="clocks per symbol for --signal generator (default %(default)s)")
+    p_sim.add_argument("--baud-clocks", type=int, default=20, help="clocks per uo[6] DO UART bit (default %(default)s = 3 Mbaud)")
+    p_sim.add_argument("--auto", action="store_true", help="enable RACE_AUTO hardware learner fallback on slot 7")
+    p_sim.add_argument("--bridge-to", type=int, default=None, help="run examples/bridge.s on thread 1 targeting slot N (0..7)")
+    p_sim.add_argument("--tail-cycles", type=int, default=None, help="idle flush cycles after ui[3:0] stimulus (default auto)")
+    p_sim.add_argument("--width", type=int, default=96, help="ASCII output width")
+    p_sim.add_argument("--vcd-out", metavar="PATH", help="write full clk/ui_in/uo_out IEEE 1364 VCD dump")
+    p_sim.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
+    p_sim.add_argument("--json-out", metavar="PATH", help="write JSON simulation telemetry")
+    p_sim.add_argument("--title", default="Protocol ASIC Race Simulation", help="HTML report title")
 
     p_dm = sub.add_parser("demo", help="run a self-contained multi-protocol race + waveform demo")
     p_dm.add_argument("--signal", choices=("uart", "spi", "manchester", "rs485", "redundant", "usb"), default="spi")
@@ -4061,6 +4691,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 ui_verdict = analyze_waveform(ui_samples, clk_hz=args.clk)
             print(render_ascii_timeline(analysis, width=args.width))
+            if args.streams:
+                print()
+                print(render_ascii_streams(analysis, width=args.width))
             if args.frame is not None:
                 if not 0 <= args.frame < len(analysis.records):
                     raise ValueError(f"frame index {args.frame} out of range")
@@ -4166,6 +4799,87 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.json_out:
                 with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
                     json.dump(entry.to_dict(), fh, indent=2)
+            return 0
+
+        if args.command == "vcd-info":
+            if args.source == "-":
+                vcd_text = sys.stdin.read()
+            else:
+                with open(args.source, "r", encoding="utf-8-sig") as fh:
+                    vcd_text = fh.read()
+            info = inspect_vcd_header(vcd_text)
+            print(render_ascii_vcd_info(info, source=args.source))
+            if args.json_out:
+                with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(info.to_dict(), fh, indent=2)
+            return 0
+
+        if args.command == "simulate":
+            rmap = parse_rule_specs(args.rule)
+            if args.wave:
+                clk_arg = args.clock if args.clock != "" else None
+                ui_stim = load_waveform_samples(args.wave, signal=args.vcd_signal, clock=clk_arg)
+            else:
+                sig_kind = args.signal or "uart"
+                if sig_kind == "uart":
+                    ui_stim = encode_do_uart_waveform(
+                        args.payload.encode("utf-8"),
+                        bit_clocks=max(args.unit, 4),
+                        idle_before=max(args.unit * 2, 20),
+                        idle_after=max(args.unit * 2, 20),
+                        bit_index=0,
+                    )
+                    if not rmap and not args.auto:
+                        rmap = parse_rule_specs([f"slot=0 clocks={max(args.unit, 4)} pins=data mode=single code=levels do=0x42"])
+                else:
+                    ui_stim, _ = synthesize_demo_waveform(sig_kind, unit=args.unit)
+                    if not rmap and not args.auto:
+                        if sig_kind == "spi":
+                            rmap = parse_rule_specs([f"slot=0 clocks={max(args.unit, 6)} pins=data,clock,frame mode=clocked msb do=0x21"])
+                        elif sig_kind == "manchester":
+                            rmap = parse_rule_specs([f"slot=0 clocks={max(args.unit, 6)} pins=data mode=single code=manchester sync=0xD5 do=0x32"])
+                        else:
+                            mode_s = "differential" if sig_kind == "rs485" else "redundant"
+                            rmap = parse_rule_specs([f"slot=0 clocks={max(args.unit, 6)} pins=data,data mode={mode_s} do=0x44"])
+            sim = simulate_race_capture(
+                rmap,
+                ui_stim,
+                baud_clocks=args.baud_clocks,
+                auto_learn=args.auto,
+                bridge_to=args.bridge_to,
+                tail_cycles=args.tail_cycles,
+                clk_hz=args.clk,
+            )
+            print(render_ascii_timeline(sim.analysis, width=args.width))
+            if sim.analysis.streams:
+                print()
+                print(render_ascii_streams(sim.analysis, width=args.width))
+            print()
+            print(render_ascii_verdict(sim.verdict, clk_hz=args.clk))
+            if args.vcd_out:
+                with open(args.vcd_out, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(write_vcd_waveform(sim.ui_samples, uo_samples=sim.uo_samples))
+            if args.html:
+                doc = render_html_report(
+                    sim.analysis,
+                    waveform=sim.ui_samples,
+                    verdict=sim.verdict,
+                    title=args.title,
+                    clk_hz=args.clk,
+                )
+                with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(doc)
+            if args.json_out:
+                out_obj = {
+                    "cycles_simulated": sim.cycles_simulated,
+                    "baud_clocks": sim.baud_clocks,
+                    "bridge_to": sim.bridge_to,
+                    "auto_learn": sim.auto_learn,
+                    "analysis": sim.analysis.to_dict(),
+                    "verdict": sim.verdict.to_dict(),
+                }
+                with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(out_obj, fh, indent=2)
             return 0
 
         if args.command == "demo":

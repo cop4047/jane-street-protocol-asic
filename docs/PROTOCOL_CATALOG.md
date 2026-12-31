@@ -237,16 +237,19 @@ During `RACE_ON | RACE_BRIDGE`, only thread 0 receives (even slots) while thread
 ### Decode & Visualize a Captured `uo[6]` DO Stream
 
 ```bash
-# Raw binary capture -> ASCII timeline + frame TLV dissection + uo[6] 8N1 waveform + offline HTML report
+# Raw binary capture -> ASCII timeline + reassembled streams + frame TLV dissection + uo[6] 8N1 waveform + offline HTML report
 python3 tools/protocol_visualizer.py analyze capture.bin \
     --rule "slot=0 rate=115200 pins=data do=0x10" \
     --rule "slot=1 rate=2000000 pins=data,clock,frame mode=clocked msb do=0x21" \
-    --frame 0 --frame-wave \
+    --streams --frame 0 --frame-wave \
     --html timeline.html \
     --json-out summary.json
 
 # Filter by DO_ID, lane, slot, mode, flag, time window, or payload hex/ASCII substring
 python3 tools/protocol_visualizer.py analyze capture.bin --do-id 0x21 --min-us 2000 --max-us 3500 --search deadbeef
+
+# Inspect declared signals, widths, timescale, and time span of any IEEE 1364 VCD dump
+python3 tools/protocol_visualizer.py vcd-info sim_dump.vcd --json-out vcd_signals.json
 
 # Demodulate a sampled 8N1 uo[6] digital logic trace (JSON/CSV or IEEE 1364 VCD) into binary DO TLV frames
 python3 tools/protocol_visualizer.py analyze uo_trace.json \
@@ -265,9 +268,19 @@ python3 toolchain/do_parser.py --json capture.bin | \
     python3 tools/protocol_visualizer.py analyze - --format json --html timeline.html
 ```
 
-### Run the Protocol Learner, CRC Hunter, Rule Decoder & Waveform Analyzer
+### Run Assembled `race.s` / `bridge.s` Simulations, Learner, CRC Hunter & Rule Decoder
 
 ```bash
+# Run real assembled examples/race.s (and optional examples/bridge.s) on model/emu_model.Emu,
+# capturing uo[6] DO frames + ui[3:0] learner verdict + IEEE 1364 VCD + offline HTML report
+python3 tools/protocol_visualizer.py simulate \
+    --signal uart --payload "HELLO-RACE-ASIC!" --unit 20 --baud-clocks 20 \
+    --vcd-out sim_race.vcd --html sim_race.html --json-out sim_race.json
+python3 tools/protocol_visualizer.py simulate \
+    --rule "slot=0 clocks=20 pins=data mode=single code=levels do=0x51" \
+    --rule "slot=1 clocks=20 pins=data mode=single code=levels do=0x52" \
+    --signal uart --payload "BRIDGE-TEST!" --unit 20 --bridge-to 1 --html bridge_sim.html
+
 # Analyze a recorded 4-pin ui[3:0] sample file (VCD bus, bit-select/slice, or comma-separated pins; JSON array/object; or CSV)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
 python3 tools/protocol_visualizer.py learn sim_dump.vcd --signal ui_in[3:0] --clock clk --html learned.html
@@ -295,4 +308,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html -
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. min_us=.. max_us=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `streams [width]`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. min_us=.. max_us=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `vcd-info <path>`, `vcd-export <output.vcd>`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

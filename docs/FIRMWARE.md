@@ -63,7 +63,7 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | Relay | clock in up to 4 MHz (found: 5 MHz), the clock out has to be faster; between two frames time for two more bytes | 8 instructions between two bytes. With less time frames are lost as a whole, or leave with a wrong CRC |
 | | a frame leaves some three bytes after it has come | The last two could be the CRC, which must not go on |
 | | a frame that came damaged goes out with a CRC that is wrong in every bit | Its beginning has left before anybody could know |
-| CAN | 1 Mbit/s with 300 ns from one node to the other, whose clock is 0.8 % off | It samples at 3/4 of a bit when it sends, in the middle when it receives. Its acknowledgement begins 4 clocks behind the edge of the slot, 3 of them for the synchroniser |
+| CAN | 1 Mbit/s with 300 ns from one node to the other, whose clock is 0.8 % off | It samples at 3/4 of a bit when it sends, in the middle when it receives. Its acknowledgement begins 4 clocks behind the edge of the slot, 3 of them for the synchroniser. That is by its own clock since the last edge, up to 5 bits ago: against a node whose clock is 0.8 % slow it can begin up to 4 % of a bit early, which is still behind the sample of the bit before |
 | | no error frames, no error counters, no retry: it says what has happened | The receiver fills its 64 instructions. A node that must be able to stop others, or itself, needs more |
 | | the host has 8 bits of time for the next byte of a frame, and to fetch two bytes of the report | Else the frame is broken, and the other nodes see an error |
 | JTAG controller | TCK up to 4 MHz; TDO 2 clocks after the falling edge at 4 MHz, or half a period minus 5 | Synchroniser |

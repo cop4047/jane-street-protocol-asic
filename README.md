@@ -140,8 +140,8 @@ chip on purpose:
 | Scenarios with devices on the pins, RTL and model in lockstep | 168 of 168 pass |
 | Random boards inside the documented limits, on the model | 18,000 of 18,000 pass |
 | Synthesised netlist: loading, all programs and random SPI traffic through the pins | 35 of 35 tests pass |
-| Automatic changes of the RTL, one at a time, that the tests notice | 2,248 of 2,284 |
-| Changes that make no difference, each with a written reason | 36 of 2,284 |
+| Automatic changes of the RTL, one at a time, that the tests notice | 2,488 of 2,526 |
+| Changes that make no difference, each with a written reason | 38 of 2,526 |
 
 The random boards have found two bugs in the programs that all directed tests had passed: a start bit of the UART that could be one clock short, and noise that the Ethernet receiver took for the start of
 a frame.

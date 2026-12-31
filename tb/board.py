@@ -2195,7 +2195,7 @@ class CanNode:
         self.bit, self.sample, self.acks = bit, sample, acks
         self.queue, self.log = deque(), []
         self.out, self.old, self.high, self.busy, self.sending, self.raw = 1, 1, 0, False, None, []
-        self.t0, self.sampled, self.ended = 0.0, True, -1e9
+        self.t0, self.sampled, self.ended, self.moved = 0.0, True, -1e9, 0
 
     def _begin(self, t):
         self.busy, self.bits, self.raw, self.phase, self.t0, self.sampled, self.high = True, [], [], "stuffed", t, False, 0
@@ -2218,7 +2218,8 @@ class CanNode:
 
     def step(self, t, level):
         """One clock: the level of the bus before it.  Gives back what this node drives."""
-        fell, self.old = self.old and not level, level
+        fell, moved, self.old = self.old and not level, self.old != level, level
+        self.moved = t - 1 if moved else self.moved
         if not self.busy:
             if fell and self.high >= 9.5 * self.bit:
                 assert t - 1 - self.ended > 3.1 * self.bit, "less than three bits between two frames"
@@ -2391,7 +2392,10 @@ class Can(Scenario):
         if tx != self.tx and not self.open:
             self.edges.append(self.c)
         if tx < self.tx and self.node.sending and self.node.phase == "ack":
-            assert not self.node.sampled or self.c >= self.node.t0 + self.node.bit - 1, "it acknowledges before the slot"
+            # The chip counts by its own clock since the last edge.  What the two clocks have drifted apart since then is known, and no receiver could do better.  Apart from that it is 3 to 5 clocks
+            # and the delay of the line behind the edge of the slot, whatever the rate.
+            drift = (self.c - self.node.moved) * (1 - self.bit / self.node.bit)
+            assert not self.node.sampled or self.c >= self.node.t0 + self.node.bit - drift + self.delay + 2, "it acknowledges before the slot"
         self.tx, self.low = tx, 0 if tx else self.low + 1
         assert self.low < 6.5 * self.bit, "it does not let go of the bus"
         dev = self.node.step(self.c, self.bus)

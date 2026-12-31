@@ -106,7 +106,7 @@ All 16 programs in `examples/` assemble with `python3 toolchain/asm.py examples/
 * **`examples/learn.s`** — Host-controlled front-end to the `ui[3:0]` hardware learner. Host sends `1 + 16*mask` (`LEARN_ARM`) or `2` (`LEARN_STOP`); thread 0 returns 8 bytes: `learn` (16-bit LE), `roles` (8-bit), `pairs` (16-bit LE), `unit_n` (8-bit), `unit_d` (16-bit LE).
 * **`examples/rules.s`** — Loads the 8-slot rule dictionary (persists across thread stops, cleared on `rst_n`) and sets the `uo[6]` DO UART divider (`BIT - 1`, default `BIT = 20` → 3 Mbaud). Expects 9 bytes per slot matching `toolchain/rules.py` output: `[slot, rule_d_lo, rule_d_hi, rule_n_lo, rule_n_hi, rule_line_lo, rule_line_hi, rule_frame_lo, rule_frame_hi]`.
 * **`examples/race.s`** — Universal 63-instruction receiver running in both threads (even slots on lane 0 / thread 0, odd slots on lane 1 / thread 1). Supports UART (5–8b LSB or 8b MSB), clocked links (1–8b with active-low frame pin), and Manchester bursts (8b + sync header + optional CRC). During a race, pins are remapped by role (`ui0` = data, `ui1` = clock, `ui2` = frame, `ui3` = partner data). Winning lane's confirmed bytes stream out autonomously on `uo[6]` as binary DO frames.
-  * **Recommended slot allocation:** Place UART rules in one lane (and specifically in **odd** slots when `RACE_AUTO` is enabled, since slot 7 belongs to the learner) and clocked/CRC rules in the other lane.
+  * **Recommended slot allocation:** Place UART rules in one lane (and specifically in **odd** slots when `RACE_AUTO` is enabled, since slot 7 belongs to the learner) and clocked/CRC rules in the other lane. Note that behind noise, slot 7 can take the lead even when a dictionary rule also matches, and for an unknown clocked link the learner cannot infer bit order (so an LSB-first clocked link arrives bit-reversed unless specified in a dictionary rule).
 * **`examples/bridge.s`** — Autonomous protocol translator running on thread 1 alongside `race.s -D BRIDGE=1` on thread 0. Confirmed objects cross the 16-word `thread_bridge` atomically (CRC stripped by hardware) and are retransmitted on `uo[3:0]` (role-mapped) using any target rule slot (changeable dynamically by pushing a slot number from the host).
 * **`examples/inline_stamp_relay.s`** — Cut-through clocked-link relay (`ui0`–`ui2` → `uo0`–`uo2`). Thread 0 receives MSB-first bytes with X.25 CRC-16 (`0x8408`, init ones, inverted, residue `0xF0B8`), buffers 2 trailing bytes so the incoming CRC is never forwarded, timestamps frame arrival using `sget z, now`, and forwards payload + 16-bit big-endian timestamp + fresh CRC-16 via thread 1. Damaged or truncated frames emit a non-inverted (guaranteed-invalid) CRC so downstream receivers discard them.
 
@@ -248,9 +248,11 @@ python3 tools/protocol_visualizer.py analyze capture.bin \
 # Filter by DO_ID, lane, slot, mode, flag, or payload hex/ASCII substring
 python3 tools/protocol_visualizer.py analyze capture.bin --do-id 0x21 --search deadbeef
 
-# Demodulate a sampled 8N1 uo[6] digital logic trace directly into binary DO TLV frames
+# Demodulate a sampled 8N1 uo[6] digital logic trace (JSON/CSV or IEEE 1364 VCD) into binary DO TLV frames
 python3 tools/protocol_visualizer.py analyze uo_trace.json \
     --format uart --bit-clocks 20 --bit-index 6 --html timeline.html
+python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
+    --format vcd --signal uo_out --clock clk --bit-clocks 20 --html timeline.html
 
 # Pipe directly from toolchain/do_parser.py --json
 python3 toolchain/do_parser.py --json capture.bin | \
@@ -260,8 +262,9 @@ python3 toolchain/do_parser.py --json capture.bin | \
 ### Run the Protocol Learner, CRC Hunter, Rule Decoder & Waveform Analyzer
 
 ```bash
-# Analyze a recorded 4-pin ui[3:0] sample file (JSON array or CSV integers 0..15)
+# Analyze a recorded 4-pin ui[3:0] sample file (VCD, JSON array/object, or CSV integers 0..15)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
+python3 tools/protocol_visualizer.py learn sim_dump.vcd --signal ui_in --clock clk --html learned.html
 
 # Synthesize and learn built-in signals (uart, spi, manchester, rs485, redundant, usb, silent)
 python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi_learn.html
@@ -282,4 +285,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart] [bit_clocks] [bit_index]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks] [bit_index] [signal] [clock]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

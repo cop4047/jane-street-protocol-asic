@@ -924,3 +924,230 @@ def test_end_to_end_assembled_race_firmware_uo6_capture():
     assert m is not None
     embedded = json.loads(m.group(1))
     assert payload.decode("ascii") in "".join(f["payload_ascii"] for f in embedded["analysis"]["frames"])
+
+
+# ------------------------------------------------------------------ VCD, Rule Panel, Validation & Bridge E2E
+def _make_vcd(
+    samples: list[int],
+    *,
+    sig_name: str = "ui_in",
+    sig_width: int = 8,
+    clk_name: str | None = "clk",
+    scope: tuple[str, ...] = ("tb", "dut"),
+) -> str:
+    """Build a standard IEEE 1364 VCD waveform string for testing."""
+    lines = ["$date today $end", "$version test $end", "$timescale 1ns $end"]
+    for sc in scope:
+        lines.append(f"$scope module {sc} $end")
+    if clk_name:
+        lines.append(f"$var wire 1 ! {clk_name} $end")
+    if sig_width == 1:
+        lines.append(f'$var wire 1 " {sig_name} $end')
+    else:
+        lines.append(f'$var wire {sig_width} " {sig_name} [{sig_width - 1}:0] $end')
+    for _ in scope:
+        lines.append("$upscope $end")
+    lines.append("$enddefinitions $end")
+    lines.append("$dumpvars")
+    if clk_name:
+        lines.append("0!")
+    init_val = samples[0] if samples else 0
+    if sig_width == 1:
+        lines.append(f'{init_val & 1}"')
+    else:
+        lines.append(f'b{init_val:0{sig_width}b} "')
+    lines.append("$end")
+
+    t = 10
+    for val in samples:
+        if clk_name:
+            lines.append(f"#{t}")
+            lines.append("1!")
+            if sig_width == 1:
+                lines.append(f'{val & 1}"')
+            else:
+                lines.append(f'b{val:0{sig_width}b} "')
+            t += 10
+            lines.append(f"#{t}")
+            lines.append("0!")
+            t += 10
+        else:
+            lines.append(f"#{t}")
+            if sig_width == 1:
+                lines.append(f'{val & 1}"')
+            else:
+                lines.append(f'b{val:0{sig_width}b} "')
+            t += 10
+    return "\n".join(lines) + "\n"
+
+
+def test_vcd_waveform_ui_learner_and_uo6_do_decode(tmp_path, capsys):
+    # 1) 4-pin SPI waveform in VCD -> Learner verdict via auto-detected load_waveform_samples & CLI learn
+    spi_samples, _ = pv.synthesize_demo_waveform("spi", unit=12, seed=5)
+    vcd_ui = _make_vcd(spi_samples, sig_name="ui_in", sig_width=8, clk_name="clk")
+    ui_path = tmp_path / "spi_ui.vcd"
+    ui_path.write_text(vcd_ui, encoding="utf-8")
+
+    loaded_ui = pv.load_waveform_samples(str(ui_path))
+    assert loaded_ui == spi_samples
+    verdict = pv.analyze_waveform(loaded_ui)
+    assert verdict.credible and verdict.mode == "clocked"
+    assert verdict.roles == ("data", "clock", "frame", "quiet")
+
+    assert pv.main(["learn", str(ui_path), "--signal", "tb.dut.ui_in", "--clock", "clk"]) == 0
+    assert "clocked" in capsys.readouterr().out
+
+    # 2) 8-bit uo_out VCD -> auto-extracts bit 6 (uo[6]) and decodes DO TLV frames
+    raw_do = make_frame(b"VCD-OK", do_id=0x77, slot=0, flags=WON, ts=321)
+    uo_samples = pv.encode_do_uart_waveform(raw_do, bit_clocks=4, bit_index=6)
+    vcd_uo8 = _make_vcd(uo_samples, sig_name="uo_out", sig_width=8, clk_name="clk")
+    uo8_path = tmp_path / "uo_out.vcd"
+    uo8_path.write_text(vcd_uo8, encoding="utf-8")
+
+    dec8 = pv.load_capture(str(uo8_path), fmt="auto", bit_clocks=4)
+    assert len(dec8.frames) == 1
+    assert dec8.frames[0].do_id == 0x77 and dec8.frames[0].payload == b"VCD-OK"
+
+    assert pv.main(["analyze", str(uo8_path), "--format", "vcd", "--bit-clocks", "4"]) == 0
+    assert "VCD-OK" in capsys.readouterr().out
+
+    # 3) 1-bit scalar uo6 VCD -> auto-extracts bit 0
+    uo1_samples = pv.encode_do_uart_waveform(raw_do, bit_clocks=4, bit_index=None)
+    vcd_uo1 = _make_vcd(uo1_samples, sig_name="uo6", sig_width=1, clk_name="clk")
+    uo1_path = tmp_path / "uo6.vcd"
+    uo1_path.write_text(vcd_uo1, encoding="utf-8")
+    dec1 = pv.load_capture(str(uo1_path), fmt="vcd", bit_clocks=4)
+    assert len(dec1.frames) == 1 and dec1.frames[0].payload == b"VCD-OK"
+
+
+def test_vcd_clockless_xz_and_error_handling(tmp_path):
+    # Clockless VCD with x/z values (x/z map to 0)
+    vcd_text = (
+        "$timescale 1ns $end\n"
+        "$scope module top $end\n"
+        "$var wire 4 ! pins [3:0] $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "$dumpvars\nbxxxx !\n$end\n"
+        "#10\nb0101 !\n"
+        "#20\nb1x1z !\n"
+        "#30\nb1111 !\n"
+    )
+    assert pv.parse_vcd_waveform(vcd_text, clock="auto", mask=0xF) == [0b0101, 0b1010, 0b1111]
+    assert pv.parse_vcd_waveform(vcd_text, clock=None, mask=0xF) == [0b0101, 0b1010, 0b1111]
+
+    with pytest.raises(ValueError, match="missing \\$enddefinitions"):
+        pv.parse_vcd_waveform("$timescale 1ns $end\n")
+    with pytest.raises(ValueError, match="VCD signal 'nope' not found"):
+        pv.parse_vcd_waveform(vcd_text, signal="nope")
+    with pytest.raises(ValueError, match="VCD clock signal 'missing_clk' not found"):
+        pv.parse_vcd_waveform(vcd_text, clock="missing_clk")
+
+    # REPL load vcd and learn vcd
+    raw_do = make_frame(b"RV", do_id=0x19, slot=0, flags=WON, ts=55)
+    uo_samples = pv.encode_do_uart_waveform(raw_do, bit_clocks=4, bit_index=6)
+    vcd_path = tmp_path / "repl.vcd"
+    vcd_path.write_text(_make_vcd(uo_samples, sig_name="uo_out", sig_width=8), encoding="utf-8")
+
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    assert session.run(io.StringIO(f"load {vcd_path} vcd 4\nquit\n")) == 0
+    assert "Loaded 1 frame(s)" in out_buf.getvalue()
+
+
+def test_hex_underscore_autodetect_and_rule_validation_and_filter_preserve(tmp_path):
+    # Hex with underscores auto-detected consistently with decode_do_hex
+    raw = make_frame(b"US", do_id=0x12, slot=0, flags=WON, ts=44)
+    h = raw.hex()
+    spaced = "_".join(h[i : i + 4] for i in range(0, len(h), 4))
+    p_hex = tmp_path / "under.hex"
+    p_hex.write_text(spaced + "\n", encoding="utf-8")
+    dec = pv.load_capture(str(p_hex), fmt="auto")
+    assert len(dec.frames) == 1 and dec.frames[0].payload == b"US"
+
+    # parse_rule_specs validates hardware rule constraints (e.g. clocked needs clock+frame)
+    with pytest.raises(ValueError, match="clock and a frame"):
+        pv.parse_rule_specs(["slot=0 rate=1000000 pins=data mode=clocked"])
+    with pytest.raises(ValueError, match="out of range"):
+        pv.parse_rule_specs(["slot=8 rate=115200 pins=data"])
+
+    # REPL rejects invalid slot/rule and preserves active filter when adding a valid rule
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join(
+        [
+            "demo race",
+            "filter lane=1",
+            "rule slot=9 rate=115200 pins=data",
+            "rule slot=3 mode=clocked pins=data",
+            "rule slot=1 rate=2000000 pins=data,clock,frame mode=clocked msb do=0x21",
+            "quit",
+        ]
+    )
+    assert session.run(io.StringIO(script)) == 0
+    out_txt = out_buf.getvalue()
+    assert "error: slot 9 out of range" in out_txt
+    assert "error: a clocked rule needs a clock and a frame signal" in out_txt
+    assert session.filtered is not None and len(session.filtered.records) == 4
+
+
+def test_html_rule_dictionary_panel_and_single_frame_empty_edge_cases():
+    raw, rmap = pv.synthesize_demo_capture()
+    an = pv.analyze_frames(pv.decode_do_stream(raw), rules_map=rmap)
+    doc = pv.render_html_report(an, title="Rule Dictionary Check")
+
+    assert 'id="sec-rules"' in doc
+    assert 'id="f-export"' in doc
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', doc, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert len(embedded["rules"]) == 3
+    assert [r["slot"] for r in embedded["rules"]] == [0, 1, 2]
+    assert embedded["rules"][2]["crc"] == "crc16+ones+inv"
+    assert embedded["rules"][2]["hw_regs"]["r_left"] == "0xF0B8"
+
+    # Zero-duration single-frame capture & empty capture render valid self-contained HTML
+    single_doc = pv.render_html_report(pv.analyze_frames([DataObject(0x10, 0, WON, 500, b"ONE", time=500)]))
+    empty_doc = pv.render_html_report(pv.analyze_frames([]))
+    for d in (single_doc, empty_doc):
+        assert d.startswith("<!DOCTYPE html>")
+        urls = set(re.findall(r"https?://[^\s'\"<>]+", d))
+        assert urls <= {"http://www.w3.org/2000/svg"}
+
+
+def test_end_to_end_assembled_bridge_and_race_uo6_and_uo3_capture():
+    """Run examples/race.s -D BRIDGE=1 (T0) + examples/bridge.s (T1) on Emu and decode uo[6] + bridged uo[0]."""
+    race_src = open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8").read()
+    bridge_src = open(os.path.join(ROOT, "examples", "bridge.s"), encoding="utf-8").read()
+    p_race = asm.assemble(race_src, defines={"BRIDGE": 1})
+    p_bridge = asm.assemble(bridge_src, defines={"TO": 1})
+
+    emu = Emu()
+    emu.load(0, p_race.words[0])
+    emu.load(1, p_bridge.words[1])
+    # Slot 0 (even, RX on ui0): 3 Mbaud UART (20 clk/bit), DO_ID 0x51
+    # Slot 1 (TX on uo0): 3 Mbaud UART (20 clk/bit)
+    emu.rules.slots[0] = Rule(20, ("data",), do_id=0x51, mode="single").words()
+    emu.rules.slots[1] = Rule(20, ("data",), do_id=0x52, mode="single").words()
+    emu.race.baud = 19  # 20 clocks/bit on uo[6]
+    emu.start(0)
+    emu.start(1)
+
+    payload = b"BRIDGE-TEST!"
+    ui_stream = pv.encode_do_uart_waveform(payload, bit_clocks=20, idle_before=40, idle_after=8000, bit_index=0)
+    uo_samples: list[int] = []
+    for ui_val in ui_stream:
+        emu.step(ui_in=ui_val)
+        uo_samples.append(emu.uo_out)
+
+    # 1) Diagnostic uo[6] DO-frame stream decoded through protocol_visualizer
+    do_res = pv.decode_do_uart_waveform(uo_samples, bit_clocks=20, bit_index=6)
+    assert do_res.framing_errors == 0
+    assert do_res.decoded.damaged == 0
+    assert len(do_res.decoded.frames) >= 1
+    assert do_res.decoded.frames[0].do_id == 0x51
+    assert payload in b"".join(f.payload for f in do_res.decoded.frames)
+
+    # 2) Bridged UART output on uo[0] carries the same payload autonomously
+    bridged_uart = pv.decode_do_uart_waveform(uo_samples, bit_clocks=20, bit_index=0)
+    assert payload in bridged_uart.raw_bytes

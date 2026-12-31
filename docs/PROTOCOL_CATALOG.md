@@ -222,27 +222,34 @@ Evaluates 16 hypotheses simultaneously (`index = 4*p + 2*ones + inverted`) on th
 ### Decode & Visualize a Captured `uo[6]` DO Stream
 
 ```bash
-# Raw binary capture -> ASCII timeline + offline interactive HTML report
+# Raw binary capture -> ASCII timeline + frame TLV dissection + uo[6] 8N1 waveform + offline HTML report
 python3 tools/protocol_visualizer.py analyze capture.bin \
     --rule "slot=0 rate=115200 pins=data do=0x10" \
     --rule "slot=1 rate=2000000 pins=data,clock,frame mode=clocked msb do=0x21" \
-    --frame 0 \
+    --frame 0 --frame-wave \
     --html timeline.html \
     --json-out summary.json
+
+# Demodulate a sampled 8N1 uo[6] digital logic trace directly into binary DO TLV frames
+python3 tools/protocol_visualizer.py analyze uo_trace.json \
+    --format uart --bit-clocks 20 --bit-index 6 --html timeline.html
 
 # Pipe directly from toolchain/do_parser.py --json
 python3 toolchain/do_parser.py --json capture.bin | \
     python3 tools/protocol_visualizer.py analyze - --format json --html timeline.html
 ```
 
-### Run the Protocol Learner & Waveform Analyzer
+### Run the Protocol Learner, CRC Hunter & Waveform Analyzer
 
 ```bash
 # Analyze a recorded 4-pin ui[3:0] sample file (JSON array or CSV integers 0..15)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
 
-# Synthesize and learn built-in signals (uart, spi, manchester, rs485, redundant, usb)
+# Synthesize and learn built-in signals (uart, spi, manchester, rs485, redundant, usb, silent)
 python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi_learn.html
+
+# Run the 16-hypothesis hardware CRC hunter on hex or bitstring frames
+python3 tools/protocol_visualizer.py crc --hex b1d65dd1 4e29a3d9 f0aa555a 35cc96db --html crc.html
 
 # Full end-to-end demo (multi-protocol DO race + SPI learner waveform)
 python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
@@ -254,4 +261,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [bin|hex|json]`, `rule <spec>`, `summary`, `timeline [width]`, `frame <idx>`, `filter [lane=.. slot=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit]`, `crc <bitstring...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart] [bit_clocks]`, `rule <spec>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit]`, `crc <bitstring...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

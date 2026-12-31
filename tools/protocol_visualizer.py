@@ -120,6 +120,29 @@ class DecodeResult:
     total_bytes: int
 
 
+@dataclass(frozen=True)
+class UartDecodeResult:
+    """Result of demodulating an 8N1 uo[6] UART logic trace into binary DO TLV frames."""
+
+    raw_bytes: bytes
+    decoded: DecodeResult
+    bit_clocks: int
+    framing_errors: int
+    total_samples: int
+    byte_offsets: tuple[int, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bit_clocks": self.bit_clocks,
+            "total_samples": self.total_samples,
+            "decoded_uart_bytes": len(self.raw_bytes),
+            "framing_errors": self.framing_errors,
+            "do_frames": len(self.decoded.frames),
+            "skipped_bytes": self.decoded.skipped,
+            "damaged_frames": self.decoded.damaged,
+        }
+
+
 def _frame_time_us(obj: DataObject) -> int:
     """Return unwrapped microsecond timestamp, falling back to raw ts if constructed manually."""
     return obj.time if (obj.time or obj.ts == 0) else obj.ts
@@ -293,6 +316,7 @@ class TimelineAnalysis:
     segments: list[LeadSegment]
     anomalies: list[str]
     rules_map: dict[int, Rule] = field(default_factory=dict)
+    clk_hz: int = DEFAULT_CLK_HZ
 
     def filter(
         self,
@@ -339,7 +363,7 @@ class TimelineAnalysis:
             trailing_bytes=self.trailing_bytes,
             total_bytes=self.total_bytes,
         )
-        return analyze_frames(decoded, rules_map=self.rules_map)
+        return analyze_frames(decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -508,10 +532,90 @@ def decode_do_hex(text: str) -> DecodeResult:
     """Decode whitespace/comment-tolerant hexadecimal text containing DO frames."""
     cleaned_lines = [line.split("#", 1)[0].split(";", 1)[0] for line in text.lstrip("\ufeff").splitlines()]
     joined = re.sub(r"\b0[xX]", "", "\n".join(cleaned_lines))
+    bad = re.search(r"[^0-9a-fA-F\s,:\-_]", joined)
+    if bad:
+        raise ValueError(f"invalid character {bad.group(0)!r} in hex input")
     hex_str = re.sub(r"[^0-9a-fA-F]", "", joined)
     if len(hex_str) % 2:
         raise ValueError(f"hex input has an odd number of hex digits ({len(hex_str)})")
     return decode_do_stream(bytes.fromhex(hex_str))
+
+
+def encode_do_uart_waveform(
+    data: bytes,
+    *,
+    bit_clocks: int = 4,
+    idle_before: int = 4,
+    idle_after: int = 4,
+    bit_index: int | None = None,
+) -> list[int]:
+    """Encode raw DO bytes into an 8N1 idle-high uo[6] UART logic sample trace."""
+    if bit_clocks < 1:
+        raise ValueError("bit_clocks must be >= 1")
+    if idle_before < 0 or idle_after < 0:
+        raise ValueError("idle_before and idle_after must be >= 0")
+    if bit_index is not None and not 0 <= bit_index <= 7:
+        raise ValueError("bit_index must be in 0..7")
+    hi = (1 << bit_index) if bit_index is not None else 1
+    out: list[int] = [hi] * idle_before
+    for byte_val in data:
+        bits = [0] + [(byte_val >> b) & 1 for b in range(8)] + [1]
+        for bit in bits:
+            lvl = hi if bit else 0
+            out.extend([lvl] * bit_clocks)
+    out.extend([hi] * idle_after)
+    return out
+
+
+def decode_do_uart_waveform(
+    samples: Sequence[int],
+    *,
+    bit_clocks: int = 20,
+    bit_index: int | None = None,
+) -> UartDecodeResult:
+    """Demodulate an 8N1 idle-high uo[6] UART trace and decode its binary DO TLV frames."""
+    if bit_clocks < 1:
+        raise ValueError("bit_clocks must be >= 1")
+    if bit_index is not None and not 0 <= bit_index <= 7:
+        raise ValueError("bit_index must be in 0..7")
+    shift = bit_index if bit_index is not None else 0
+    bits = [(int(s) >> shift) & 1 for s in samples]
+    n = len(bits)
+    raw = bytearray()
+    offsets: list[int] = []
+    framing_errors = 0
+    i = 0
+    half = bit_clocks // 2
+    while i < n:
+        if bits[i] == 0:
+            first_data = i + bit_clocks + half
+            stop_idx = i + 9 * bit_clocks + half
+            if stop_idx >= n:
+                break
+            val = 0
+            for b in range(8):
+                val |= bits[first_data + b * bit_clocks] << b
+            if bits[stop_idx] == 1:
+                raw.append(val)
+                offsets.append(i)
+                i = stop_idx
+            else:
+                framing_errors += 1
+                i = stop_idx + 1
+                while i < n and bits[i] == 0:
+                    i += 1
+        else:
+            i += 1
+    raw_bytes = bytes(raw)
+    decoded = decode_do_stream(raw_bytes)
+    return UartDecodeResult(
+        raw_bytes=raw_bytes,
+        decoded=decoded,
+        bit_clocks=bit_clocks,
+        framing_errors=framing_errors,
+        total_samples=n,
+        byte_offsets=tuple(offsets),
+    )
 
 
 def decode_do_jsonl(text: str) -> DecodeResult:
@@ -555,8 +659,14 @@ def decode_do_jsonl(text: str) -> DecodeResult:
     return DecodeResult(frames=frames, skipped=0, damaged=0, trailing_bytes=b"", total_bytes=total_wire)
 
 
-def load_capture(source: str | bytes, *, fmt: str = "auto") -> DecodeResult:
-    """Load a binary, hex, or JSONL DO-frame capture from bytes, path, or '-' (stdin)."""
+def load_capture(
+    source: str | bytes,
+    *,
+    fmt: str = "auto",
+    bit_clocks: int = 20,
+    bit_index: int | None = None,
+) -> DecodeResult:
+    """Load a binary, hex, JSONL, or 8N1 uo[6] UART waveform DO-frame capture."""
     if isinstance(source, (bytes, bytearray)):
         raw = bytes(source)
     elif source == "-":
@@ -571,6 +681,9 @@ def load_capture(source: str | bytes, *, fmt: str = "auto") -> DecodeResult:
         return decode_do_hex(raw.decode("utf-8"))
     if fmt == "json":
         return decode_do_jsonl(raw.decode("utf-8"))
+    if fmt == "uart":
+        samples = _parse_int_samples(raw.decode("utf-8-sig"), mask=0xFF)
+        return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
     if fmt != "auto":
         raise ValueError(f"unknown capture format '{fmt}'")
 
@@ -656,6 +769,7 @@ def analyze_frames(
             obj.slot,
             {
                 "lane": obj.lane,
+                "lanes_seen": set(),
                 "do_ids": set(),
                 "modes": set(),
                 "frames": 0,
@@ -667,6 +781,7 @@ def analyze_frames(
                 "errors": 0,
             },
         )
+        sa["lanes_seen"].add(obj.lane)
         sa["do_ids"].add(obj.do_id)
         sa["modes"].add(obj.mode)
         sa["frames"] += 1
@@ -781,6 +896,11 @@ def analyze_frames(
     if err_frames:
         anomalies.append(f"{err_frames} frame(s) report bad-word errors since previous frame (FLAGS bit 5: errors)")
 
+    for k, v in sorted(slot_acc.items()):
+        if len(v["lanes_seen"]) > 1:
+            lane_list = ", ".join(str(x) for x in sorted(v["lanes_seen"]))
+            anomalies.append(f"Slot {k} appeared on multiple lanes ({lane_list})")
+
     return TimelineAnalysis(
         records=records,
         skipped=skipped,
@@ -798,6 +918,7 @@ def analyze_frames(
         segments=segments,
         anomalies=anomalies,
         rules_map=rules_dict,
+        clk_hz=clk_hz,
     )
 
 
@@ -999,30 +1120,67 @@ def analyze_crc_frames(bit_frames: Sequence[Sequence[int]]) -> CrcHuntResult:
     )
 
 
-def load_waveform_samples(path: str) -> list[int]:
-    """Load 4-pin ui[3:0] samples from JSON array/object, CSV, or whitespace-separated integers ('-' for stdin)."""
-    if path == "-":
-        text = sys.stdin.read().lstrip("\ufeff").strip()
-    else:
-        with open(path, "r", encoding="utf-8-sig") as fh:
-            text = fh.read().strip()
-    if not text:
+def parse_crc_frame_tokens(
+    tokens: Sequence[str],
+    *,
+    hex_mode: bool = False,
+    lsb_first: bool = False,
+) -> list[list[int]]:
+    """Parse CLI/REPL frame tokens into bit lists for model/emu_model.CrcHunter."""
+    bit_frames: list[list[int]] = []
+    for token in tokens:
+        cleaned = token.replace("_", "").replace(" ", "")
+        if not cleaned:
+            raise ValueError(f"empty frame token {token!r}")
+        if hex_mode:
+            cleaned = re.sub(r"^0[xX]", "", cleaned)
+            if len(cleaned) % 2 or re.search(r"[^0-9a-fA-F]", cleaned):
+                raise ValueError(f"invalid hex frame {token!r}")
+            raw = bytes.fromhex(cleaned)
+            bits: list[int] = []
+            for byte_val in raw:
+                if lsb_first:
+                    bits.extend((byte_val >> b) & 1 for b in range(8))
+                else:
+                    bits.extend((byte_val >> b) & 1 for b in range(7, -1, -1))
+            bit_frames.append(bits)
+        else:
+            if any(ch not in "01" for ch in cleaned):
+                raise ValueError(f"invalid bitstring {token!r} (expected only 0 and 1)")
+            bit_frames.append([int(ch) for ch in cleaned])
+    return bit_frames
+
+
+def _parse_int_samples(text: str, *, mask: int = 0xF) -> list[int]:
+    """Parse integer logic samples from JSON array/object, CSV, or whitespace-delimited text."""
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
         return []
-    if text.startswith("[") or text.startswith("{"):
-        data = json.loads(text)
+    if stripped.startswith("[") or stripped.startswith("{"):
+        data = json.loads(stripped)
         if isinstance(data, dict) and isinstance(data.get("samples"), list):
             data = data["samples"]
         if not isinstance(data, list):
-            raise ValueError("JSON waveform must be a list of integers (0..15) or an object with a 'samples' list")
-        return [int(v) & 0xF for v in data]
+            raise ValueError("JSON waveform must be a list of integers or an object with a 'samples' list")
+        return [int(v) & mask for v in data]
     samples: list[int] = []
-    for raw_line in text.splitlines():
+    for raw_line in stripped.splitlines():
         line = raw_line.split("#", 1)[0]
         for token in re.split(r"[\s,;]+", line):
             if not token:
                 continue
-            samples.append(int(token, 0) & 0xF)
+            samples.append(int(token, 0) & mask)
     return samples
+
+
+def load_waveform_samples(path: str, *, mask: int = 0xF) -> list[int]:
+    """Load logic samples from JSON array/object, CSV, or whitespace-separated integers ('-' for stdin)."""
+    if path == "-":
+        text = sys.stdin.read()
+    else:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            text = fh.read()
+    return _parse_int_samples(text, mask=mask)
 
 
 # ------------------------------------------------------------------ Demo synthesizers
@@ -1379,6 +1537,64 @@ def render_ascii_frame_detail(record: FrameRecord) -> str:
     return "\n".join(lines)
 
 
+def _tlv_field_label(byte_index: int, total_bytes: int) -> str:
+    """Return the TLV field tag for wire byte `byte_index` of a DO frame."""
+    if byte_index == 0:
+        return "SYNC0"
+    if byte_index == 1:
+        return "SYNC1"
+    if byte_index == 2:
+        return "DO_ID"
+    if byte_index == 3:
+        return "SLOT"
+    if byte_index == 4:
+        return "FLAGS"
+    if byte_index == 5:
+        return "TS_LO"
+    if byte_index == 6:
+        return "TS_HI"
+    if byte_index == 7:
+        return "LEN"
+    if byte_index == total_bytes - 1:
+        return "CRC8"
+    return f"V{byte_index - 8}"
+
+
+def render_ascii_do_waveform(record: FrameRecord, *, bytes_per_row: int = 6) -> str:
+    """Render an annotated 8N1 uo[6] bit-level wire waveform for a single DO TLV frame."""
+    raw = record.wire_bytes
+    per_row = max(int(bytes_per_row), 1)
+    lines = [
+        f"DO Frame #{record.index} uo[6] 8N1 UART Wire Waveform ({len(raw)} bytes = {len(raw) * 10} bit times, LSB-first)",
+        "  Legend: S=start(0)  0..7=data bits LSB->MSB  P=stop(1)  /=rise  \\=fall  -=high  _=low",
+    ]
+    total = len(raw)
+    for row_start in range(0, total, per_row):
+        chunk = raw[row_start : row_start + per_row]
+        hdr_parts: list[str] = []
+        wave_parts: list[str] = []
+        bit_parts: list[str] = []
+        prev = 1  # idle high
+        for offset, byte_val in enumerate(chunk):
+            idx = row_start + offset
+            tag = f"{_tlv_field_label(idx, total)}:{byte_val:02X}"
+            hdr_parts.append(f"{tag:<10}")
+            bits = [0] + [(byte_val >> b) & 1 for b in range(8)] + [1]
+            chars: list[str] = []
+            for bit in bits:
+                if bit != prev:
+                    chars.append("/" if bit else "\\")
+                else:
+                    chars.append("-" if bit else "_")
+                prev = bit
+            wave_parts.append("".join(chars))
+            bit_parts.append("S01234567P")
+        lines.append(f"  [{row_start:>2}..{row_start + len(chunk) - 1:<2}] " + " ".join(hdr_parts))
+        lines.append("    uo6  |" + "|".join(wave_parts) + "|")
+        lines.append("    bits  " + " ".join(bit_parts))
+    return "\n".join(lines)
+
+
 def render_ascii_waveform(
     samples: Sequence[int],
     *,
@@ -1488,7 +1704,14 @@ def render_ascii_crc(result: CrcHuntResult) -> str:
 # ------------------------------------------------------------------ Self-Contained HTML Renderer
 def _safe_json_for_script(obj: Any) -> str:
     """Serialize JSON safe for inline <script> embedding (no raw </script> breakout)."""
-    return json.dumps(obj, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return (
+        json.dumps(obj, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _downsample_waveform_for_html(samples: Sequence[int], max_points: int) -> tuple[list[int], int]:
@@ -1884,18 +2107,80 @@ pre.mono-box {{
       }}).join("");
 
       const bits = frame.flags_raw.toString(2).padStart(8, "0");
+      const modeVal = (frame.flags_raw >> 6) & 3;
+      const flagDetail = "mode=" + modeVal + "(" + frame.mode + ") lane=" + frame.lane
+        + " won=" + (frame.flags_raw & 1) + " lost_lead=" + ((frame.flags_raw >> 1) & 1)
+        + " lost=" + ((frame.flags_raw >> 3) & 1) + " merged=" + ((frame.flags_raw >> 4) & 1)
+        + " errors=" + ((frame.flags_raw >> 5) & 1);
       body.innerHTML =
         '<div style="font-family:var(--mono);font-size:0.9rem;margin-bottom:6px;"><strong>Frame #' + frame.index + '</strong> &mdash; DO ' + esc(frame.do_id_hex)
         + ' | Slot ' + frame.slot + ' | Lane ' + frame.lane + ' | ' + esc(frame.mode) + '</div>'
         + (frame.rule_label ? '<div style="color:var(--cyan);font-family:var(--mono);font-size:0.8rem;margin-bottom:6px;">Rule: ' + esc(frame.rule_label) + '</div>' : '')
         + '<div class="tlv-bytes">' + chips + '</div>'
+        + '<div style="font-size:0.78rem;color:var(--muted);margin:8px 0 4px 0;font-family:var(--mono);">uo[6] 8N1 UART Wire Waveform (' + rawBytes.length + ' B &times; 10 bits, LSB-first)</div>'
+        + '<div class="svg-box"><svg id="frame-wave-svg" width="600" height="72"></svg></div>'
         + '<pre class="mono-box">'
         + 'Time     : ' + frame.time_us + ' us (+' + frame.delta_us + ' us, raw ts=0x' + frame.ts_raw.toString(16).padStart(4, "0").toUpperCase() + ')\\n'
         + 'FLAGS    : ' + esc(frame.flags_hex) + ' (0b' + bits + ') [' + esc(frame.flags.join(", ") || "none") + ']\\n'
+        + '           ' + esc(flagDetail) + '\\n'
         + 'Payload  : [' + frame.length + ' B] ' + esc(frame.payload_hex || "(empty)") + '\\n'
         + 'ASCII    : ' + esc(frame.payload_ascii || "(empty)") + '\\n'
         + 'CRC-8    : ' + esc(frame.crc8_hex) + ' (SMBUS poly 0x07 verified)'
         + '</pre>';
+
+      // Render bit-level uo[6] 8N1 UART waveform SVG for this frame
+      const fwSvg = document.getElementById("frame-wave-svg");
+      if (fwSvg && rawBytes.length) {{
+        const bitW = 5.5, padL = 36, yHi = 22, yLo = 46;
+        const totalBits = rawBytes.length * 10 + 4;
+        const fwW = Math.max(420, Math.round(padL + totalBits * bitW + 12));
+        fwSvg.setAttribute("width", String(fwW));
+        fwSvg.setAttribute("height", "72");
+        fwSvg.appendChild(svgEl("text", {{ x: 6, y: 37, fill: "#8b949e", "font-size": 10 }}, "uo6"));
+        let cursor = padL;
+        // 2 idle-high bit times before SYNC0
+        fwSvg.appendChild(svgEl("polyline", {{ points: cursor + "," + yHi + " " + (cursor + 2 * bitW) + "," + yHi, fill: "none", stroke: "#484f58", "stroke-width": 1.4 }}));
+        cursor += 2 * bitW;
+        let prevBit = 1;
+        rawBytes.forEach((hexByte, idx) => {{
+          const val = parseInt(hexByte, 16);
+          let col = "#3fb950", lbl = "V" + (idx - 8);
+          if (idx < 2) {{ col = "#58a6ff"; lbl = idx === 0 ? "S0" : "S1"; }}
+          else if (idx === 2) {{ col = "#39c5cf"; lbl = "DO"; }}
+          else if (idx === 3) {{ col = "#39c5cf"; lbl = "SL"; }}
+          else if (idx === 4) {{ col = "#39c5cf"; lbl = "FL"; }}
+          else if (idx === 5) {{ col = "#39c5cf"; lbl = "T0"; }}
+          else if (idx === 6) {{ col = "#39c5cf"; lbl = "T1"; }}
+          else if (idx === 7) {{ col = "#39c5cf"; lbl = "LN"; }}
+          else if (idx === rawBytes.length - 1) {{ col = "#bc8cff"; lbl = "C8"; }}
+          const xStart = cursor;
+          const bRect = svgEl("rect", {{ x: xStart, y: 16, width: 10 * bitW, height: 36, fill: col, "fill-opacity": 0.08, stroke: "#21262d", "stroke-width": 0.7 }});
+          bRect.appendChild(svgEl("title", {{}}, lbl + " = 0x" + hexByte.toUpperCase() + " (0b" + val.toString(2).padStart(8, "0") + ")"));
+          fwSvg.appendChild(bRect);
+          fwSvg.appendChild(svgEl("text", {{ x: xStart + 5 * bitW, y: 12, fill: col, "font-size": 9, "text-anchor": "middle" }}, lbl));
+          fwSvg.appendChild(svgEl("text", {{ x: xStart + 5 * bitW, y: 64, fill: "#8b949e", "font-size": 9, "text-anchor": "middle" }}, hexByte.toUpperCase()));
+          const bitsArr = [0];
+          for (let b = 0; b < 8; b++) bitsArr.push((val >> b) & 1);
+          bitsArr.push(1);
+          const pts = [];
+          bitsArr.forEach((bit, bi) => {{
+            const x0 = xStart + bi * bitW;
+            const x1 = x0 + bitW;
+            const y = bit ? yHi : yLo;
+            if (bi === 0) {{
+              if (prevBit !== bit) pts.push(x0.toFixed(1) + "," + (prevBit ? yHi : yLo));
+            }} else if (bitsArr[bi - 1] !== bit) {{
+              pts.push(x0.toFixed(1) + "," + (bitsArr[bi - 1] ? yHi : yLo));
+            }}
+            pts.push(x0.toFixed(1) + "," + y);
+            pts.push(x1.toFixed(1) + "," + y);
+            prevBit = bit;
+          }});
+          fwSvg.appendChild(svgEl("polyline", {{ points: pts.join(" "), fill: "none", stroke: col, "stroke-width": 1.6 }}));
+          cursor += 10 * bitW;
+        }});
+        fwSvg.appendChild(svgEl("polyline", {{ points: cursor + "," + yHi + " " + (cursor + 2 * bitW) + "," + yHi, fill: "none", stroke: "#484f58", "stroke-width": 1.4 }}));
+      }}
     }}
 
     function getFiltered() {{
@@ -1967,8 +2252,15 @@ pre.mono-box {{
           && (fMode.value === "all" || seg.mode === fMode.value);
         const fillOp = segMatch ? 0.22 : 0.06;
         const strokeOp = segMatch ? 1.0 : 0.25;
-        svg.appendChild(svgEl("rect", {{ x: x0, y: y, width: x1 - x0, height: 34, fill: col, "fill-opacity": fillOp, stroke: col, "stroke-opacity": strokeOp, "stroke-width": 1.2, rx: 4 }}));
-        svg.appendChild(svgEl("text", {{ x: x0 + 4, y: y + 13, fill: col, "fill-opacity": strokeOp, "font-size": 10 }}, "S" + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0")));
+        const segW = x1 - x0;
+        const segRect = svgEl("rect", {{ x: x0, y: y, width: segW, height: 34, fill: col, "fill-opacity": fillOp, stroke: col, "stroke-opacity": strokeOp, "stroke-width": 1.2, rx: 4 }});
+        segRect.appendChild(svgEl("title", {{}}, "Lane " + seg.lane + " Slot " + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0") + " (" + seg.mode + ") " + seg.start_us + ".." + seg.end_us + " us, " + seg.frame_count + " frames, " + seg.byte_count + " B"));
+        svg.appendChild(segRect);
+        if (segW >= 62) {{
+          svg.appendChild(svgEl("text", {{ x: x0 + 4, y: y + 13, fill: col, "fill-opacity": strokeOp, "font-size": 10 }}, "S" + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0")));
+        }} else if (segW >= 20) {{
+          svg.appendChild(svgEl("text", {{ x: x0 + 3, y: y + 13, fill: col, "fill-opacity": strokeOp, "font-size": 10 }}, "S" + seg.slot));
+        }}
       }});
 
       // Individual frames
@@ -2032,11 +2324,25 @@ pre.mono-box {{
       const maxStart = Math.max(samples.length - winSize, 0);
       const startIdx = Math.round((Number(wPan.value) / 100) * maxStart);
       const slice = samples.slice(startIdx, startIdx + winSize);
-      wInfo.textContent = "Cycles " + (startIdx * step) + " .. " + ((startIdx + slice.length - 1) * step) + " (step=" + step + " clk)";
+      const winStartCyc = startIdx * step;
+      const winEndCyc = (startIdx + slice.length - 1) * step;
+      wInfo.textContent = "Cycles " + winStartCyc + " .. " + winEndCyc + " (step=" + step + " clk)";
 
-      const W = 1080, H = 215, padL = 110, padR = 20, innerW = W - padL - padR;
+      const W = 1080, H = 225, padL = 110, padR = 20, innerW = W - padL - padR;
       wSvg.setAttribute("width", String(W));
       wSvg.setAttribute("height", String(H));
+
+      // Overlay Learner FSM state-transition markers inside the visible window
+      if (DATA.verdict && Array.isArray(DATA.verdict.transitions)) {{
+        const spanCyc = Math.max(winEndCyc - winStartCyc, 1);
+        DATA.verdict.transitions.forEach((tr) => {{
+          if (tr.cycle >= winStartCyc && tr.cycle <= winEndCyc) {{
+            const tx = padL + ((tr.cycle - winStartCyc) / spanCyc) * innerW;
+            wSvg.appendChild(svgEl("line", {{ x1: tx.toFixed(1), y1: 16, x2: tx.toFixed(1), y2: H - 8, stroke: "#d29922", "stroke-dasharray": "3,3", "stroke-opacity": 0.65 }}));
+            wSvg.appendChild(svgEl("text", {{ x: (tx + 3).toFixed(1), y: 12, fill: "#d29922", "font-size": 9 }}, tr.to));
+          }}
+        }});
+      }}
 
       for (let pin = 0; pin < 4; pin++) {{
         const yHi = 24 + pin * 46;
@@ -2158,11 +2464,12 @@ class InteractiveSession:
             self._emit(
                 "Commands:\n"
                 "  demo [race|uart|spi|manchester|rs485|redundant|usb]   load demo capture or signal\n"
-                "  load <path> [auto|bin|hex|json]                       load DO capture file\n"
+                "  load <path> [auto|bin|hex|json|uart] [bit_clocks]     load DO capture or uo[6] UART trace\n"
                 "  rule <slot=... ...>                                   add a toolchain/rules.py slot annotation\n"
                 "  summary                                               show current DO analysis summary\n"
                 "  timeline [width]                                      render ASCII DO timeline\n"
                 "  frame <idx>                                           dissect a single DO frame's TLV bytes\n"
+                "  frame-wave <idx>                                      render uo[6] 8N1 bit-level waveform of frame\n"
                 "  filter [lane=N slot=N mode=M flag=F text=S | clear]   filter active DO frames\n"
                 "  learn <kind|path> [unit]                              run Learner on demo signal or sample file\n"
                 "  crc <bitstring> [bitstring ...]                       run 16-hypothesis CrcHunter on bit frames\n"
@@ -2194,10 +2501,11 @@ class InteractiveSession:
 
             if cmd == "load":
                 if not args:
-                    self._emit("usage: load <path> [auto|bin|hex|json]")
+                    self._emit("usage: load <path> [auto|bin|hex|json|uart] [bit_clocks]")
                     return True
                 fmt = args[1] if len(args) > 1 else "auto"
-                self.decoded = load_capture(args[0], fmt=fmt)
+                bit_clocks = int(args[2]) if len(args) > 2 else 20
+                self.decoded = load_capture(args[0], fmt=fmt, bit_clocks=bit_clocks)
                 self.analysis = analyze_frames(self.decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
                 self.filtered = self.analysis
                 self._emit(
@@ -2235,16 +2543,19 @@ class InteractiveSession:
                     self._emit(render_ascii_timeline(target, width=w))
                 return True
 
-            if cmd == "frame":
+            if cmd in ("frame", "frame-wave"):
                 target = self.filtered or self.analysis
                 if target is None or not args:
-                    self._emit("usage: frame <index>")
+                    self._emit(f"usage: {cmd} <index>")
                     return True
                 idx = int(args[0])
                 if not 0 <= idx < len(target.records):
                     self._emit(f"error: frame index {idx} out of range 0..{len(target.records) - 1}")
                     return True
-                self._emit(render_ascii_frame_detail(target.records[idx]))
+                if cmd == "frame-wave":
+                    self._emit(render_ascii_do_waveform(target.records[idx]))
+                else:
+                    self._emit(render_ascii_frame_detail(target.records[idx]))
                 return True
 
             if cmd == "filter":
@@ -2291,12 +2602,7 @@ class InteractiveSession:
                 if not args:
                     self._emit("usage: crc <0101...> [0101...]")
                     return True
-                bit_frames: list[list[int]] = []
-                for token in args:
-                    cleaned = token.replace("_", "").replace(" ", "")
-                    if not cleaned or any(ch not in "01" for ch in cleaned):
-                        raise ValueError(f"invalid bitstring '{token}' (expected only 0 and 1)")
-                    bit_frames.append([int(ch) for ch in cleaned])
+                bit_frames = parse_crc_frame_tokens(args)
                 self.crc_result = analyze_crc_frames(bit_frames)
                 self._emit(render_ascii_crc(self.crc_result))
                 return True
@@ -2372,9 +2678,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--clk", type=int, default=DEFAULT_CLK_HZ, help="core clock frequency in Hz (default %(default)s)")
     sub = ap.add_subparsers(dest="command")
 
-    p_an = sub.add_parser("analyze", help="decode binary/hex/JSONL DO frames and render ASCII/HTML timelines")
+    p_an = sub.add_parser("analyze", help="decode binary/hex/JSONL/UART DO frames and render ASCII/HTML timelines")
     p_an.add_argument("source", nargs="?", default="-", help="capture file or '-' for stdin")
-    p_an.add_argument("--format", choices=("auto", "bin", "hex", "json"), default="auto", help="input format")
+    p_an.add_argument("--format", choices=("auto", "bin", "hex", "json", "uart"), default="auto", help="input format")
+    p_an.add_argument("--bit-clocks", type=int, default=20, help="clocks per UART bit for --format uart (default %(default)s)")
+    p_an.add_argument("--bit-index", type=int, default=None, help="bit index 0..7 to extract from multi-bit samples for --format uart")
     p_an.add_argument("--rule", action="append", default=[], help="toolchain/rules.py slot spec (repeatable)")
     p_an.add_argument("--lane", type=int, choices=(0, 1), default=None, help="filter to a single lane")
     p_an.add_argument("--slot", type=int, default=None, help="filter to a single slot (0..7)")
@@ -2382,6 +2690,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--flag", choices=FLAG_NAMES, default=None, help="filter to frames having a flag")
     p_an.add_argument("--width", type=int, default=96, help="ASCII output width")
     p_an.add_argument("--frame", type=int, default=None, help="also print detailed TLV dissection of frame N")
+    p_an.add_argument("--frame-wave", action="store_true", help="also print uo[6] 8N1 bit-level waveform for --frame N")
     p_an.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
     p_an.add_argument("--json-out", metavar="PATH", help="write JSON telemetry summary")
     p_an.add_argument("--title", default="DO-Frame Protocol Timeline", help="HTML report title")
@@ -2392,10 +2701,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ln.add_argument("--unit", type=int, default=16, help="clocks per symbol for --demo (default %(default)s)")
     p_ln.add_argument("--seed", type=int, default=7, help="RNG seed for --demo")
     p_ln.add_argument("--mask", type=int, default=0, help="4-bit learner pin mask (0=all four)")
+    p_ln.add_argument("--stop-cycle", type=int, default=None, help="issue LEARN_STOP at this cycle")
     p_ln.add_argument("--step", type=int, default=2, help="clocks per ASCII waveform column")
     p_ln.add_argument("--width", type=int, default=72, help="ASCII waveform columns")
     p_ln.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
     p_ln.add_argument("--title", default="Protocol Learner Waveform Analysis", help="HTML report title")
+
+    p_crc = sub.add_parser("crc", help="run the 16-hypothesis hardware CrcHunter on decoded frames")
+    p_crc.add_argument("frames", nargs="+", help="frame bitstrings (0/1) or hex bytes with --hex")
+    p_crc.add_argument("--hex", action="store_true", help="interpret frame arguments as hex bytes instead of bitstrings")
+    p_crc.add_argument("--lsb", action="store_true", help="with --hex, feed each byte LSB-first instead of MSB-first")
+    p_crc.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
+    p_crc.add_argument("--json-out", metavar="PATH", help="write JSON CRC hunter summary")
+    p_crc.add_argument("--title", default="CRC Hunter Analysis", help="HTML report title")
 
     p_dm = sub.add_parser("demo", help="run a self-contained multi-protocol race + waveform demo")
     p_dm.add_argument("--signal", choices=("uart", "spi", "manchester", "rs485", "redundant", "usb"), default="spi")
@@ -2421,7 +2739,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.command == "analyze":
             rmap = parse_rule_specs(args.rule)
-            decoded = load_capture(args.source, fmt=args.format)
+            decoded = load_capture(
+                args.source,
+                fmt=args.format,
+                bit_clocks=args.bit_clocks,
+                bit_index=args.bit_index,
+            )
             analysis = analyze_frames(decoded, rules_map=rmap, clk_hz=args.clk)
             if any(v is not None for v in (args.lane, args.slot, args.mode, args.flag)):
                 analysis = analysis.filter(lane=args.lane, slot=args.slot, mode=args.mode, flag=args.flag)
@@ -2431,6 +2754,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise ValueError(f"frame index {args.frame} out of range")
                 print()
                 print(render_ascii_frame_detail(analysis.records[args.frame]))
+                if args.frame_wave:
+                    print()
+                    print(render_ascii_do_waveform(analysis.records[args.frame]))
             if args.html:
                 doc = render_html_report(analysis, title=args.title, clk_hz=args.clk)
                 with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
@@ -2448,7 +2774,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rest = None
             else:
                 raise ValueError("specify a sample file or --demo <kind>")
-            verdict = analyze_waveform(samples, rest=rest, pin_mask=args.mask, clk_hz=args.clk)
+            verdict = analyze_waveform(
+                samples,
+                rest=rest,
+                pin_mask=args.mask,
+                stop_cycle=args.stop_cycle,
+                clk_hz=args.clk,
+            )
             print(render_ascii_verdict(verdict, clk_hz=args.clk))
             print()
             print(render_ascii_waveform(samples, verdict=verdict, width=args.width, step=args.step))
@@ -2456,6 +2788,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 doc = render_html_report(waveform=samples, verdict=verdict, title=args.title, clk_hz=args.clk)
                 with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(doc)
+            return 0
+
+        if args.command == "crc":
+            bit_frames = parse_crc_frame_tokens(args.frames, hex_mode=args.hex, lsb_first=args.lsb)
+            result = analyze_crc_frames(bit_frames)
+            print(render_ascii_crc(result))
+            if args.html:
+                doc = render_html_report(crc_result=result, title=args.title, clk_hz=args.clk)
+                with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(doc)
+            if args.json_out:
+                with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(result.to_dict(), fh, indent=2)
             return 0
 
         if args.command == "demo":

@@ -571,3 +571,155 @@ def test_render_ascii_crc_and_repl_crc_and_learn_file(tmp_path):
     assert "CRC HUNTER RESULT  [UNIQUE]" in transcript
     assert session.crc_result is not None and session.crc_result.unique
     assert session.crc_result.best is not None and session.crc_result.best.key == "crc8"
+
+
+# ------------------------------------------------------------------ uo[6] UART DO-Frame Waveforms & CRC CLI
+@pytest.mark.parametrize("bit_clocks", [1, 4, 10, 20])
+def test_do_uart_waveform_encode_decode_roundtrip(bit_clocks):
+    raw, _ = pv.synthesize_demo_capture()
+    trace_1b = pv.encode_do_uart_waveform(raw, bit_clocks=bit_clocks, idle_before=bit_clocks * 2, idle_after=bit_clocks * 2)
+    res_1b = pv.decode_do_uart_waveform(trace_1b, bit_clocks=bit_clocks)
+    assert res_1b.framing_errors == 0
+    assert res_1b.raw_bytes == raw
+    assert len(res_1b.decoded.frames) == 10
+    assert len(res_1b.byte_offsets) == len(raw)
+
+    # Multi-bit uo[7:0] trace with uo[6] at bit_index=6 (plus unrelated noise on other uo bits)
+    trace_8b = [v | 0xA5 for v in pv.encode_do_uart_waveform(raw, bit_clocks=bit_clocks, bit_index=6)]
+    res_8b = pv.decode_do_uart_waveform(trace_8b, bit_clocks=bit_clocks, bit_index=6)
+    assert res_8b.framing_errors == 0
+    assert res_8b.raw_bytes == raw
+    assert res_8b.decoded.frames == res_1b.decoded.frames
+    assert res_8b.to_dict()["do_frames"] == 10
+
+
+def test_do_uart_waveform_detects_framing_error_and_recovers():
+    good1 = make_frame(b"OK1", do_id=0x10, slot=0, flags=WON, ts=10)
+    good2 = make_frame(b"OK2", do_id=0x10, slot=0, flags=0, ts=20)
+    # Insert one byte with a corrupted stop bit (0 instead of 1) between two valid frames
+    bit_clocks = 4
+    w1 = pv.encode_do_uart_waveform(good1, bit_clocks=bit_clocks, idle_before=4, idle_after=4)
+    bad_byte = [0] * (10 * bit_clocks)  # start=0, data=0, stop=0 -> framing error
+    w2 = pv.encode_do_uart_waveform(good2, bit_clocks=bit_clocks, idle_before=4, idle_after=4)
+
+    res = pv.decode_do_uart_waveform(w1 + bad_byte + w2, bit_clocks=bit_clocks)
+    assert res.framing_errors == 1
+    assert [f.payload for f in res.decoded.frames] == [b"OK1", b"OK2"]
+
+
+def test_end_to_end_race_uo6_via_decode_do_uart_waveform():
+    """Verify pv.decode_do_uart_waveform directly demodulates model/emu_model.Race uo6 output."""
+    rules_hw = Rules()
+    rules_hw.slots[0] = Rule(20, ("data",), do_id=0x5A, mode="single").words()
+    learner = Learner()
+    race = Race(rules_hw)
+    bit_clocks = 4
+    race.step((1, 1), False, [Race.ON, None], [None, None], bit_clocks - 1, learner)
+
+    uo_samples: list[int] = []
+    for byte_val in b"WAVE-UO6!":
+        race.step((1, 1), True, [None, None], [byte_val, None], None, learner)
+        uo_samples.append(race.tx << 6)
+        race.step((1, 1), False, [Race.GOOD, None], [None, None], None, learner)
+        uo_samples.append(race.tx << 6)
+    for _ in range(3600):
+        race.step((1, 1), False, [None, None], [None, None], None, learner)
+        uo_samples.append(race.tx << 6)
+
+    uart_res = pv.decode_do_uart_waveform(uo_samples, bit_clocks=bit_clocks, bit_index=6)
+    assert uart_res.framing_errors == 0
+    assert uart_res.decoded.damaged == 0
+    assert len(uart_res.decoded.frames) >= 1
+    assert uart_res.decoded.frames[0].do_id == 0x5A
+    assert b"WAVE-UO6!" in b"".join(f.payload for f in uart_res.decoded.frames)
+
+
+def test_render_ascii_do_waveform_and_html_frame_wave_svg():
+    raw, rmap = pv.synthesize_demo_capture()
+    an = pv.analyze_frames(pv.decode_do_stream(raw), rules_map=rmap)
+    wf_txt = pv.render_ascii_do_waveform(an.records[0])
+    assert "uo[6] 8N1 UART Wire Waveform" in wf_txt
+    assert "SYNC0:AA" in wf_txt and "SYNC1:55" in wf_txt
+    assert "DO_ID:10" in wf_txt and "CRC8:" in wf_txt
+    assert "S01234567P" in wf_txt
+
+    doc = pv.render_html_report(an, title="Line\u2028Sep\u2029Check")
+    assert "frame-wave-svg" in doc
+    assert "\u2028" not in doc.split('<script id="report-data"', 1)[1]
+    assert "\u2029" not in doc.split('<script id="report-data"', 1)[1]
+
+
+def test_decode_do_hex_rejects_non_hex_prose():
+    with pytest.raises(ValueError, match="invalid character"):
+        pv.decode_do_hex("hello world not hex")
+
+
+def test_filter_preserves_clk_hz_and_dual_lane_slot_anomaly():
+    f0 = DataObject(0x10, 0, WON, 100, b"A", time=100)
+    f1 = DataObject(0x10, 0, LANE, 200, b"B", time=200)
+    rmap = pv.parse_rule_specs(["slot=0 clocks=20 pins=data do=0x10"])
+    an = pv.analyze_frames([f0, f1], rules_map=rmap, clk_hz=40_000_000)
+    assert an.clk_hz == 40_000_000
+    assert "2.00 MHz" in an.slots[0].rule_label
+    assert any("multiple lanes" in note for note in an.anomalies)
+
+    sub = an.filter(lane=0)
+    assert sub.clk_hz == 40_000_000
+    assert "2.00 MHz" in sub.slots[0].rule_label
+
+
+def test_cli_uart_format_crc_subcommand_and_learn_stop_cycle(tmp_path, capsys):
+    raw = make_frame(b"UART!", do_id=0x33, slot=0, flags=WON, ts=88)
+    trace = pv.encode_do_uart_waveform(raw, bit_clocks=4)
+    uart_path = tmp_path / "uo6.json"
+    uart_path.write_text(json.dumps(trace), encoding="utf-8")
+
+    rc = pv.main(
+        [
+            "analyze",
+            str(uart_path),
+            "--format",
+            "uart",
+            "--bit-clocks",
+            "4",
+            "--frame",
+            "0",
+            "--frame-wave",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "0x33" in out and "UART!" in out and "SYNC0:AA" in out
+
+    # crc subcommand in --hex mode (CRC-8 SMBUS frames)
+    payloads = [b"\xB1\xD6\x5D", b"\x4E\x29\xA3", b"\xF0\xAA\x55", b"\x35\xCC\x96"]
+    hex_frames = [(p + bytes([crc8(p)])).hex() for p in payloads]
+    crc_html = tmp_path / "crc.html"
+    crc_json = tmp_path / "crc.json"
+    rc_crc = pv.main(["crc", "--hex", "--html", str(crc_html), "--json-out", str(crc_json), *hex_frames])
+    assert rc_crc == 0
+    crc_out = capsys.readouterr().out
+    assert "CRC HUNTER RESULT  [UNIQUE]" in crc_out
+    assert "crc8" in crc_out
+    assert crc_html.is_file() and "<!DOCTYPE html>" in crc_html.read_text(encoding="utf-8")
+    assert json.loads(crc_json.read_text(encoding="utf-8"))["best"]["key"] == "crc8"
+
+    # learn --stop-cycle on silent waveform
+    assert pv.main(["learn", "--demo", "silent", "--stop-cycle", "200"]) == 0
+    learn_out = capsys.readouterr().out
+    assert "NOT CREDIBLE" in learn_out
+
+
+def test_repl_uart_load_and_frame_wave(tmp_path):
+    raw = make_frame(b"XY", do_id=0x41, slot=0, flags=WON, ts=12)
+    trace = pv.encode_do_uart_waveform(raw, bit_clocks=4)
+    uart_path = tmp_path / "trace.json"
+    uart_path.write_text(json.dumps(trace), encoding="utf-8")
+
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join([f"load {uart_path} uart 4", "frame-wave 0", "quit"])
+    assert session.run(io.StringIO(script)) == 0
+    transcript = out_buf.getvalue()
+    assert "Loaded 1 frame(s)" in transcript
+    assert "SYNC0:AA" in transcript and "DO_ID:41" in transcript

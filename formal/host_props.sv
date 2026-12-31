@@ -85,7 +85,7 @@ module host_props #(
             4'd0:    want = r_b == 2'd0 ? {halted[h_thr], illegal[h_thr], rxovf[h_thr], overrun[h_thr], h_flags} : r_b == 2'd1 ? 8'(h_rx_level) : r_b == 2'd2 ? 8'(h_tx_level) : 8'(h_pc);
             4'd2:    want = r_b == 2'd0 ? h_prog_q[31:24] : r_b == 2'd1 ? h_prog_q[23:16] : r_b == 2'd2 ? h_prog_q[15:8] : h_prog_q[7:0];
             4'd4:    want = rx_avail[h_thr] ? h_pop_d : 8'd0;
-            4'd6:    want = r_b == 2'd0 ? 8'h50 : r_b == 2'd1 ? 8'h45 : r_b == 2'd2 ? 8'h03 : 8'h63;
+            4'd6:    want = r_b == 2'd0 ? 8'h50 : r_b == 2'd1 ? 8'h45 : r_b == 2'd2 ? 8'h04 : 8'h63;
             default: want = picture;
         endcase
     logic [7:0] r_tx;

@@ -189,6 +189,17 @@ module stream_props (
     `IF_THEN(a_on, live && over, load || done)
     `IF_THEN(a_end, live && done, over && count == 5'd9 + len)                             // 8 + LEN + 1 bytes
     `IF_THEN(a_alone, live && go, !busy && !byte_on)
+    // How long a frame takes: (9 + LEN) bytes of ten bits of baud + 1 clocks each, neither less nor more.  So whatever waits for the line, the last frame of a lane, and with it the restart of
+    // its thread, waits for a known time.  In bits, because a product with the speed is hard for a solver; a_shift and a_speed say how long a bit is.
+    logic [8:0] sent_bits;                   // whole ones of this frame
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)                               sent_bits <= '0;
+        else if (!live || go)                     sent_bits <= '0;
+        else if (byte_on && tick == speed)        sent_bits <= sent_bits + 9'd1;
+    `IF_THEN(a_length, on && busy, byte_on ? sent_bits == 9'(count) * 9'd10 - 9'd10 + 9'(place) : sent_bits == 9'd0 && count == 5'd0)
+    `IF_THEN(a_ends, live && done, sent_bits == 9'd89 + 9'(len) * 9'd10)                   // the last clock of the last bit
+    `IF_THEN(a_goes_on, live && busy, byte_on || load)                                     // it never stands still: the first byte comes at once
+    `IF_NEXT(a_rests, !live, tx)                                                           // "If the race ends, a frame that is being sent breaks off", and the line is at rest in the next clock
     logic [7:0] should;
     wire  [7:0] marks = {mode[src], wrong[src], objects[src] == 2'd2, owes[src], src, drain[src], won[src]};
     logic [7:0]  marks_then;                 // when SLOT begins

@@ -70,9 +70,47 @@ module dict_props (
         `IF_THEN(a_len, a[l] == 4'd8, q[l] == 16'(bits))
         `IF_THEN(a_shift, a[l] == 4'd9, q[l] == (msb ? 16'd0 : 16'd16 - 16'(bits)))
         `IF_THEN(a_n, a[l] == 4'd10, q[l] == {8'd0, rule[l][23:16]})
-        `IF_THEN(a_none, a[l] > 4'd10, q[l] == 16'd0)
+        // the same rule for a sender, section 8
+        logic [15:0] t_cfg;                  // 13 DPLL, always; 12:11 line code; 9 CRCINV; 7:6 CRC over sent bits; 4 TXMSB; and bit 5, which is RXMSB in cfg, says that the rule is clocked
+        always_comb begin
+            t_cfg = '0;
+            t_cfg[13]    = 1'b1;
+            t_cfg[12:11] = head[11:10];
+            t_cfg[9]     = crc && frame[8];  // "in" of the hypothesis: the CRC is sent inverted
+            t_cfg[7:6]   = crc ? 2'd1 : 2'd0;
+            t_cfg[5]     = hard;
+            t_cfg[4]     = msb;
+        end
+        logic [4:0] width;                   // of the CRC
+        always_comb
+            case (frame[11:10])
+                2'd0:    width = 5'd5;
+                2'd1:    width = 5'd8;
+                2'd2:    width = 5'd15;
+                default: width = 5'd16;
+            endcase
+        `IF_THEN(a_t_cfg, a[l] == 4'd11, q[l] == t_cfg)
+        `IF_THEN(a_t_shift, a[l] == 4'd12, q[l] == (msb ? 16'd16 - 16'(bits) : 16'd0))
+        `IF_THEN(a_t_crc, a[l] == 4'd13, q[l] == (crc ? 16'(width) : 16'd0))
+        // What the numbers are for: a word that a sender shifts up by t_shift and sends in r_len steps, highest or lowest bit first, is the same word when a receiver has taken it in and shifted
+        // it down by r_shift, for every rule and every word.  The programs do just that (osr, isr: docs/ISA.md, section 2).  With the values from above, which q has.
+        logic [15:0] osr, isr, some;
+        any_value #(.WIDTH(16)) u_some (.Y(some));
+        wire  [15:0] sent = some & (16'hFFFF >> (5'd16 - bits));
+        always_comb begin
+            osr = msb ? sent << (5'd16 - bits) : sent;
+            isr = '0;
+            for (int i = 0; i < 16; i++)
+                if (5'(i) < bits) begin
+                    isr = msb ? {isr[14:0], osr[15]} : {osr[0], isr[15:1]};
+                    osr = msb ? {osr[14:0], 1'b0} : {1'b0, osr[15:1]};
+                end
+        end
+        `ALWAYS(a_there_and_back, (msb ? isr : isr >> (5'd16 - bits)) == sent)
+        `IF_THEN(a_none, a[l] > 4'd13, q[l] == 16'd0)
     end
     `REACH(c_both, word == 16'h1234 && we == 2'b11 && slot[0] != slot[1])
+    `REACH(c_sender, a[0] == 4'd11 && q[0] == 16'h3250 && a[1] == 4'd13 && q[1] == 16'd15)
     `REACH(c_learned, $past(install && !flip) && install && flip && !clocked && who == 5'd31)
 endmodule
 

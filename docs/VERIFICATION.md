@@ -9,7 +9,7 @@ and the RTL on purpose.
 |---|---|---|
 | `make core` | `proto_core` with random and directed programs | `model/emu_model.py`: all registers of both threads, pins, enables, flags and FIFO levels, in every clock |
 | `make units` | time base, learner, CRC hunter, dictionary, race, bridge and data objects in `proto_core` | the same; the signals and CRCs are made without the model |
-| `make protocols` | the programs of `examples/` on `proto_core`, 165 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
+| `make protocols` | the programs of `examples/` on `proto_core`, 168 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
@@ -60,6 +60,9 @@ And in the testbench:
 * A run could end while the last byte was still waiting for a slow host. It now ends when the FIFO is empty.
 * A race board (seed 3257 at that time) had more data than `uo6` can carry, against docs/FIRMWARE.md. The chip lost bytes and said so in flag 3, but the check looked for them. Now the speed of `uo6` is drawn to fit, and because of that the check allows no loss at all behind the
   first frame.
+* Board 5617 said that the chip acknowledges a CAN frame before the slot. It did, by 2 clocks, less than 1 % of a bit: the other node's clock was 0.74 % slow, and since the last edge the two had drifted apart by more than the chip is late. No receiver can avoid that, and the check had allowed one clock for everything. It now
+  takes off just the drift that the known clock error explains. What is left was between 3 and 5 clocks in 160 measured boards, whatever the rate, so the check now demands at least 2, where it had accepted -1. docs/FIRMWARE.md states the drift. The first repair was wrong: it counted from the last falling edge, but the receiver follows every edge. The new check
+  passed with it as well; only the margins, printed for each board, did not fit.
 
 Changing a program can make a test blind. With 16 bits compared, `make mutate` reported that three instructions of the Ethernet receiver were no longer needed by any scenario: random data does not look
 like a preamble by chance. Two more scenarios now contain what these instructions are there for: data with a preamble and an SFD in it when the thread starts in the middle of a frame, and a frame whose
@@ -145,12 +148,14 @@ without it the first byte behind a change from a slow line to a fast one is garb
 another bug at once: the sync header was shifted by the length of a word and lost its first bits. The random boards draw the word length, the bit order, the inversion and the CRC of the other side now. In the first round it also named four changes of the RTL that no test would notice, among them
 a race that ends while an object without room is on its way, after which the bridge would have stayed closed for good. `test_bridge_corners` goes to each of these places and fails if one was not reached.
 
+A fourth round looked at `bridge.s` alone, and what it said about speed was right: the README had given the limits of the receiver for the side that sends as well. Between two words the program needs up to 9 clocks, so a clocked link goes out at 3.75 MHz and not at 5, and Manchester at 3.3 Mbit/s and not at 6. No test had been near these limits. A sweep on the model found them, and three scenarios are exactly there now, with a listener that allows a symbol no deviation at all. With one clock less per symbol all three fail.
+
 **Behind a hostile line.** `hostile_bridge` in `tb/adversary.py` puts storms and devices that are cut off in front of each device, damages some of its objects, and lets the host change the other side near the end of the second device. What may be missing in front of the first whole object is worked out from the scoring in docs/ISA.md, and is
 not a number that happened to pass. What crosses is judged where it crosses, so a slow sender does not hide a wrong object. The controls are six bridges that are broken in the model, one at a time (`test_a_broken_bridge_is_noticed`). Two of them went unnoticed at first: one that never shows the words from before the win, and one that shows words before the rules lead.
 The attack now also checks *when* a word becomes visible.
 
 **The proofs had to follow.** They came from a branch without the bridge, and after the merge six of 35 failed: `race`, `joint`, `dict`, `host`, `core`, `chip`. None of the six had found a bug in the RTL. They did not know the lane that only sends, what a sender reads, the pins that go by role, and the new version number. That is written into the properties now, and
-`thread_bridge` has a proof of its own: ARCHITECTURE_WHITEPAPER.md, section 4.4.
+`thread_bridge` has two proofs of its own, one from each branch: ARCHITECTURE_WHITEPAPER.md, section 4.4. The second reviewer was asked for changes that every proof would let pass, and named none. It found two sentences in docs/ISA.md, section 8, that promised more than the RTL does: bit 14 can be set although nothing was lost, and the last clock of a race takes no `RACE_SLOT`.
 
 ## Random host traffic
 
@@ -168,23 +173,26 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
 
 | File | Changes | Noticed | Make no difference | Missed |
 |---|---:|---:|---:|---:|
-| `proto_thread.sv` | 595 | 595 | 0 | 0 |
+| `proto_thread.sv` | 599 | 599 | 0 | 0 |
 | `proto_learner.sv`, `crc_hunter.sv`, `proto_dpll.sv` | 628 | 615 | 13 | 0 |
-| `rule_dict.sv`, `proto_race.sv`, `do_stream.sv` | 640 | 631 | 9 | 0 |
-| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 257 | 255 | 2 | 0 |
+| `rule_dict.sv`, `proto_race.sv`, `do_stream.sv` | 725 | 716 | 9 | 0 |
+| `thread_bridge.sv` | 97 | 95 | 2 | 0 |
+| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 313 | 311 | 2 | 0 |
 | `proto_host_spi.sv`, `proto_rst_sync.sv`, top level | 164 | 152 | 12 | 0 |
-| Sum | 2,284 | 2,248 | 36 | 0 |
+| Sum | 2,526 | 2,488 | 38 | 0 |
 
 * The unchanged design has to pass the same tests first, a change that does not compile is counted by itself (8 more, not in the table), and a run without a result is never counted as noticed.
-* The first shard of random programs alone finds almost all changes of `proto_thread.sv`, and the first shard of the race soak some 610 of the 640 in the three files of the race: a comparison of all registers in every clock leaves little room to hide.
-* When the race was added, only the files and lines that it has changed were run again; the numbers of the others are from before.
-* The 36 without a difference are listed in `EQUIVALENT`, each with its reason: 31 are reset values that are written before anybody can see them, two are the same number modulo its width, two are bits of the answer register that never reach a
+* The first shard of random programs alone finds almost all changes of `proto_thread.sv`, and, before J8, the first shard of the race soak some 610 of the 640 in the three files of the race: a comparison of all registers in every clock leaves little room to hide.
+* When the race was added, only the files and lines that it has changed were run again; the numbers of the others are from before. The same with the bridge: its 97 changes and the 203 in the lines that J8 has changed in other files were run, and none of them was missed. No other line was run again against the tests of today.
+* The 38 without a difference are listed in `EQUIVALENT`, each with its reason: 33 are reset values that are written before anybody can see them, two are the same number modulo its width, two are bits of the answer register that never reach a
   sampling edge, and one is a read of the program store whose result nobody looks at.
 * The limits, `>` for `>=` and the like, came later: 30 changes in all files, 27 noticed. The other three make no difference: the smaller of two equal numbers is either of them, a register gets the value that it has, and 11 + 4 and 14 + 1 are the 15 at which the score stops.
 * The wires between the modules came last. None of the changes above touches a connection such as `.clear`, because there is no operator in it. Now every port of every instance is tied to 0 and to 1 (496 changes), and what belongs to one thread or lane is taken from the other one
   (163). Of the 163, 161 are noticed, and two make no difference: a flag is set, or cleared, whichever thread asks.
   Of the 496, 490 were noticed at once and four make no difference: two resets of a time base that `clr` holds at 0 anyway, and the run bits, which the top level does not use. The other two were holes. `pairs` of the learner could read 0 for ever, because the tests looked at the learner and not at what a program gets from it;
   `test_a_program_reads_the_whole_verdict` now judges the 8 bytes that a host receives. And with `uo` tied to 0 the test of the relay waited for ever, which is no verdict; it has a limit now.
+* The table and the 496 are from before J9. Of the SRAM store the changes were made again: 32 in `proto_imem.sv`, now with the ports of the macros, and every one in the lines of `proto_core.sv` that J9 has changed. The latter are all noticed. Of the 32 the tests noticed 24. Two of the others are a check of a parameter, which is no hardware, and two let a write show
+  at the output, where nobody on the chip looks (the proof `imem` does). The last four were a hole: `A_DLY` of the macro could be 0 against its datasheet, because IHP's model works the same with it. `test_directed_the_delay_input_of_the_srams` notices that now.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
 **What it found.** An early run missed ten changes in the reset of the SPI receiver: the bit counter, "a byte is complete", "the command is over" and others could have come out of a reset with another value.
@@ -199,7 +207,7 @@ In the race it found twenty changes that the soak had not noticed. Eight make no
 bad word in the very clock in which the lane would have won, both lanes at 15 points in the same clock with different proof, a lane with a single slot, a race that is begun by one thread while the other one writes something
 else, a verdict of the learner that cannot be used, and one that comes while the last frame of a lane is still on the line. `test_race_corners` now makes each of them on purpose and fails if one has not happened.
 
-The programs, `make mutate`: 1,082 of 1,145 changes are noticed. The other 63, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
+The programs, `make mutate`: 1,928 of 2,060 changes are noticed: 846 of the 915 in the five programs that came with J8, and 1,082 of 1,145 in the older ones, whose numbers are from before J8. The other 132, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
 
 It also found a scenario of the race that had gone blind: frames whose end should look like a sync header did not, because the high level that ends them had not been counted. Without `mov isr, 0` in `race.s` everything still passed.
 Now the scenario fails without it.

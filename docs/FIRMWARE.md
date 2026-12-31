@@ -49,16 +49,21 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | after a change, some words of the new signal can still come out under the old rules, up to 11 from a UART on the random boards | Until a bad one finds less than 8 points. A CRC does not let them through; clocked rules only look for whole words |
 | | `ui0`–`ui3` carry one link | Edges of an unrelated signal would run down the watchdog |
 | | with `RACE_AUTO` slot 7 belongs to the learner | Give it only a DO_ID, for signals that nobody has described |
+| | with `RACE_AUTO` the UART rules belong into the **odd** slots, the lane of slot 7 | What the learner makes of noise is mostly a UART, and if its bytes are all `00` with good stop bits it keeps the lead. A clocked rule in the same lane is then never tried; in the other one it wins |
+| | behind noise slot 7 can lead although a rule in the dictionary fits as well | The learner found the link first, and its words are as whole. Of a clocked link it cannot see the order of the bits: one with the lowest bit first comes out **with its bits reversed**. 3 of 300 races with noise in front of every device, 6 of 300 with the UART rules in the even slots. Who knows all rules leaves `RACE_AUTO` out |
 | Bridge, `bridge.s` | it receives by the even slots only, within the limits of `race.s` | Thread 1 sends, so there is one receiver; it needs longer to find the right rules than two do |
 | | what comes before the rules of the device lead waits, as far as it fits into the 16 words. In the tests nothing of a UART was lost that begins after the chip, and up to 5 frames of 1 to 6 bytes of the others | Nothing crosses that could be wrong |
 | | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
 | | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole |
+| | out: UART up to clk / 5 = 12 Mbaud, clocked up to clk / 16 = 3.75 MHz, Manchester up to clk / 18 = 3.3 Mbit/s | The instructions between two words. **A clocked link or Manchester can come in faster than it can go out.** One clock per symbol less, and some symbols are a clock too long |
+| | a change of the slot counts from the next frame on; behind a UART from the next word on | A UART has no frames, so the rest of an object leaves by the new slot |
+| | in the first two clocks the lines are not at rest yet, and each change to Manchester puts the line high for some 8 symbols, without a frame | The program sets the levels of its first slot; the high level is what ends a frame |
 | | behind Manchester, a change to a UART or a clocked link puts the data line for one clock (17 ns) to the level of a 0 before it goes to rest | The change moves the pins at once, the program sets their levels in the next clock |
 | | Manchester goes out with a CRC, UART and clocked links without, whatever their rules say | As `race.s` receives them |
 | Relay | clock in up to 4 MHz (found: 5 MHz), the clock out has to be faster; between two frames time for two more bytes | 8 instructions between two bytes. With less time frames are lost as a whole, or leave with a wrong CRC |
 | | a frame leaves some three bytes after it has come | The last two could be the CRC, which must not go on |
 | | a frame that came damaged goes out with a CRC that is wrong in every bit | Its beginning has left before anybody could know |
-| CAN | 1 Mbit/s with 300 ns from one node to the other, whose clock is 0.8 % off | It samples at 3/4 of a bit when it sends, in the middle when it receives. Its acknowledgement begins 4 clocks behind the edge of the slot, 3 of them for the synchroniser |
+| CAN | 1 Mbit/s with 300 ns from one node to the other, whose clock is 0.8 % off | It samples at 3/4 of a bit when it sends, in the middle when it receives. Its acknowledgement begins 4 clocks behind the edge of the slot, 3 of them for the synchroniser. That is by its own clock since the last edge, up to 5 bits ago: against a node whose clock is 0.8 % slow it can begin up to 4 % of a bit early, which is still behind the sample of the bit before |
 | | no error frames, no error counters, no retry: it says what has happened | The receiver fills its 64 instructions. A node that must be able to stop others, or itself, needs more |
 | | the host has 8 bits of time for the next byte of a frame, and to fetch two bytes of the report | Else the frame is broken, and the other nodes see an error |
 | JTAG controller | TCK up to 4 MHz; TDO 2 clocks after the falling edge at 4 MHz, or half a period minus 5 | Synchroniser |
@@ -66,8 +71,6 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | TMS and TDI have to stay until the falling edge | It looks at them up to 10 clocks behind the rising one |
 | PS/2 | clock of the device 10 to 16.7 kHz, as the specification says | |
 | | a clock without a start bit is ignored, and a byte that stops in the middle is dropped within 1 ms, or reported if the host was sending | |
-| | with `RACE_AUTO` the UART rules belong into the **odd** slots, the lane of slot 7 | What the learner makes of noise is mostly a UART, and if its bytes are all `00` with good stop bits it keeps the lead. A clocked rule in the same lane is then never tried; in the other one it wins |
-| | behind noise slot 7 can lead although a rule in the dictionary fits as well | The learner found the link first, and its words are as whole. Of a clocked link it cannot see the order of the bits: one with the lowest bit first comes out **with its bits reversed**. 3 of 300 races with noise in front of every device, 6 of 300 with the UART rules in the even slots. Who knows all rules leaves `RACE_AUTO` out |
 | SPI controller | SCK up to clk / 6 = 10 MHz; no gap between bytes up to clk / 10 = 6 MHz | The instructions between two bytes |
 | | MISO has to be right half a period minus 3 clocks after the SCK edge that changes it | Synchroniser, and SCK leaves through a flip-flop |
 | SPI target | SCK up to clk / 12 = 5 MHz; CS# low 6 clocks before the first edge and high for at least 8 | It has to watch SCK and CS#, one instruction each |

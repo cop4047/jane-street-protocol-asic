@@ -3,7 +3,7 @@
 For the [protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) of Jane Street. What the entry shows, how to check it, and what is still missing before it can be handed in.
 The rules quoted here were read on that page on December 31, 2026. It can change; it counts, not this file.
 
-**State: not ready to submit.** The design, the toolchain, the tests and the write-up are there. What is asked for and missing is a passing GDS and precheck: see [Before the deadline](#before-the-deadline).
+**State: not ready to submit.** The design, the toolchain, the tests and the write-up are there. Asked for and not shown here are a passing GDS and precheck, and a licence is missing: see [Before the deadline](#before-the-deadline).
 
 ## In one minute
 
@@ -84,7 +84,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | The page asks for | Here | State |
 |---|---|---|
 | Public repository, open source | – | **open**: no `LICENSE` file; whether the repository is public has to be looked up |
-| RTL | `src/`, 15 files, SystemVerilog | there |
+| RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
 | Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml` | **open**, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
@@ -108,7 +108,7 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
 | Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | nine kinds of attack, among them a hostile race and a hostile bridge |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 227 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 249 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one lane or one wire at a time; hours |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
@@ -132,11 +132,11 @@ No chip exists, so nobody has done this. It follows from docs/HOST.md.
 
 In this order, because the first one can take the longest:
 
-1. **GDS.** Nothing is placed or routed as far as this repository shows. Synthesis: 29,985 cells, 6,782 flip-flops, 0.627 mm², 51.9 % of the placement rows, longest path 10.02 ns without wires (README.md). The program store in flip-flops is more than half of it. J9 in BACKLOG.md is about that: an SRAM macro, or a floorplan that routes in time.
+1. **GDS.** Synthesis: 18,459 cells, 2,622 flip-flops and 4 SRAM macros, 0.354 mm², 29.3 % of the placement rows (README.md). The program stores are macros of the PDK now, with a fixed place and power stripes (`src/config.json`, `src/pdn_cfg.tcl`). Whether the job `gds` passes with them is not recorded in this repository: look at the run of the last commit on `main`.
    GitHub ends a job after 6 hours. For that case the page allows a local run of the flow and the custom GDS action of Tiny Tapeout, which still needs the precheck.
-2. **Precheck.** `gds.yaml` has only the job that builds the GDS. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `precheck`, `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
+2. **Precheck.** `gds.yaml` has the jobs `gds` and `precheck`; the same run shows whether the second one passes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
-3. **`docs/info.md`.** The docs check of the flow (`tt_tool.py --check-docs`) fails without this file. It is the data sheet: how it works, how to test, external hardware. The template runs the check in `docs.yaml`, which is missing here, too.
+3. **`docs/info.md`.** The data sheet is there. The template checks it in `docs.yaml` (`tt_tool.py --check-docs`), which is missing here.
 4. **`LICENSE`.** The owner has to choose one. Without it the repository is not open source, public or not.
 5. **`info.yaml`.** `discord` is empty; it is optional. The description names five protocols, and there are more now.
 6. **One set of numbers.** After the last change of the RTL: tests, proofs, faults, area, gate level, and the tables in README.md and docs/ from that run.

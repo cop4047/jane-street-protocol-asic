@@ -38,8 +38,8 @@ the byte it accompanies:
 | thread 1: byte waiting | FIFO to the thread full | halted | error | thread 0: the same | | | |
 
 * Addresses count up by themselves and wrap at the end of the bank.
-* **Write or read a program only while its thread is stopped.** A running thread has already fetched its next instruction, and reading returns what it
-  executes.
+* **Write or read a program only while its thread is stopped.** The store has one port, and a running thread reads its next instruction in every clock. So what the host writes to a running
+  thread is lost, and reading returns what the thread executes. The other thread may run: it has a store of its own.
 * A byte leaves the FIFO when the host clocks out its first bit, not before: ending the transaction after *n* bytes takes exactly *n* bytes.
 * A 0 from `pop` can be data or an empty FIFO; ask for the level first.
 * A reset ends a transaction. If CS# stays low, the next bit is the first one of a new command.
@@ -70,7 +70,8 @@ more clocks of hold time, and the synchroniser has almost a whole period instead
 | `src/proto_host_spi.sv` | SPI target, commands |
 | `src/proto_core.sv` | input synchronisers, run bits, output pins, shared flags, registers of the signal units |
 | `src/proto_thread.sv` | decoder, registers, timer, CRC, next address; one per thread |
-| `src/proto_imem.sv` | program store, 64 × 32, flip-flops; one per thread |
+| `src/proto_imem.sv` | program store, 64 × 32, two SRAM macros `RM_IHPSG13_1P_64x16_c2` of the PDK; one per thread |
+| `src/sram_bb.v` | the ports of the macro, for synthesis and lint |
 | `src/proto_fifo.sv` | 8-byte FIFO, two per thread |
 | `src/proto_dpll.sv` | rational time base; one per thread and one in the learner |
 | `src/proto_learner.sv` | what is on `ui[3:0]`: clock, data, frame, pairs, symbol length, line code |
@@ -85,8 +86,8 @@ the FPGA attributes and the FIFO's head register were dropped.
 
 | Decision | Reason | Price |
 |---|---|---|
-| The next address goes to the program store, whose output is registered | A taken branch costs no clock, and the 64:1 multiplexer is only behind the branch logic, not in front of every register | The loop condition → next address → multiplexer has to fit in one clock |
-| Program store in flip-flops | Ordinary static timing and gate-level simulation | About 67 µm² per bit with its hold multiplexer; a latch has 31. It is a module of its own so that it can be replaced |
+| The next address goes to the program store, whose output is registered | A taken branch costs no clock, and an SRAM, which registers its address, fits without a change | Clock-to-output of the SRAM, condition, next address and its setup time have to fit in one clock |
+| Program store in SRAM macros, 15 µm² per bit; flip-flops with their hold multiplexers had 82 | 4,160 flip-flops and most of the wires less | One port, so no writing to a running thread. The macros need their own power stripes and a fixed place, and their words are not reset |
 | One adder per thread for add, subtract, comparisons and counters | Two subtractors less | A multiplexer in front of it |
 | `djnz` compares with 1 instead of testing the result for 0 | The branch does not wait for the adder | A 16-bit comparator, shared with `beq` and `bne` |
 | The learner compares pairs and pins one after the other, in 11 clocks | One set of comparators for six pairs and four pins; the answer is not needed sooner | A step counter |
@@ -103,9 +104,9 @@ the FPGA attributes and the FIFO's head register were dropped.
 
 | | |
 |---|---:|
-| Cells | 29,985, of which 6,782 flip-flops |
-| Cell area | 0.627 mm², 51 % of the 1.225 mm² of the 8x4 block |
-| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 10.0 ns of the 16.7 ns at 60 MHz |
+| Cells | 18,459, of which 2,622 flip-flops, and 4 SRAM macros |
+| Area | 0.354 mm², 29 % of the 1.225 mm² of the 8x4 block |
+| Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 8.8 ns of the 16.7 ns at 60 MHz; 14.3 ns if it began and ended at an SRAM |
 
 The path is ABC's estimate without wires, clock-to-output and setup times. It says that the architecture has room, not that the chip runs at 60 MHz; only
 place and route can say that. Area per module and the limits that the script checks: README.md.

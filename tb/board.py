@@ -36,12 +36,13 @@ def advance(e, ui, uio, h):
     t = h.get("thr", 0)
     push = h.get("push") is not None and not e.tx[t].full
     pop = h.get("pop") and not e.rx[t].empty
+    write = h.get("prog") and not e.run[t]     # the store of a running thread is busy with reading
     e.step(ui, uio)
     if push:
         e.tx[t].q.append(h["push"])
     if pop:
         e.rx[t].q.popleft()
-    if h.get("prog"):
+    if write:
         e.imem[t][h["prog"][0]] = h["prog"][1]
     if h.get("run") is not None:
         for i in range(N_THREADS):
@@ -2195,7 +2196,7 @@ class CanNode:
         self.bit, self.sample, self.acks = bit, sample, acks
         self.queue, self.log = deque(), []
         self.out, self.old, self.high, self.busy, self.sending, self.raw = 1, 1, 0, False, None, []
-        self.t0, self.sampled, self.ended = 0.0, True, -1e9
+        self.t0, self.sampled, self.ended, self.moved = 0.0, True, -1e9, 0
 
     def _begin(self, t):
         self.busy, self.bits, self.raw, self.phase, self.t0, self.sampled, self.high = True, [], [], "stuffed", t, False, 0
@@ -2218,7 +2219,8 @@ class CanNode:
 
     def step(self, t, level):
         """One clock: the level of the bus before it.  Gives back what this node drives."""
-        fell, self.old = self.old and not level, level
+        fell, moved, self.old = self.old and not level, self.old != level, level
+        self.moved = t - 1 if moved else self.moved
         if not self.busy:
             if fell and self.high >= 9.5 * self.bit:
                 assert t - 1 - self.ended > 3.1 * self.bit, "less than three bits between two frames"
@@ -2391,7 +2393,10 @@ class Can(Scenario):
         if tx != self.tx and not self.open:
             self.edges.append(self.c)
         if tx < self.tx and self.node.sending and self.node.phase == "ack":
-            assert not self.node.sampled or self.c >= self.node.t0 + self.node.bit - 1, "it acknowledges before the slot"
+            # The chip counts by its own clock since the last edge.  What the two clocks have drifted apart since then is known, and no receiver could do better.  Apart from that it is 3 to 5 clocks
+            # and the delay of the line behind the edge of the slot, whatever the rate.
+            drift = (self.c - self.node.moved) * (1 - self.bit / self.node.bit)
+            assert not self.node.sampled or self.c >= self.node.t0 + self.node.bit - drift + self.delay + 2, "it acknowledges before the slot"
         self.tx, self.low = tx, 0 if tx else self.low + 1
         assert self.low < 6.5 * self.bit, "it does not let go of the bus"
         dev = self.node.step(self.c, self.bus)
@@ -2942,6 +2947,10 @@ SCENARIOS["bridge"] = {
     "Manchester to a clocked link, lowest bit first": lambda s: bridge_pair(s, 4, 1, size=6, other=Rule(20, ("frame", "clock", "data"), 0x20, "clocked")),
     "Manchester to Manchester with another CRC": lambda s: bridge_pair(s, 4, 5, size=6),
     "UART to Manchester without a CRC": lambda s: bridge_pair(s, 0, 5, gap=(50, 70), other=Rule(9.5, ("-", "data"), 0x22, code="manchester", sync=0x3A, msb=True)),
+    # the shortest symbols of docs/FIRMWARE.md, each exact to the clock.  One clock less, and the instructions between two words make one of them longer
+    "clocked link to the fastest UART": lambda s: bridge_pair(s, 2, 3, size=6, gap=(60, 90), skip=45, slack=.01, other=Rule(5, ("-", "-", "data", "data"), 0x21, "differential")),
+    "clocked link to the fastest clocked link": lambda s: bridge_pair(s, 2, 1, size=6, gap=(60, 90), slack=.01, other=Rule(8, ("frame", "clock", "data"), 0x20, "clocked", msb=True)),
+    "clocked link to the fastest Manchester": lambda s: bridge_pair(s, 2, 7, size=6, gap=(60, 90), slack=.01, other=Rule(9, ("data",), 0x23, code="manchester", sync=0xD5, crc="crc16+ones+inv")),
 }
 SCENARIOS["bridge hot"] = {"both sides change while it runs": bridge_hot, "away from a UART in the middle of a byte": bridge_away, "empty slots": bridge_empty, "from a slow line to a fast one": bridge_slow}
 SCENARIOS["inline_stamp_relay"] = {

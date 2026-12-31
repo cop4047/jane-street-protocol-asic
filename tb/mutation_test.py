@@ -72,6 +72,8 @@ MODULO = "the same number modulo its width"
 EITHER = "a flag is set, or cleared, if either thread asks for it, so it does not matter which one did"
 UNUSED = "the top level reads the run bits only to keep them from being reported as unused"
 CHIP = "tt_um_cop4047_proto_emu"
+STILL = "what a write puts on the output is seen by nobody on the chip: the thread stands still, and the host reads in another clock; the proof `imem` notices it"
+GUARD = "a check of a parameter while the chip is built, no hardware: Icarus does not stop at it, the frontend of the proofs refuses both"
 STOPPED = "both threads are stopped after a reset, which clears it in the next clock"
 EQUIVALENT = {
     ("proto_race.sv", "{score[l], miss[l], idle[l], drain[l]} <= ['0"): NO_RACE,
@@ -84,6 +86,10 @@ EQUIVALENT = {
     ("do_stream.sv", "errs[l], cut[l]} <= ['0 -> '1]; (1 of 2)"): NO_RACE,
     ("do_stream.sv", "errs[l], cut[l]} <= '0; -> ;] (1 of 2)"): NO_RACE,
     ("do_stream.sv", "[sh <= '1; -> ;] (1 of 2)"): NO_RACE,
+    ("proto_imem.sv", "if (AW [!= -> ==] 6)"): GUARD,
+    ("proto_imem.sv", "if ([AW != 6 -> !(AW != 6)])"): GUARD,
+    ("proto_imem.sv", "port u_lo.A_REN [!we -> '1]"): STILL,
+    ("proto_imem.sv", "port u_hi.A_REN [!we -> '1]"): STILL,
     ("thread_bridge.sv", "cut, hole} <= ['0 -> '1]; (1 of 2)"): STOPPED,
     ("thread_bridge.sv", "[{wp, cp, vp, rp, cut, hole} <= '0; -> ;] (1 of 2)"): STOPPED,
     ("proto_learner.sv", "if (!rst_n) f <= ["): COPY,
@@ -191,7 +197,7 @@ def connections_of(file):
     with open(os.path.join(SRC, file), encoding="utf-8") as f:
         text = f.read()
     code = re.sub(r"//[^\n]*", lambda m: " " * len(m[0]), text)
-    for m in re.finditer(r"^ +(proto_\w+|crc_hunter|rule_dict|do_stream|thread_bridge) (?=#\(|u_)", code, re.M):
+    for m in re.finditer(r"^ +(proto_\w+|crc_hunter|rule_dict|do_stream|thread_bridge|RM_\w+) (?=#\(|u_)", code, re.M):
         start = m.end()
         if code[start] == "#":
             start = closing(code, start + 1)
@@ -205,7 +211,7 @@ def connections_of(file):
             if name not in way:
                 raise ValueError(f"{file}: {name} is no port of {m[1]}")
             seen.add(name)
-            if name == "clk":
+            if name in ("clk", "A_CLK"):
                 continue                       # without a clock there is no circuit
             for value in ("'0", "'1"):
                 if re.fullmatch(rf"\d*'[bd]?{value[1]}", wire):
@@ -263,7 +269,7 @@ def run(file, text):
             f.write(text)
         for test in TESTS[file]:
             try:
-                r = subprocess.run([sys.executable, "run.py", *test], cwd=TB, env=dict(os.environ, RTL_DIR=src), stdout=subprocess.PIPE,
+                r = subprocess.run([sys.executable, "run.py", *test], cwd=TB, env=dict(os.environ, RTL_DIR=src), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,      # stdin: at a $stop vvp would wait for a command
                                    stderr=subprocess.STDOUT, text=True, errors="replace", timeout=TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 return "undecided", f"{' '.join(test)}: no result in {TIMEOUT_S} s"

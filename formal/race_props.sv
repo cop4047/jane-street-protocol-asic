@@ -33,7 +33,7 @@ module race_props (
     `IF_THEN(a_solo_ends, !on, !solo)
     `IF_NEXT(a_solo, !on && !off, solo == $past((says_on & says_solo) != 2'b00))
     `IF_NEXT(a_solo_stays, live, !on || solo == $past(solo))
-    `IF_THEN(a_sender, solo, points[1] == 0 && wrong[1] == 0 && !lead[1] && !drain[1] && !auto && !learning)        // thread 1 sends: it never leads, never fails, and nobody asks the learner
+    `IF_THEN(a_sender, solo, points[1] == 0 && wrong[1] == 0 && !lead[1] && !drain[1] && !auto && !learning && !ln_arm && !install)        // thread 1 sends: it never leads, never fails, and nobody asks the learner
     `IF_THEN(a_never_again, solo, !kill[1] && !clear[1] && !bad[1] && !good[1] && !works[1] && !win[1] && !trip[1])   // "Thread 1 is never restarted.  Its reports do nothing"
     `IF_THEN(a_reset, !rst_was, !on && !solo && !auto && slot == '0 && lead == '0 && drain == '0)
     `ALWAYS(a_off, off == (says_off != 2'b00 || run != 2'b11))
@@ -117,7 +117,7 @@ module race_props (
     end
     always_comb begin
         won[0] = g[0].may && (g[0].clear_win || (nobody && points[0] == 15 && !g[1].clear_win));
-        won[1] = g[1].may && (g[1].clear_win || (nobody && points[1] == 15 && !won[0]));
+        won[1] = !solo && g[1].may && (g[1].clear_win || (nobody && points[1] == 15 && !won[0]));
     end
     `ALWAYS(a_locked, locked == (lead != 2'b00) && (on || !locked))
     `ALWAYS(a_not_both, win != 2'b11)
@@ -181,7 +181,7 @@ module race_props (
         if (!rst_n)     opening <= 2'b11;
         else if (!live) opening <= 2'b11;
         else if (news)  opening <= 2'b00;
-    `IF_THEN(a_void, on, (void_ & whole & ~opening) == 2'b00)
+    `IF_THEN(a_void, on, (void_ & whole & ~opening & {!solo, 1'b1}) == 2'b00)
     `IF_THEN(a_asks, auto && live && nobody && win == 2'b00 && !learning && (valid & ~now) == 8'd0 && void_ == 2'b00, ln_arm)
     `ALWAYS(a_installs, install == (learning && live && ln_done && ln_ok && nobody && win == 2'b00 && !drain[1]))
     `IF_NEXT(a_learning, live, !on || learning == ($past(ln_arm) || ($past(learning) && $past(nobody) && $past(win == 2'b00) && !$past(install) && !$past(ln_done && !ln_ok))))

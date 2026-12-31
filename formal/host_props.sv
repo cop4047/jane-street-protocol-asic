@@ -104,7 +104,7 @@ module host_props #(
     `ALWAYS(a_pop, h_pop == (r_claim && bit_in) && (!h_pop || h_thr == r_cmd[0]))
 
     // The host gets the byte that it takes out of the FIFO, although it copies it long before.  Assumed: from the clock in which it is copied it stays until it is popped.
-    // fifo_props.sv proves that as long as nobody else pops, and a bridge of J8 has to respect just this time: bridge_contract.sv, host_claim.
+    // fifo_props.sv proves that as long as nobody else pops, and nobody does: the bridge between the threads has a FIFO of its own.  One that uses these would have to respect just this time: bridge_contract.sv, host_claim.
     logic       cs_was = 1'b0;
     always_ff @(posedge clk) cs_was <= cs_n;
     `GIVEN(g_edge, !started || !rst_n || cs_edge == (cs_n != cs_was))                               // a_edge in core_env.sv

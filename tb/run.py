@@ -15,6 +15,7 @@ TB = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TB)
 RTL = ["proto_sync2.sv", "proto_rst_sync.sv", "proto_fifo.sv", "proto_imem.sv", "proto_dpll.sv", "proto_learner.sv", "crc_hunter.sv", "rule_dict.sv", "proto_race.sv", "do_stream.sv", "thread_bridge.sv", "proto_thread.sv", "proto_core.sv", "proto_host_spi.sv",
        "tt_um_cop4047_proto_emu.v"]
+SRAM = [os.path.join(TB, "ihp", f) for f in ("RM_IHPSG13_1P_core_behavioral.v", "RM_IHPSG13_1P_64x16_c2.v")]      # IHP's model of the program store
 CHIP = "tt_um_cop4047_proto_emu"
 
 
@@ -37,12 +38,24 @@ def connect_delayed(src, dst):
     return dst
 
 
+def delay_inputs(src, dst):
+    """The same 10 ps in front of IHP's model of the program store, for the same reason: the cells change their outputs at the very edge that it samples."""
+    with open(src, encoding="utf-8") as f:
+        text = f.read()
+    for port, width in (("A_MEN", ""), ("A_WEN", ""), ("A_REN", ""), ("A_ADDR", "[5:0] "), ("A_DIN", "[15:0] ")):
+        text, n = re.subn(rf"\.{port}\({port}\)", f".{port}(late_{port})", text)
+        assert n == 1, port
+        text = text.replace("`ifdef FUNCTIONAL", f"wire {width}#0.01 late_{port} = {port};\n`ifdef FUNCTIONAL", 1)
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write(text)
+    return dst
+
+
 def main(kind, part, shard):
     src = os.environ.get("RTL_DIR", os.path.join(ROOT, "src"))
-    sources, defines = [os.path.join(src, f) for f in RTL], {}
+    sources, defines = [*SRAM, *(os.path.join(src, f) for f in RTL)], {"FUNCTIONAL": 1}        # FUNCTIONAL: the models without their timing checks, which Icarus does not have
     if kind in ("gates", "gates-link"):
-        sources = [os.path.join(ROOT, "build", *f) for f in (("pdk", "sg13cmos5l_udp.v"), ("pdk", "sg13cmos5l_stdcell.v"), ("netlist.v",))]
-        defines = {"FUNCTIONAL": 1}
+        sources = [os.path.join(ROOT, "build", *f) for f in (("pdk", "sg13cmos5l_udp.v"), ("pdk", "sg13cmos5l_stdcell.v"), ("netlist.v",))] + SRAM
     top, module = {"core": ("proto_core", "test_core"), "units": ("proto_core", "test_units"), "protocols": ("proto_core", "test_protocols"), "random": ("proto_core", "test_random"),
                    "adversarial": ("proto_core", "test_adversarial"),
                    "link": (CHIP, "test_random"), "gates-link": (CHIP, "test_random")}.get(kind, (CHIP, "test_top"))
@@ -51,6 +64,7 @@ def main(kind, part, shard):
     with tempfile.TemporaryDirectory(prefix=f"proto_{kind}_{shard}_") as work:      # on the Linux disk: /mnt/c is slow
         if kind in ("gates", "gates-link"):
             sources[1] = connect_delayed(sources[1], os.path.join(work, "cells.v"))
+            sources[-1] = delay_inputs(sources[-1], os.path.join(work, "sram.v"))
         r = get_runner("icarus")
         r.build(sources=sources, hdl_toplevel=top, build_dir=work, defines=defines, build_args=["-g2012"], timescale=("1ns", "1ps"), always=True)
         xml = r.test(hdl_toplevel=top, test_module=module, build_dir=work, test_dir=work, results_xml=os.path.join(work, "results.xml"),

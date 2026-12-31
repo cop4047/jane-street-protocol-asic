@@ -49,6 +49,7 @@ module race_contract (
         // without `drained` from a lane that does not drain: that would be a mistake of do_stream, s_drained, and must not be assumed away here
         `OF_RACE(r_clear, !on || off || (drained[l] && !drain[l]) || ((!clear[l] || (!lead[l] && (!drain[l] || drained[l]))) && (!drained[l] || clear[l])))
         `OF_RACE(r_slot, !(on && was && (lead_was[l] || (drain_was[l] && !drained_was[l]) || win_was[l])) || slot[l] == slot_was[l])
+        `OF_RACE(r_lane, !on || l == 1 || !slot[l][0])               // lane 1 has the odd ones, unless there is a bridge: race_props.sv, a_lane
         // "It counts only if there are bytes": who wins has had good ones since its buffer was emptied
         logic had;
         always_ff @(posedge clk or negedge rst_n)

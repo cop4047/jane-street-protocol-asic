@@ -25,6 +25,8 @@
   "CLOCK_PERIOD": 16.66,
   "//": "At 50 the cells stand so close in the middle of the block that Metal3 has 1,295 overflows in the global router, which then never ends its repairs.  At 40 it has 1.",
   "PL_TARGET_DENSITY_PCT": 40,
+  "//": "Metal1 to TopMetal1.  Without it nearly all vertical wires go to Metal2, where the pins of the cells are, and Metal4 stays empty: the detailed router stood still at 7,600 violations.",
+  "GRT_LAYER_ADJUSTMENTS": [0, 0.7, 0.3, 0.1, 0],
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
   "RUN_LINTER": 1,

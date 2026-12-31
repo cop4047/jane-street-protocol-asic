@@ -87,6 +87,7 @@ from emu_model import (  # noqa: E402
     R_SHIFT,
     REDUNDANT,
     ROLES as REG_ROLES,
+    Race,
     Rules,
     SINGLE,
     T_CFG,
@@ -2244,6 +2245,7 @@ class SimulationResult:
     auto_learn: bool = False
     cycles_simulated: int = 0
     bridge_verdict: LearnVerdict | None = None
+    learned_slot7: DecodedRuleEntry | None = None
 
 
 def simulate_race_capture(
@@ -2252,6 +2254,7 @@ def simulate_race_capture(
     *,
     baud_clocks: int = 20,
     auto_learn: bool = False,
+    auto_do_id: int = 0x70,
     bridge_to: int | None = None,
     tail_cycles: int | None = None,
     clk_hz: int = DEFAULT_CLK_HZ,
@@ -2259,9 +2262,13 @@ def simulate_race_capture(
     """Assemble examples/race.s (+ optional examples/bridge.s) and run bit-accurate Emu simulation."""
     if not 1 <= baud_clocks <= 256:
         raise ValueError(f"baud_clocks {baud_clocks} out of range 1..256")
+    if not 0 <= auto_do_id <= 255:
+        raise ValueError(f"auto_do_id {auto_do_id} out of range 0..255")
     eff_tail = max(4000, baud_clocks * 260) if tail_cycles is None else tail_cycles
     if eff_tail < 0:
         raise ValueError("tail_cycles must be >= 0")
+    if auto_learn and bridge_to is not None:
+        raise ValueError("auto_learn=True cannot be combined with bridge_to (RACE_AUTO is inactive during RACE_BRIDGE)")
     if bridge_to is not None and not 0 <= bridge_to <= 7:
         raise ValueError(f"bridge_to slot {bridge_to} out of range 0..7")
     if bridge_to is not None and bridge_to not in rules_map:
@@ -2272,7 +2279,7 @@ def simulate_race_capture(
     race_path = os.path.join(REPO_ROOT, "examples", "race.s")
     with open(race_path, "r", encoding="utf-8") as fh:
         race_src = fh.read()
-    race_defines: dict[str, int] = {"AUTO": 1 if (auto_learn and bridge_to is None) else 0}
+    race_defines: dict[str, int] = {"AUTO": Race.AUTO if auto_learn else 0}
     if bridge_to is not None:
         race_defines["BRIDGE"] = 1
     p_race = asm.assemble(race_src, defines=race_defines)
@@ -2292,6 +2299,9 @@ def simulate_race_capture(
         if not 0 <= slot_idx <= 7:
             raise ValueError(f"slot {slot_idx} out of range 0..7")
         emu.rules.slots[slot_idx] = rule_obj.words()
+    if auto_learn and 7 not in rules_map:
+        # Preserve rule_d=0 (slot empty) while pre-seeding slot 7's DO_ID for hardware RACE_AUTO
+        emu.rules.slots[7] = [0, (auto_do_id & 0xFF) << 8, 0, 0]
     emu.race.baud = baud_clocks - 1
     emu.start(0)
     emu.start(1)
@@ -2305,7 +2315,10 @@ def simulate_race_capture(
 
     uart_res = decode_do_uart_waveform(uo_samples, bit_clocks=baud_clocks, bit_index=6)
     analysis = analyze_frames(uart_res.decoded, rules_map=rules_map, clk_hz=clk_hz)
-    verdict = analyze_waveform(full_ui, clk_hz=clk_hz)
+    verdict = analyze_waveform(full_ui, clk_hz=clk_hz, do_id=auto_do_id if auto_learn else 0x70)
+    learned_slot7: DecodedRuleEntry | None = None
+    if auto_learn and emu.rules.valid(7):
+        learned_slot7 = decode_rule_words(emu.rules.slots[7], clk_hz=clk_hz)
     bridge_verdict: LearnVerdict | None = None
     if bridge_to is not None:
         bridge_ui = [u & 0xF for u in uo_samples]
@@ -2322,6 +2335,7 @@ def simulate_race_capture(
         auto_learn=auto_learn,
         cycles_simulated=len(full_ui),
         bridge_verdict=bridge_verdict,
+        learned_slot7=learned_slot7,
     )
 
 
@@ -3022,6 +3036,7 @@ def render_html_report(
     bridge_verdict: LearnVerdict | None = None,
     crc_result: CrcHuntResult | None = None,
     rules: dict[int, Rule] | None = None,
+    extra_rule_entries: dict[int, DecodedRuleEntry] | None = None,
     title: str = "Protocol Learning & DO-Frame Analyzer",
     clk_hz: int = DEFAULT_CLK_HZ,
     max_wave_samples: int = 1600,
@@ -3037,6 +3052,7 @@ def render_html_report(
     bwave_edges = _extract_waveform_edges(bwave_seq)
 
     effective_rules = dict(rules) if rules is not None else dict(analysis.rules_map if analysis is not None else {})
+    extra_entries = dict(extra_rule_entries or {})
     suggested_slot: int | None = None
     if verdict is not None and verdict.suggested_rule is not None:
         s_slot = 7
@@ -3044,18 +3060,27 @@ def render_html_report(
             m_slot = re.search(r"\bslot=(\d+)\b", verdict.suggested_rule_spec)
             if m_slot:
                 s_slot = int(m_slot.group(1))
-        if s_slot not in effective_rules:
+        if s_slot not in effective_rules and s_slot not in extra_entries:
             effective_rules[s_slot] = verdict.suggested_rule
             suggested_slot = s_slot
     rules_payload: list[dict[str, Any]] = []
-    for slot_idx, rule_obj in sorted(effective_rules.items()):
-        entry = decode_rule_words(rule_obj.words(), clk_hz=clk_hz)
-        item = entry.to_dict()
-        item["slot"] = slot_idx
-        item["rule_label"] = describe_rule(rule_obj, clk_hz=clk_hz)
-        if suggested_slot is not None and slot_idx == suggested_slot:
-            item["suggested"] = True
-        rules_payload.append(item)
+    all_slots = sorted(set(effective_rules.keys()) | set(extra_entries.keys()))
+    for slot_idx in all_slots:
+        if slot_idx in extra_entries:
+            entry = extra_entries[slot_idx]
+            item = entry.to_dict()
+            item["slot"] = slot_idx
+            item["hw_learned"] = True
+            rules_payload.append(item)
+        else:
+            rule_obj = effective_rules[slot_idx]
+            entry = decode_rule_words(rule_obj.words(), clk_hz=clk_hz)
+            item = entry.to_dict()
+            item["slot"] = slot_idx
+            item["rule_label"] = describe_rule(rule_obj, clk_hz=clk_hz)
+            if suggested_slot is not None and slot_idx == suggested_slot:
+                item["suggested"] = True
+            rules_payload.append(item)
 
     payload_data = {
         "clk_hz": clk_hz,
@@ -3100,6 +3125,14 @@ def render_html_report(
                 f'<div class="kpi"><div class="kpi-label">Line Code</div><div class="kpi-val">{html_lib.escape(verdict.code)}</div></div>',
                 f'<div class="kpi"><div class="kpi-label">Symbol Rate</div><div class="kpi-val">{html_lib.escape(rate_txt)}</div></div>',
                 f'<div class="kpi"><div class="kpi-label">Credible</div><div class="kpi-val">{"YES" if verdict.credible else "NO"}</div></div>',
+            ]
+        )
+    if bridge_verdict is not None:
+        brate_txt = f"{bridge_verdict.symbol_rate_hz / 1e3:,.1f} ksym/s" if bridge_verdict.symbol_rate_hz else "n/a"
+        kpi_cards.extend(
+            [
+                f'<div class="kpi"><div class="kpi-label">Bridged uo[3:0]</div><div class="kpi-val">{html_lib.escape(bridge_verdict.mode)}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Bridged Rate</div><div class="kpi-val">{html_lib.escape(brate_txt)}</div></div>',
             ]
         )
     if crc_result is not None:
@@ -3872,7 +3905,8 @@ pre.mono-box {{
       const flags = [r.msb ? "MSB" : "", r.clkinv ? "CLKINV" : "", r.datainv ? "DATAINV" : ""].filter(Boolean).join(",");
       const syncCrc = "sync=" + r.sync_hex + (r.crc ? " " + r.crc : "") + (flags ? " [" + flags + "]" : "");
       const cfgStr = "r=" + r.hw_regs.r_cfg + " t=" + r.hw_regs.t_cfg;
-      tr.innerHTML = "<td>" + r.slot + (r.suggested ? ' <span class="badge b-won">learned</span>' : "") + "</td><td>" + esc(r.words.join(" ")) + "</td><td>" + esc(r.do_id_hex)
+      const badge = r.hw_learned ? ' <span class="badge b-won">hw-learned</span>' : (r.suggested ? ' <span class="badge b-won">learned</span>' : "");
+      tr.innerHTML = "<td>" + r.slot + badge + "</td><td>" + esc(r.words.join(" ")) + "</td><td>" + esc(r.do_id_hex)
         + "</td><td>" + esc(r.mode + " / " + r.code) + "</td><td>" + r.bits + "</td><td>" + esc(rateStr)
         + "</td><td>" + esc(rolesStr) + "</td><td>" + esc(syncCrc) + "</td><td>" + esc(cfgStr) + "</td>";
       rTbody.appendChild(tr);
@@ -3907,6 +3941,8 @@ pre.mono-box {{
     const PIN_COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff"];
     let cursorA = null, cursorB = null;
     let firstEdgePos = 0;
+    let firstEdgeIdx = 0;
+    let curEdgeIdx = -1;
 
     function edgeIdxAt(cyc) {{
       let lo = 0, hi = edges.length - 1;
@@ -3949,8 +3985,10 @@ pre.mono-box {{
       wPan.value = "0";
       if (edges) {{
         const minCyc = cfg.pinPrefix === "uo" ? 32 : 0;
-        const found = edges.find((e, idx) => idx > 0 && e[0] >= minCyc);
-        firstEdgePos = found ? found[0] : (edges.length > 1 ? edges[1][0] : 0);
+        const foundIdx = edges.findIndex((e, idx) => idx > 0 && e[0] >= minCyc);
+        firstEdgeIdx = foundIdx > 0 ? foundIdx : (edges.length > 1 ? 1 : 0);
+        firstEdgePos = edges[firstEdgeIdx][0];
+        curEdgeIdx = firstEdgeIdx;
       }} else {{
         const minIdx = cfg.pinPrefix === "uo" ? Math.min(Math.floor(32 / Math.max(step, 1)), Math.max(samples.length - 1, 0)) : 0;
         for (let i = minIdx + 1; i < samples.length; i++) {{
@@ -4160,13 +4198,15 @@ pre.mono-box {{
         const winCyc = Math.min(Number(wZoom.value) || 600, origLen);
         const lead = Math.max(4, Math.round(winCyc * 0.05));
         const refCyc = curPos + lead;
-        let idx = edgeIdxAt(refCyc);
-        if (dir > 0) {{
-          if (idx + 1 < edges.length) panToPos(edges[idx + 1][0]);
+        if (curEdgeIdx < 0) {{
+          let idx = edgeIdxAt(refCyc);
+          if (dir < 0 && edges[idx][0] >= refCyc && idx > 0) idx -= 1;
+          else if (dir > 0 && idx + 1 < edges.length) idx += 1;
+          curEdgeIdx = idx;
         }} else {{
-          if (edges[idx][0] >= refCyc && idx > 0) idx -= 1;
-          panToPos(edges[Math.max(idx, 0)][0]);
+          curEdgeIdx = Math.min(Math.max(curEdgeIdx + dir, 0), edges.length - 1);
         }}
+        panToPos(edges[curEdgeIdx][0]);
         drawWave();
       }} else {{
         const curPos = Number(wPan.value) || 0;
@@ -4184,7 +4224,7 @@ pre.mono-box {{
         }}
       }}
     }}
-    if (wFirstEdge) wFirstEdge.addEventListener("click", () => {{ panToPos(firstEdgePos); drawWave(); }});
+    if (wFirstEdge) wFirstEdge.addEventListener("click", () => {{ curEdgeIdx = firstEdgeIdx; panToPos(firstEdgePos); drawWave(); }});
     if (wPrevEdge) wPrevEdge.addEventListener("click", () => stepEdge(-1));
     if (wNextEdge) wNextEdge.addEventListener("click", () => stepEdge(1));
     if (wReset) wReset.addEventListener("click", () => {{
@@ -4192,12 +4232,13 @@ pre.mono-box {{
       wZoom.value = String(Math.min(edges ? 600 : 400, Math.max(40, totalSpan)));
       cursorA = null;
       cursorB = null;
+      curEdgeIdx = firstEdgeIdx;
       panToPos(firstEdgePos);
       renderMeasureReadout();
       drawWave();
     }});
     wZoom.addEventListener("input", () => {{ syncPanBounds(true); drawWave(); }});
-    wPan.addEventListener("input", drawWave);
+    wPan.addEventListener("input", () => {{ curEdgeIdx = -1; drawWave(); }});
     if (firstEdgePos > 0) panToPos(firstEdgePos);
     renderMeasureReadout();
     drawWave();
@@ -4282,15 +4323,20 @@ def _build_sim_stimulus(
     sig_kind: str,
     *,
     unit: int = 20,
-    payload: str = "RACE-SIM-PAYLOAD!",
+    payload: str | None = None,
     rules_map: dict[int, Rule] | None = None,
     auto_learn: bool = False,
 ) -> tuple[list[int], dict[int, Rule]]:
     """Build ui[3:0] stimulus and default rule map for CLI/REPL race simulations."""
     rmap = dict(rules_map or {})
     if sig_kind == "uart":
+        eff_payload = (
+            payload
+            if payload is not None
+            else ("RACE-AUTO-LEARN-DEMO-0123456789!?" * 3 if auto_learn else "RACE-SIM-PAYLOAD!")
+        )
         ui_stim = encode_do_uart_waveform(
-            payload.encode("utf-8"),
+            eff_payload.encode("utf-8"),
             bit_clocks=max(unit, 4),
             idle_before=max(unit * 2, 20),
             idle_after=max(unit * 2, 20),
@@ -4328,6 +4374,7 @@ class InteractiveSession:
         self.uo_waveform: list[int] | None = None
         self.verdict: LearnVerdict | None = None
         self.bridge_verdict: LearnVerdict | None = None
+        self.learned_slot7: DecodedRuleEntry | None = None
         self.crc_result: CrcHuntResult | None = None
 
     def _emit(self, text: str) -> None:
@@ -4368,7 +4415,7 @@ class InteractiveSession:
                 "  vcd-info <path>                                                    list signals and time span in a VCD dump\n"
                 "  vcd-export <output.vcd>                                            export current ui/uo waveform to IEEE 1364 VCD\n"
                 "  crc [--hex] [--lsb] <frame> [frame ...]                            run 16-hypothesis CrcHunter on frames\n"
-                "  wave [start] [step] [width]                                        render ASCII 4-pin waveform\n"
+                "  wave [ui|uo] [start] [step] [width]                                render ASCII 4-pin waveform (ui or bridged uo)\n"
                 "  html <output.html>                                                 write self-contained HTML report\n"
                 "  json <output.json>                                                 write JSON telemetry summary\n"
                 "  quit                                                               exit interactive mode"
@@ -4388,6 +4435,7 @@ class InteractiveSession:
                     self.waveform, rest = synthesize_demo_waveform("spi", unit=16)
                     self.uo_waveform = None
                     self.bridge_verdict = None
+                    self.learned_slot7 = None
                     self.verdict = analyze_waveform(self.waveform, rest=rest, clk_hz=self.clk_hz)
                     self._emit(f"Loaded demo race ({len(self.analysis.records)} frames) + SPI learning waveform.")
                 else:
@@ -4395,6 +4443,7 @@ class InteractiveSession:
                     self.waveform, rest = synthesize_demo_waveform(what, unit=unit)
                     self.uo_waveform = None
                     self.bridge_verdict = None
+                    self.learned_slot7 = None
                     self.verdict = analyze_waveform(self.waveform, rest=rest, clk_hz=self.clk_hz)
                     self._emit(render_ascii_verdict(self.verdict, clk_hz=self.clk_hz))
                 return True
@@ -4586,6 +4635,7 @@ class InteractiveSession:
                     self.waveform, rest = synthesize_demo_waveform(target, unit=unit)
                 self.uo_waveform = None
                 self.bridge_verdict = None
+                self.learned_slot7 = None
                 self.verdict = analyze_waveform(self.waveform, rest=rest, clk_hz=self.clk_hz)
                 self._emit(render_ascii_verdict(self.verdict, clk_hz=self.clk_hz))
                 return True
@@ -4596,7 +4646,7 @@ class InteractiveSession:
                 baud_clocks = 20
                 bridge_to: int | None = None
                 auto_learn = False
-                payload_str = "RACE-SIM-PAYLOAD!"
+                payload_str: str | None = None
                 pos_idx = 0
                 for tok in args:
                     if tok.lower() == "auto":
@@ -4653,7 +4703,13 @@ class InteractiveSession:
                 self.uo_waveform = sim.uo_samples
                 self.verdict = sim.verdict
                 self.bridge_verdict = sim.bridge_verdict
-                extra = f", bridge_to=slot {bridge_to}" if bridge_to is not None else ""
+                self.learned_slot7 = sim.learned_slot7
+                extra_parts: list[str] = []
+                if bridge_to is not None:
+                    extra_parts.append(f"bridge_to=slot {bridge_to}")
+                if auto_learn:
+                    extra_parts.append("auto=slot 7 learned" if sim.learned_slot7 is not None else "auto")
+                extra = f", {', '.join(extra_parts)}" if extra_parts else ""
                 self._emit(
                     f"Simulated {sim.cycles_simulated} cycles ({sig_kind}{extra}): "
                     f"{len(sim.analysis.records)} DO frame(s), {sim.analysis.total_payload_bytes} payload B."
@@ -4680,16 +4736,49 @@ class InteractiveSession:
                 return True
 
             if cmd == "wave":
-                if not self.waveform:
-                    self._emit("No waveform loaded. Use 'learn <kind>' or 'demo'.")
-                    return True
-                step = int(args[1]) if len(args) > 1 else 2
-                width = int(args[2]) if len(args) > 2 else 72
-                if len(args) > 0:
-                    start = int(args[0])
+                channel = "ui"
+                wave_args = list(args)
+                if wave_args and wave_args[0].lower() in ("ui", "uo"):
+                    channel = wave_args.pop(0).lower()
+                if channel == "uo":
+                    if not self.uo_waveform:
+                        self._emit("No bridged uo[3:0] waveform loaded. Run 'simulate ... bridge_to=N' first.")
+                        return True
+                    target_wave = [u & 0xF for u in self.uo_waveform]
+                    target_verdict = self.bridge_verdict
+                    bus_name = "uo[3:0]"
+                    pin_labels = (
+                        [f"uo{i} [{ROLE_SHORT[target_verdict.roles[i]]}]" for i in range(4)]
+                        if target_verdict is not None
+                        else [f"uo{i}" for i in range(4)]
+                    )
+                    min_edge_cyc = 32
                 else:
-                    start = max(_first_edge_cycle(self.waveform) - 4 * max(step, 1), 0)
-                self._emit(render_ascii_waveform(self.waveform, verdict=self.verdict, width=width, start_cycle=start, step=step))
+                    if not self.waveform:
+                        self._emit("No waveform loaded. Use 'learn <kind>' or 'demo'.")
+                        return True
+                    target_wave = self.waveform
+                    target_verdict = self.verdict
+                    bus_name = "ui[3:0]"
+                    pin_labels = None
+                    min_edge_cyc = 0
+                step = int(wave_args[1]) if len(wave_args) > 1 else 2
+                width = int(wave_args[2]) if len(wave_args) > 2 else 72
+                if len(wave_args) > 0:
+                    start = int(wave_args[0])
+                else:
+                    start = max(_first_edge_cycle(target_wave, min_cycle=min_edge_cyc) - 4 * max(step, 1), 0)
+                self._emit(
+                    render_ascii_waveform(
+                        target_wave,
+                        verdict=target_verdict,
+                        width=width,
+                        start_cycle=start,
+                        step=step,
+                        pin_labels=pin_labels,
+                        bus_name=bus_name,
+                    )
+                )
                 return True
 
             if cmd == "html":
@@ -4704,6 +4793,7 @@ class InteractiveSession:
                     bridge_verdict=self.bridge_verdict,
                     crc_result=self.crc_result,
                     rules=self.rules_map or None,
+                    extra_rule_entries={7: self.learned_slot7} if self.learned_slot7 is not None else None,
                     clk_hz=self.clk_hz,
                 )
                 with open(args[0], "w", encoding="utf-8", newline="\n") as fh:
@@ -4723,6 +4813,7 @@ class InteractiveSession:
                     "analysis": (self.filtered or self.analysis).to_dict() if (self.filtered or self.analysis) else None,
                     "verdict": self.verdict.to_dict() if self.verdict else None,
                     "bridge_verdict": self.bridge_verdict.to_dict() if self.bridge_verdict else None,
+                    "learned_slot7": self.learned_slot7.to_dict() if self.learned_slot7 else None,
                     "crc": self.crc_result.to_dict() if self.crc_result else None,
                     "rules": rules_list,
                 }
@@ -4781,6 +4872,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--max-us", type=int, default=None, help="filter to frames with timestamp <= MAX_US")
     p_an.add_argument("--ui-wave", metavar="PATH", default=None, help="optional 4-pin ui[3:0] sample/VCD file to learn alongside DO frames")
     p_an.add_argument("--ui-signal", default=None, help="VCD signal name for ui[3:0] learning (reads --ui-wave or same VCD source)")
+    p_an.add_argument("--bridge-wave", metavar="PATH", default=None, help="optional 4-pin uo[3:0] bridged output sample/VCD file to verify alongside DO frames")
+    p_an.add_argument("--bridge-signal", default=None, help="VCD signal name for bridged uo[3:0] verification (reads --bridge-wave or same VCD source)")
     p_an.add_argument("--width", type=int, default=96, help="ASCII output width")
     p_an.add_argument("--frame", type=int, default=None, help="also print detailed TLV dissection of frame N")
     p_an.add_argument("--frame-wave", action="store_true", help="also print uo[6] 8N1 bit-level waveform for --frame N")
@@ -4830,10 +4923,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--wave", metavar="PATH", default=None, help="VCD/JSON/CSV ui[3:0] sample file to drive into Emu")
     p_sim.add_argument("--vcd-signal", default=None, help="VCD signal selector when --wave is a VCD file")
     p_sim.add_argument("--clock", default="auto", help="VCD clock signal when --wave is a VCD file")
-    p_sim.add_argument("--payload", default="RACE-SIM-PAYLOAD!", help="ASCII payload for --signal uart (default %(default)r)")
+    p_sim.add_argument("--payload", default=None, help="ASCII payload for --signal uart (default auto-sized)")
     p_sim.add_argument("--unit", type=int, default=20, help="clocks per symbol for --signal generator (default %(default)s)")
     p_sim.add_argument("--baud-clocks", type=int, default=20, help="clocks per uo[6] DO UART bit (default %(default)s = 3 Mbaud)")
     p_sim.add_argument("--auto", action="store_true", help="enable RACE_AUTO hardware learner fallback on slot 7")
+    p_sim.add_argument("--auto-do-id", type=lambda s: int(s, 0), default=0x70, help="DO_ID pre-seeded into slot 7 for --auto (default 0x70)")
     p_sim.add_argument("--bridge-to", type=int, default=None, help="run examples/bridge.s on thread 1 targeting slot N (0..7)")
     p_sim.add_argument("--tail-cycles", type=int, default=None, help="idle flush cycles after ui[3:0] stimulus (default auto)")
     p_sim.add_argument("--width", type=int, default=96, help="ASCII output width")
@@ -4870,6 +4964,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "analyze":
             if args.frame_wave and args.frame is None:
                 raise ValueError("--frame-wave requires --frame <index>")
+            if args.ui_signal and args.ui_wave is None and args.source == "-":
+                raise ValueError("--ui-signal with stdin requires --ui-wave <path>")
+            if args.bridge_signal and args.bridge_wave is None and args.source == "-":
+                raise ValueError("--bridge-signal with stdin requires --bridge-wave <path>")
             rmap = parse_rule_specs(args.rule)
             clk_arg = args.clock if args.clock != "" else None
             bit_clocks_arg = _parse_bit_clocks_arg(args.bit_clocks)
@@ -4910,6 +5008,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sample_period=args.sample_period,
                 )
                 ui_verdict = analyze_waveform(ui_samples, clk_hz=args.clk)
+            bridge_samples: list[int] | None = None
+            bridge_verdict: LearnVerdict | None = None
+            if args.bridge_wave or args.bridge_signal:
+                br_src = args.bridge_wave if args.bridge_wave is not None else args.source
+                if br_src == "-":
+                    raise ValueError("--bridge-signal with stdin requires --bridge-wave <path>")
+                bridge_samples = load_waveform_samples(
+                    br_src,
+                    signal=args.bridge_signal,
+                    clock=clk_arg,
+                    sample_period=args.sample_period,
+                )
+                bridge_verdict = analyze_waveform(bridge_samples, clk_hz=args.clk)
             print(render_ascii_timeline(analysis, width=args.width))
             if args.streams:
                 print()
@@ -4928,11 +5039,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print()
                 auto_start = max(_first_edge_cycle(ui_samples) - 8, 0)
                 print(render_ascii_waveform(ui_samples, verdict=ui_verdict, width=min(args.width, 76), start_cycle=auto_start, step=2))
+            if bridge_verdict is not None and bridge_samples is not None:
+                print()
+                print("Bridged Output uo[3:0]:")
+                print(render_ascii_verdict(bridge_verdict, clk_hz=args.clk, pin_prefix="uo"))
+                print()
+                b_start = max(_first_edge_cycle(bridge_samples, min_cycle=32) - 8, 0)
+                print(
+                    render_ascii_waveform(
+                        bridge_samples,
+                        verdict=bridge_verdict,
+                        width=min(args.width, 76),
+                        start_cycle=b_start,
+                        step=2,
+                        pin_labels=[f"uo{i} [{ROLE_SHORT[bridge_verdict.roles[i]]}]" for i in range(4)],
+                        bus_name="uo[3:0]",
+                    )
+                )
             if args.html:
                 doc = render_html_report(
                     analysis,
                     waveform=ui_samples,
                     verdict=ui_verdict,
+                    bridge_waveform=bridge_samples,
+                    bridge_verdict=bridge_verdict,
                     title=args.title,
                     clk_hz=args.clk,
                 )
@@ -4942,6 +5072,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_obj = analysis.to_dict()
                 if ui_verdict is not None:
                     out_obj["verdict"] = ui_verdict.to_dict()
+                if bridge_verdict is not None:
+                    out_obj["bridge_verdict"] = bridge_verdict.to_dict()
                 with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
                     json.dump(out_obj, fh, indent=2)
             return 0
@@ -5053,6 +5185,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ui_stim,
                 baud_clocks=args.baud_clocks,
                 auto_learn=args.auto,
+                auto_do_id=args.auto_do_id,
                 bridge_to=args.bridge_to,
                 tail_cycles=args.tail_cycles,
                 clk_hz=args.clk,
@@ -5063,6 +5196,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(render_ascii_streams(sim.analysis, width=args.width))
             print()
             print(render_ascii_verdict(sim.verdict, clk_hz=args.clk))
+            if sim.learned_slot7 is not None:
+                print()
+                print(render_ascii_rule_words(sim.learned_slot7, slot=7, clk_hz=args.clk))
             if sim.bridge_verdict is not None:
                 print()
                 print(f"Bridged Output uo[3:0] (slot {sim.bridge_to}):")
@@ -5091,6 +5227,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     verdict=sim.verdict,
                     bridge_waveform=sim.uo_samples if sim.bridge_verdict is not None else None,
                     bridge_verdict=sim.bridge_verdict,
+                    extra_rule_entries={7: sim.learned_slot7} if sim.learned_slot7 is not None else None,
                     title=args.title,
                     clk_hz=args.clk,
                 )
@@ -5105,6 +5242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "analysis": sim.analysis.to_dict(),
                     "verdict": sim.verdict.to_dict(),
                     "bridge_verdict": sim.bridge_verdict.to_dict() if sim.bridge_verdict is not None else None,
+                    "learned_slot7": sim.learned_slot7.to_dict() if sim.learned_slot7 is not None else None,
                 }
                 with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
                     json.dump(out_obj, fh, indent=2)

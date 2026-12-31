@@ -2191,6 +2191,183 @@ def test_repl_simulate_vcd_export_with_uo_and_html_rule_consistency(tmp_path):
     assert any(r["slot"] == 7 and r.get("suggested") for r in json.loads(m2.group(1))["rules"])
 
 
+def test_simulate_auto_learn_uart_and_spi_install_slot7_and_emit_do_frames(tmp_path, capsys):
+    # 1) Direct Python API: empty rule dictionary + RACE_AUTO discovers UART into slot 7 and streams DO frames
+    ui_uart, _ = pv._build_sim_stimulus("uart", unit=20, auto_learn=True)
+    sim_uart = pv.simulate_race_capture({}, ui_uart, baud_clocks=20, auto_learn=True, auto_do_id=0x77)
+    assert sim_uart.uart_result.framing_errors == 0
+    assert sim_uart.analysis.damaged == 0
+    assert sim_uart.learned_slot7 is not None and sim_uart.learned_slot7.valid
+    assert sim_uart.learned_slot7.do_id == 0x77
+    assert sim_uart.learned_slot7.mode == "single"
+    assert sim_uart.learned_slot7.symbol_clocks == pytest.approx(20.0, rel=0.05)
+    assert len(sim_uart.analysis.records) >= 1
+    assert all(r.obj.slot == 7 and r.obj.lane == 1 and r.obj.do_id == 0x77 for r in sim_uart.analysis.records)
+    assert any(r.obj.won for r in sim_uart.analysis.records)
+
+    # Validation guards for RACE_AUTO + bridge_to and out-of-range auto_do_id
+    rmap_one = pv.parse_rule_specs(["slot=1 clocks=20 pins=data mode=single do=0x11"])
+    with pytest.raises(ValueError, match="cannot be combined with bridge_to"):
+        pv.simulate_race_capture(rmap_one, ui_uart, auto_learn=True, bridge_to=1)
+    with pytest.raises(ValueError, match="auto_do_id"):
+        pv.simulate_race_capture({}, ui_uart, auto_learn=True, auto_do_id=256)
+
+    # 2) CLI simulate --auto on SPI -> hardware-learned slot 7 words in ASCII, JSON, and offline HTML
+    html_out = tmp_path / "auto_spi.html"
+    json_out = tmp_path / "auto_spi.json"
+    rc = pv.main(
+        [
+            "simulate",
+            "--auto",
+            "--auto-do-id",
+            "0x7A",
+            "--signal",
+            "spi",
+            "--unit",
+            "20",
+            "--baud-clocks",
+            "20",
+            "--html",
+            str(html_out),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "RULE DICTIONARY SLOT 7" in stdout and "0x7A" in stdout
+
+    data = json.loads(json_out.read_text(encoding="utf-8"))
+    assert data["auto_learn"] is True
+    assert data["analysis"]["summary"]["frame_count"] >= 1
+    assert data["learned_slot7"]["valid"] is True
+    assert data["learned_slot7"]["mode"] == "clocked"
+    assert data["learned_slot7"]["do_id"] == 0x7A
+
+    html_txt = html_out.read_text(encoding="utf-8")
+    urls = set(re.findall(r"https?://[^\s'\"<>]+", html_txt))
+    assert urls <= {"http://www.w3.org/2000/svg"}
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html_txt, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    slot7_entries = [r for r in embedded["rules"] if r["slot"] == 7]
+    assert len(slot7_entries) == 1
+    assert slot7_entries[0].get("hw_learned") is True
+    assert slot7_entries[0]["do_id"] == 0x7A
+
+
+def test_analyze_unified_three_channel_vcd_uo6_ui_and_bridged_uo(tmp_path, capsys):
+    # Generate a single VCD carrying uo[6] DO frames, ui[3:0] UART input, and uo[3:0] bridged SPI output
+    vcd_path = tmp_path / "bridged_run.vcd"
+    rc_sim = pv.main(
+        [
+            "simulate",
+            "--rule",
+            "slot=0 clocks=20 pins=data mode=single code=levels do=0x51",
+            "--rule",
+            "slot=1 clocks=16 pins=data,clock,frame mode=clocked msb do=0x52",
+            "--signal",
+            "uart",
+            "--payload",
+            "THREE-CHANNEL-VCD-BRIDGE-TEST-0123456789!",
+            "--unit",
+            "20",
+            "--baud-clocks",
+            "20",
+            "--bridge-to",
+            "1",
+            "--vcd-out",
+            str(vcd_path),
+        ]
+    )
+    assert rc_sim == 0
+    capsys.readouterr()
+
+    # Re-analyze all three channels from the single VCD file
+    html_out = tmp_path / "unified_3ch.html"
+    json_out = tmp_path / "unified_3ch.json"
+    rc_an = pv.main(
+        [
+            "analyze",
+            str(vcd_path),
+            "--format",
+            "vcd",
+            "--signal",
+            "uo_out[6]",
+            "--ui-signal",
+            "ui_in[3:0]",
+            "--bridge-signal",
+            "uo_out[3:0]",
+            "--clock",
+            "clk",
+            "--bit-clocks",
+            "auto",
+            "--html",
+            str(html_out),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc_an == 0
+    an_out = capsys.readouterr().out
+    assert "PROTOCOL DO-FRAME TIMELINE ANALYZER" in an_out
+    assert "Bridged Output uo[3:0]:" in an_out
+    assert "Waveform uo[3:0]" in an_out
+
+    an_json = json.loads(json_out.read_text(encoding="utf-8"))
+    assert an_json["summary"]["frame_count"] >= 1
+    assert an_json["summary"]["uart_bit_clocks"] == 20
+    assert an_json["verdict"]["credible"] is True and an_json["verdict"]["mode"] == "single"
+    assert an_json["bridge_verdict"]["credible"] is True and an_json["bridge_verdict"]["mode"] == "clocked"
+
+    html_txt = html_out.read_text(encoding="utf-8")
+    assert "Bridged uo[3:0]" in html_txt
+    assert "curEdgeIdx" in html_txt
+    assert 'id="sec-bridge-waveform"' in html_txt
+    urls = set(re.findall(r"https?://[^\s'\"<>]+", html_txt))
+    assert urls <= {"http://www.w3.org/2000/svg"}
+
+    # Guard: --bridge-signal with stdin without --bridge-wave fails cleanly
+    assert pv.main(["analyze", "-", "--format", "bin", "--bridge-signal", "uo_out[3:0]"]) == 1
+    assert "--bridge-signal" in capsys.readouterr().err
+
+
+def test_repl_simulate_auto_and_wave_uo_channel(tmp_path):
+    html_auto = tmp_path / "repl_auto.html"
+    json_auto = tmp_path / "repl_auto.json"
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join(
+        [
+            "wave uo",
+            "simulate uart unit=20 baud=20 auto",
+            f"html {html_auto}",
+            f"json {json_auto}",
+            "rule slot=0 clocks=20 pins=data mode=single code=levels do=0x51",
+            "rule slot=1 clocks=16 pins=data,clock,frame mode=clocked msb do=0x52",
+            "simulate uart unit=20 baud=20 bridge_to=1 payload=REPL-UO-WAVE-TEST-0123456789!",
+            "wave uo",
+            "wave ui 0 4 48",
+            "quit",
+        ]
+    )
+    assert session.run(io.StringIO(script)) == 0
+    rep = out_buf.getvalue()
+    assert "No bridged uo[3:0] waveform loaded" in rep
+    assert "auto=slot 7 learned" in rep
+    assert "Waveform uo[3:0]" in rep
+    assert "uo1 [CLK]" in rep
+    assert "Waveform ui[3:0]" in rep
+
+    auto_data = json.loads(json_auto.read_text(encoding="utf-8"))
+    assert auto_data["learned_slot7"] is not None and auto_data["learned_slot7"]["valid"] is True
+    html_txt = html_auto.read_text(encoding="utf-8")
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html_txt, re.S)
+    assert m is not None
+    assert any(r["slot"] == 7 and r.get("hw_learned") for r in json.loads(m.group(1))["rules"])
+
+
+
 
 
 

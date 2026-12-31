@@ -256,9 +256,10 @@ python3 tools/protocol_visualizer.py analyze uo_trace.json \
     --format uart --bit-clocks auto --bit-index 6 --html timeline.html
 python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
     --format vcd --signal uo_out[6] --clock clk --bit-clocks auto --html timeline.html
-# Combined single-VCD analysis: decode uo[6] DO frames AND learn ui[3:0] into one unified HTML report
+# Combined single-VCD analysis: decode uo[6] DO frames, learn ui[3:0], and verify bridged uo[3:0] in one HTML report
 python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
-    --format vcd --signal uo_out --ui-signal ui_in[3:0] --clock clk --bit-clocks 20 --html combined.html
+    --format vcd --signal uo_out[6] --ui-signal ui_in[3:0] --bridge-signal uo_out[3:0] \
+    --clock clk --bit-clocks auto --html combined.html
 # Clockless logic-analyzer VCD resampled uniformly every 10 VCD ticks
 python3 tools/protocol_visualizer.py analyze logic_dump.vcd \
     --format vcd --signal uo6 --clock "" --sample-period 10 --bit-clocks 20 --html timeline.html
@@ -281,6 +282,8 @@ python3 tools/protocol_visualizer.py simulate \
     --rule "slot=1 clocks=16 pins=data,clock,frame mode=clocked msb do=0x52" \
     --signal uart --payload "BRIDGE-UART-TO-SPI-TEST!" --unit 20 --bridge-to 1 --html bridge_sim.html
 python3 tools/protocol_visualizer.py simulate --signal manchester --unit 20 --baud-clocks 20 --html manch_sim.html
+# Autonomous unknown-protocol discovery via RACE_AUTO (installs learned rule into slot 7 and streams DO frames)
+python3 tools/protocol_visualizer.py simulate --auto --auto-do-id 0x70 --signal spi --unit 20 --baud-clocks 20 --html auto_sim.html
 
 # Analyze a recorded 4-pin ui[3:0] sample file (VCD bus, bit-select/slice, or comma-separated pins; JSON array/object; or CSV)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
@@ -309,4 +312,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html -
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `streams [width]`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. min_us=.. max_us=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `simulate [uart|spi|manchester|rs485|redundant] [unit=N] [baud=N] [bridge_to=N] [auto] [payload=S]`, `vcd-info <path>`, `vcd-export <output.vcd>`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks|auto] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `streams [width]`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. min_us=.. max_us=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `simulate [uart|spi|manchester|rs485|redundant] [unit=N] [baud=N] [bridge_to=N] [auto] [payload=S]`, `vcd-info <path>`, `vcd-export <output.vcd>`, `crc [--hex] [--lsb] <frame...>`, `wave [ui|uo] [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

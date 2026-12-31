@@ -1287,3 +1287,161 @@ def test_embedded_frame_resync_mode_switch_segment_and_edge_case_guards(tmp_path
     assert len(exported["rules"]) == 3
     assert [r["slot"] for r in exported["rules"]] == [0, 1, 2]
 
+
+def test_jsonl_requires_do_fields_and_auto_detects_json_uart_traces(tmp_path):
+    # JSON objects lacking 'do'/'payload' must never fabricate a fake DO frame
+    with pytest.raises(ValueError, match="expected DO frame object"):
+        pv.decode_do_jsonl('{"samples": [1, 0, 1]}\n')
+    with pytest.raises(ValueError, match="expected DO frame object"):
+        pv.decode_do_jsonl('{"unrelated": 42}\n')
+
+    # load_capture(fmt="auto") auto-detects JSON sample array and {"samples": [...]} as 8N1 UART DO traces
+    raw_do = make_frame(b"AUTO-U", do_id=0x63, slot=0, flags=WON, ts=77)
+    trace = pv.encode_do_uart_waveform(raw_do, bit_clocks=4, idle_before=4, idle_after=4)
+    arr_path = tmp_path / "uart_arr.json"
+    obj_path = tmp_path / "uart_obj.json"
+    arr_path.write_text(json.dumps(trace), encoding="utf-8")
+    obj_path.write_text(json.dumps({"samples": trace}), encoding="utf-8")
+
+    for path in (arr_path, obj_path):
+        dec = pv.load_capture(str(path), fmt="auto", bit_clocks=4)
+        assert len(dec.frames) == 1
+        assert dec.frames[0].do_id == 0x63 and dec.frames[0].payload == b"AUTO-U"
+
+
+def test_vcd_multipin_bundling_autodetect_and_bit_index_guard(tmp_path, capsys):
+    # Build a 4-channel scalar VCD (separate 1-bit mosi, sck, cs, idle wires) from an SPI demo
+    spi_samples, _ = pv.synthesize_demo_waveform("spi", unit=12, seed=9)
+    def make_scalar_vcd(names: tuple[str, str, str, str]) -> str:
+        ids = ("!", '"', "#", "$")
+        lines = [
+            "$timescale 1ns $end",
+            "$scope module la $end",
+            "$var wire 1 c clk $end",
+        ]
+        for nid, name in zip(ids, names):
+            lines.append(f"$var wire 1 {nid} {name} $end")
+        lines.extend(["$upscope $end", "$enddefinitions $end", "#0", "$dumpvars", "0c"])
+        for pin, nid in enumerate(ids):
+            lines.append(f"{(spi_samples[0] >> pin) & 1}{nid}")
+        lines.append("$end")
+        t = 10
+        for val in spi_samples:
+            lines.append(f"#{t}")
+            lines.append("1c")
+            for pin, nid in enumerate(ids):
+                lines.append(f"{(val >> pin) & 1}{nid}")
+            t += 10
+            lines.append(f"#{t}")
+            lines.append("0c")
+            t += 10
+        return "\n".join(lines) + "\n"
+
+    # 1) Explicit comma-separated multi-pin VCD signal bundling (with '-' for unused ui3)
+    named_vcd = make_scalar_vcd(("mosi", "sck", "cs", "unused"))
+    parsed_named = pv.parse_vcd_waveform(named_vcd, signal="mosi,sck,cs,-", clock="clk", mask=0xF)
+    assert parsed_named == [s & 0x7 for s in spi_samples]
+    verdict = pv.analyze_waveform(parsed_named)
+    assert verdict.credible and verdict.mode == "clocked"
+    assert verdict.roles == ("data", "clock", "frame", "quiet")
+
+    # 2) Auto-detect individual ui0..ui3 scalar pins when no ui_in bus exists
+    ui_vcd = make_scalar_vcd(("ui0", "ui1", "ui2", "ui3"))
+    assert pv.parse_vcd_waveform(ui_vcd, signal=None, clock="auto", mask=0xF) == spi_samples
+
+    # 3) Explicit --bit-index >= VCD signal width raises clear ValueError
+    raw_do = make_frame(b"BIT", do_id=0x15, slot=0, flags=WON, ts=10)
+    uo1_vcd = _make_vcd(pv.encode_do_uart_waveform(raw_do, bit_clocks=4), sig_name="uo6", sig_width=1, clk_name="clk")
+    uo1_path = tmp_path / "uo6_1b.vcd"
+    uo1_path.write_text(uo1_vcd, encoding="utf-8")
+    with pytest.raises(ValueError, match="bit_index 6 out of range for 1-bit VCD signal"):
+        pv.load_capture(str(uo1_path), fmt="vcd", bit_clocks=4, bit_index=6)
+
+    # 4) Invalid multi-pin VCD spec raises ValueError
+    with pytest.raises(ValueError, match="invalid multi-pin"):
+        pv.parse_vcd_waveform(named_vcd, signal="-,-")
+
+
+def test_decode_rule_bytes_cli_repl_and_filter_bounds(tmp_path, capsys):
+    specs = [
+        "slot=0 rate=115200 pins=data mode=single code=levels do=0x10",
+        "slot=2 rate=1000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32",
+    ]
+    blob = b""
+    parsed_rules = []
+    for spec in specs:
+        slot, rule = pv.parse_rule_spec(spec)
+        parsed_rules.append((slot, rule))
+        blob += rule.to_bytes(slot)
+
+    decoded = pv.decode_rule_bytes(blob)
+    assert len(decoded) == 2
+    assert decoded[0][0] == 0 and decoded[0][1].do_id == 0x10
+    assert decoded[1][0] == 2 and decoded[1][1].crc_key == "crc16+ones+inv"
+    assert decoded[1][1].hw_regs["r_left"] == 0xF0B8
+
+    with pytest.raises(ValueError, match="multiple of 9 bytes"):
+        pv.decode_rule_bytes(b"\x00\x01\x02")
+    with pytest.raises(ValueError, match="slot 9 out of range"):
+        pv.decode_rule_bytes(bytes([9]) + b"\x00" * 8)
+
+    # CLI rule-decode --bytes with JSON export
+    json_out = tmp_path / "rules_bytes.json"
+    rc = pv.main(["rule-decode", "--bytes", blob.hex(" "), "--json-out", str(json_out)])
+    assert rc == 0
+    cli_out = capsys.readouterr().out
+    assert "RULE DICTIONARY SLOT 0" in cli_out and "RULE DICTIONARY SLOT 2" in cli_out
+    exported = json.loads(json_out.read_text(encoding="utf-8"))
+    assert [r["slot"] for r in exported] == [0, 2]
+
+    # REPL rule-decode --bytes, plus REPL load/learn sample_period parity
+    raw_do = make_frame(b"SP", do_id=0x44, slot=0, flags=WON, ts=11)
+    trace = pv.encode_do_uart_waveform(raw_do, bit_clocks=4, idle_before=4, idle_after=4)
+    edge_lines = [
+        "$timescale 1ns $end",
+        "$scope module la $end",
+        "$var wire 1 ! uo6 $end",
+        "$upscope $end",
+        "$enddefinitions $end",
+        "#0",
+        "$dumpvars",
+        f"{trace[0]}!",
+        "$end",
+    ]
+    prev = trace[0]
+    for cyc, bit in enumerate(trace[1:], 1):
+        if bit != prev:
+            edge_lines.extend([f"#{cyc * 5}", f"{bit}!"])
+            prev = bit
+    edge_lines.append(f"#{len(trace) * 5}")
+    vcd_path = tmp_path / "edge_repl.vcd"
+    vcd_path.write_text("\n".join(edge_lines) + "\n", encoding="utf-8")
+
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join(
+        [
+            f"rule-decode --bytes {blob.hex(' ')}",
+            f"load {vcd_path} vcd 4 auto uo6 none 5",
+            "quit",
+        ]
+    )
+    assert session.run(io.StringIO(script)) == 0
+    rep = out_buf.getvalue()
+    assert "RULE DICTIONARY SLOT 0" in rep and "RULE DICTIONARY SLOT 2" in rep
+    assert "Loaded 1 frame(s)" in rep
+
+    # Filter bounds validation & HTML waveform cursor/button presence
+    raw, rmap = pv.synthesize_demo_capture()
+    an = pv.analyze_frames(pv.decode_do_stream(raw), rules_map=rmap)
+    with pytest.raises(ValueError, match="invalid slot"):
+        an.filter(slot=8)
+    with pytest.raises(ValueError, match="invalid do_id"):
+        an.filter(do_id=256)
+
+    samples, rest = pv.synthesize_demo_waveform("spi", unit=16)
+    verdict = pv.analyze_waveform(samples, rest=rest)
+    doc = pv.render_html_report(an, waveform=samples, verdict=verdict)
+    assert 'id="w-first-edge"' in doc and 'id="w-reset"' in doc and 'id="w-cursor"' in doc
+
+

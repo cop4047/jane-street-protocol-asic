@@ -348,6 +348,10 @@ class TimelineAnalysis:
         """Return a new TimelineAnalysis containing only matching frames."""
         if lane is not None and lane not in (0, 1):
             raise ValueError(f"invalid lane {lane!r} (expected 0 or 1)")
+        if slot is not None and not 0 <= slot <= 7:
+            raise ValueError(f"invalid slot {slot!r} (expected 0..7)")
+        if do_id is not None and not 0 <= do_id <= 255:
+            raise ValueError(f"invalid do_id {do_id!r} (expected 0..255)")
         if mode is not None and mode not in DO_MODES:
             raise ValueError(f"unknown mode {mode!r} (choose: {', '.join(DO_MODES)})")
         if flag is not None and flag not in FLAG_NAMES:
@@ -627,6 +631,21 @@ def decode_rule_words(words: Sequence[int], *, clk_hz: int = DEFAULT_CLK_HZ) -> 
     )
 
 
+def decode_rule_bytes(data: bytes, *, clk_hz: int = DEFAULT_CLK_HZ) -> list[tuple[int, DecodedRuleEntry]]:
+    """Decode one or more 9-byte examples/rules.s records ([slot, 4x uint16 LE])."""
+    raw = bytes(data)
+    if not raw or len(raw) % 9 != 0:
+        raise ValueError(f"expected a non-empty multiple of 9 bytes for rule records, got {len(raw)} byte(s)")
+    out: list[tuple[int, DecodedRuleEntry]] = []
+    for off in range(0, len(raw), 9):
+        slot = raw[off]
+        if not 0 <= slot <= 7:
+            raise ValueError(f"rule record at byte {off}: slot {slot} out of range 0..7")
+        words = [int.from_bytes(raw[off + 1 + 2 * i : off + 3 + 2 * i], "little") for i in range(4)]
+        out.append((slot, decode_rule_words(words, clk_hz=clk_hz)))
+    return out
+
+
 def describe_rule(rule: Rule, clk_hz: int = DEFAULT_CLK_HZ) -> str:
     """Short human-readable summary of a toolchain/rules.Rule."""
     hz = float(Fraction(clk_hz) / Fraction(rule.clocks))
@@ -776,6 +795,8 @@ def decode_do_jsonl(text: str) -> DecodeResult:
             raise ValueError(f"JSONL line {line_no}: {exc}") from None
         if not isinstance(item, dict):
             raise ValueError(f"JSONL line {line_no}: expected JSON object")
+        if "do" not in item or "payload" not in item:
+            raise ValueError(f"JSONL line {line_no}: expected DO frame object with 'do' and 'payload' fields")
         mode = item.get("mode", "single")
         if mode not in DO_MODES:
             raise ValueError(f"JSONL line {line_no}: unknown mode '{mode}'")
@@ -853,6 +874,8 @@ def load_capture(
             sample_period=sample_period,
             return_width=True,
         )
+        if bit_index is not None and not 0 <= bit_index < width:
+            raise ValueError(f"bit_index {bit_index} out of range for {width}-bit VCD signal")
         eff_bit_index = bit_index if bit_index is not None else (6 if width >= 7 else 0)
         return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=eff_bit_index).decoded
     if fmt != "auto":
@@ -875,9 +898,21 @@ def load_capture(
             sample_period=sample_period,
             return_width=True,
         )
+        if bit_index is not None and not 0 <= bit_index < width:
+            raise ValueError(f"bit_index {bit_index} out of range for {width}-bit VCD signal")
         eff_bit_index = bit_index if bit_index is not None else (6 if width >= 7 else 0)
         return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=eff_bit_index).decoded
+    if stripped.startswith("["):
+        samples = _parse_int_samples(text, mask=0xFF)
+        return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
     if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("samples"), list) and "do" not in obj:
+            samples = _parse_int_samples(text, mask=0xFF)
+            return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
         return decode_do_jsonl(text)
     cleaned = "\n".join(line.split("#", 1)[0].split(";", 1)[0] for line in stripped.splitlines())
     cleaned_no_0x = re.sub(r"\b0[xX]", "", cleaned)
@@ -1492,30 +1527,71 @@ def parse_vcd_waveform(
             avail = ", ".join(v[2] for v in vcd_vars[:12])
             raise ValueError(f"VCD clock signal {clock!r} not found (available: {avail})")
 
-    # Resolve target data signal
-    sig_var: tuple[str, str, str, str, str, int] | None = None
-    if signal:
+    # Resolve target data signal(s): either a single bus/scalar or comma-separated 1-bit pins (e.g. ui0,ui1,ui2,ui3)
+    pin_ids: list[str | None] | None = None
+    sig_id: str | None = None
+    sig_width = 1
+    if signal and "," in signal:
+        pin_names = [part.strip() for part in signal.split(",")]
+        if not 1 <= len(pin_names) <= 8 or all(p == "-" for p in pin_names):
+            raise ValueError(f"invalid multi-pin VCD signal spec {signal!r} (1..8 comma-separated names or '-')")
+        pin_ids = []
+        for pname in pin_names:
+            if pname == "-":
+                pin_ids.append(None)
+                continue
+            v = _resolve_vcd_var(vcd_vars, pname)
+            if v is None:
+                avail = ", ".join(item[2] for item in vcd_vars[:12])
+                raise ValueError(f"VCD signal {pname!r} not found (available: {avail})")
+            pin_ids.append(v[4])
+        sig_width = len(pin_ids)
+    elif signal:
         sig_var = _resolve_vcd_var(vcd_vars, signal)
         if sig_var is None:
             avail = ", ".join(v[2] for v in vcd_vars[:12])
             raise ValueError(f"VCD signal {signal!r} not found (available: {avail})")
+        sig_id = sig_var[4]
+        sig_width = sig_var[5]
     else:
+        sig_var = None
         defaults = ("ui_in", "ui", "pins") if mask == 0xF else ("uo_out", "uo", "uo6", "tx")
         for cand in defaults:
             sig_var = _resolve_vcd_var(vcd_vars, cand)
             if sig_var is not None:
                 break
-        if sig_var is None:
+        if sig_var is not None:
+            sig_id = sig_var[4]
+            sig_width = sig_var[5]
+        elif mask == 0xF:
+            # Check for individual ui0..ui3 scalar pins
+            ui_pins = [_resolve_vcd_var(vcd_vars, f"ui{i}") for i in range(4)]
+            if any(v is not None for v in ui_pins):
+                pin_ids = [v[4] if v is not None else None for v in ui_pins]
+                sig_width = 4
+            else:
+                non_clk = [v for v in vcd_vars if clk_var is None or v[4] != clk_var[4]]
+                if len(non_clk) == 1:
+                    sig_id = non_clk[0][4]
+                    sig_width = non_clk[0][5]
+                else:
+                    avail = ", ".join(v[2] for v in vcd_vars[:12])
+                    raise ValueError(f"could not infer VCD signal; pass signal=<name> (available: {avail})")
+        else:
             non_clk = [v for v in vcd_vars if clk_var is None or v[4] != clk_var[4]]
             if len(non_clk) == 1:
-                sig_var = non_clk[0]
+                sig_id = non_clk[0][4]
+                sig_width = non_clk[0][5]
             else:
                 avail = ", ".join(v[2] for v in vcd_vars[:12])
                 raise ValueError(f"could not infer VCD signal; pass signal=<name> (available: {avail})")
 
-    sig_id = sig_var[4]
-    sig_width = sig_var[5]
     clk_id = clk_var[4] if clk_var is not None else None
+    pin_bit_map: dict[str, list[int]] = {}
+    if pin_ids is not None:
+        for bit_pos, pid in enumerate(pin_ids):
+            if pid is not None:
+                pin_bit_map.setdefault(pid, []).append(bit_pos)
 
     cur_sig = 0
     cur_clk = 0
@@ -1526,6 +1602,22 @@ def parse_vcd_waveform(
     cur_time = 0
     next_sample_time: int | None = None
     samples: list[int] = []
+
+    def update_sig(var_id: str, val: int) -> None:
+        nonlocal cur_sig, sig_changed
+        if pin_ids is not None:
+            positions = pin_bit_map.get(var_id)
+            if positions:
+                bit = val & 1
+                for pos in positions:
+                    if bit:
+                        cur_sig |= 1 << pos
+                    else:
+                        cur_sig &= ~(1 << pos)
+                sig_changed = True
+        elif var_id == sig_id:
+            cur_sig = val
+            sig_changed = True
 
     def emit_uniform_until(end_time: int) -> None:
         nonlocal next_sample_time
@@ -1591,9 +1683,7 @@ def parse_vcd_waveform(
             var_id = tokens[idx]
             idx += 1
             val = _parse_vcd_vector(tok[1:])
-            if var_id == sig_id:
-                cur_sig = val
-                sig_changed = True
+            update_sig(var_id, val)
             if clk_id is not None and var_id == clk_id:
                 cur_clk = val & 1
         elif tok[0] in "rRsS":
@@ -1602,9 +1692,7 @@ def parse_vcd_waveform(
         elif tok[0] in "01xXzZ" and len(tok) >= 2:
             var_id = tok[1:]
             val = _parse_vcd_scalar(tok[0])
-            if var_id == sig_id:
-                cur_sig = val
-                sig_changed = True
+            update_sig(var_id, val)
             if clk_id is not None and var_id == clk_id:
                 cur_clk = val
 
@@ -2599,7 +2687,10 @@ pre.mono-box {{
     <div class="controls">
       <label>Window <input id="w-zoom" type="range" min="40" max="1600" step="20" value="400"></label>
       <label>Pan <input id="w-pan" type="range" min="0" max="100" step="1" value="0"></label>
+      <button id="w-first-edge" type="button">First Edge</button>
+      <button id="w-reset" type="button">Reset View</button>
       <span id="w-info" style="font-size:0.82rem;color:var(--muted);font-family:var(--mono);"></span>
+      <span id="w-cursor" style="font-size:0.82rem;color:var(--cyan);font-family:var(--mono);"></span>
     </div>
     <div class="svg-box"><svg id="wave-svg" width="1100" height="220"></svg></div>
     <div id="verdict-box"></div>
@@ -2697,6 +2788,9 @@ pre.mono-box {{
           tr.addEventListener("click", () => {{
             fLane.value = String(seg.lane);
             fSlot.value = String(seg.slot);
+            fMode.value = "all";
+            fFlag.value = "all";
+            fSearch.value = "";
             selectedIndex = seg.first_index;
             renderAll();
           }});
@@ -2896,7 +2990,15 @@ pre.mono-box {{
         const segW = x1 - x0;
         const segRect = svgEl("rect", {{ x: x0, y: y, width: segW, height: 34, fill: col, "fill-opacity": fillOp, stroke: col, "stroke-opacity": strokeOp, "stroke-width": 1.2, rx: 4, style: "cursor:pointer" }});
         segRect.appendChild(svgEl("title", {{}}, "Lane " + seg.lane + " Slot " + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0") + " (" + seg.mode + ") " + seg.start_us + ".." + seg.end_us + " us, " + seg.frame_count + " frames, " + seg.byte_count + " B (click to inspect)"));
-        segRect.addEventListener("click", () => {{ selectedIndex = seg.first_index; renderAll(); }});
+        segRect.addEventListener("click", () => {{
+          fLane.value = String(seg.lane);
+          fSlot.value = String(seg.slot);
+          fMode.value = "all";
+          fFlag.value = "all";
+          fSearch.value = "";
+          selectedIndex = seg.first_index;
+          renderAll();
+        }});
         svg.appendChild(segRect);
         if (segW >= 62) {{
           svg.appendChild(svgEl("text", {{ x: x0 + 4, y: y + 13, fill: col, "fill-opacity": strokeOp, "font-size": 10 }}, "S" + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0")));
@@ -2993,16 +3095,32 @@ pre.mono-box {{
     const step = DATA.waveform ? DATA.waveform.step : 1;
     const wZoom = document.getElementById("w-zoom");
     const wPan = document.getElementById("w-pan");
+    const wFirstEdge = document.getElementById("w-first-edge");
+    const wReset = document.getElementById("w-reset");
     const wInfo = document.getElementById("w-info");
+    const wCursor = document.getElementById("w-cursor");
     const wSvg = document.getElementById("wave-svg");
     const roles = DATA.verdict ? DATA.verdict.roles : {{}};
     const PIN_COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff"];
+    let firstEdgeIdx = 0;
     if (samples.length) {{
       const maxWin = Math.max(40, samples.length);
       wZoom.max = String(maxWin);
       if (Number(wZoom.value) > maxWin) wZoom.value = String(maxWin);
+      for (let i = 1; i < samples.length; i++) {{
+        if ((samples[i] & 0xF) !== (samples[0] & 0xF)) {{ firstEdgeIdx = i; break; }}
+      }}
     }}
 
+    function panToSample(idx) {{
+      const winSize = Math.min(Number(wZoom.value) || 400, samples.length);
+      const maxStart = Math.max(samples.length - winSize, 0);
+      if (maxStart <= 0) {{ wPan.value = "0"; return; }}
+      const target = Math.min(Math.max(idx - 4, 0), maxStart);
+      wPan.value = String(Math.round((target / maxStart) * 100));
+    }}
+
+    let curSlice = [], curStartIdx = 0;
     function drawWave() {{
       wSvg.innerHTML = "";
       if (!samples.length) {{
@@ -3013,6 +3131,8 @@ pre.mono-box {{
       const maxStart = Math.max(samples.length - winSize, 0);
       const startIdx = Math.round((Number(wPan.value) / 100) * maxStart);
       const slice = samples.slice(startIdx, startIdx + winSize);
+      curSlice = slice;
+      curStartIdx = startIdx;
       const winStartCyc = startIdx * step;
       const winEndCyc = (startIdx + slice.length - 1) * step;
       wInfo.textContent = "Cycles " + winStartCyc + " .. " + winEndCyc + " (step=" + step + " clk)";
@@ -3060,9 +3180,32 @@ pre.mono-box {{
         }}
         wSvg.appendChild(svgEl("polyline", {{ points: pts.join(" "), fill: "none", stroke: PIN_COLORS[pin], "stroke-width": 1.7 }}));
       }}
+      const hoverLine = svgEl("line", {{ id: "w-hover-line", x1: padL, y1: 16, x2: padL, y2: H - 8, stroke: "#39c5cf", "stroke-width": 1, "stroke-dasharray": "2,2", visibility: "hidden" }});
+      wSvg.appendChild(hoverLine);
     }}
 
+    wSvg.addEventListener("mousemove", (ev) => {{
+      if (!curSlice.length) return;
+      const rect = wSvg.getBoundingClientRect();
+      const padL = 110, padR = 20, W = 1080, innerW = W - padL - padR;
+      const sx = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * W;
+      if (sx < padL || sx > padL + innerW) return;
+      const pos = Math.min(Math.max(Math.floor(((sx - padL) / innerW) * curSlice.length), 0), curSlice.length - 1);
+      const val = curSlice[pos] & 0xF;
+      const cyc = (curStartIdx + pos) * step;
+      if (wCursor) wCursor.textContent = "Cursor: cyc " + cyc + " | ui[3:0]=0b" + val.toString(2).padStart(4, "0") + " (0x" + val.toString(16).toUpperCase() + ")";
+      const hl = document.getElementById("w-hover-line");
+      if (hl) {{ hl.setAttribute("x1", sx.toFixed(1)); hl.setAttribute("x2", sx.toFixed(1)); hl.setAttribute("visibility", "visible"); }}
+    }});
+    wSvg.addEventListener("mouseleave", () => {{
+      if (wCursor) wCursor.textContent = "";
+      const hl = document.getElementById("w-hover-line");
+      if (hl) hl.setAttribute("visibility", "hidden");
+    }});
+    if (wFirstEdge) wFirstEdge.addEventListener("click", () => {{ panToSample(firstEdgeIdx); drawWave(); }});
+    if (wReset) wReset.addEventListener("click", () => {{ wZoom.value = String(Math.min(400, Math.max(40, samples.length))); panToSample(firstEdgeIdx); drawWave(); }});
     [wZoom, wPan].forEach((el) => el.addEventListener("input", drawWave));
+    if (firstEdgeIdx > 0) panToSample(firstEdgeIdx);
     drawWave();
 
     if (DATA.verdict) {{
@@ -3154,22 +3297,22 @@ class InteractiveSession:
         if cmd in ("help", "?"):
             self._emit(
                 "Commands:\n"
-                "  demo [race|uart|spi|manchester|rs485|redundant|usb]               load demo capture or signal\n"
-                "  load <path> [auto|bin|hex|json|uart|vcd] [bit_clk] [bit] [sig]    load DO capture, UART trace, or VCD\n"
-                "  rule <slot=... ...>                                           add a toolchain/rules.py slot annotation\n"
-                "  rules                                                         list registered rule slots & words\n"
-                "  rule-decode <w0> <w1> <w2> <w3>                               decode 4x16-bit rule dictionary words\n"
-                "  summary                                                       show current DO analysis summary\n"
-                "  timeline [width]                                              render ASCII DO timeline\n"
-                "  frame <idx>                                                   dissect a single DO frame's TLV bytes\n"
-                "  frame-wave <idx>                                              render uo[6] 8N1 bit-level waveform of frame\n"
-                "  filter [lane=N slot=N do=X mode=M flag=F text=S | clear]      filter active DO frames\n"
-                "  learn <kind|path> [unit]                                      run Learner on demo signal or sample file\n"
-                "  crc [--hex] [--lsb] <frame> [frame ...]                       run 16-hypothesis CrcHunter on frames\n"
-                "  wave [start] [step] [width]                                   render ASCII 4-pin waveform\n"
-                "  html <output.html>                                            write self-contained HTML report\n"
-                "  json <output.json>                                            write JSON telemetry summary\n"
-                "  quit                                                          exit interactive mode"
+                "  demo [race|uart|spi|manchester|rs485|redundant|usb|silent]         load demo capture or signal\n"
+                "  load <path> [fmt] [bit_clk] [bit_idx] [sig] [clk] [period]         load DO capture, UART trace, or VCD\n"
+                "  rule <slot=... ...>                                                add a toolchain/rules.py slot annotation\n"
+                "  rules                                                              list registered rule slots & words\n"
+                "  rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>                 decode 4x16-bit words or 9-byte rules.s hex\n"
+                "  summary                                                            show current DO analysis summary\n"
+                "  timeline [width]                                                   render ASCII DO timeline\n"
+                "  frame <idx>                                                        dissect a single DO frame's TLV bytes\n"
+                "  frame-wave <idx>                                                   render uo[6] 8N1 bit-level waveform of frame\n"
+                "  filter [lane=N slot=N do=X mode=M flag=F text=S | clear]           filter active DO frames\n"
+                "  learn <kind|path> [unit|sig] [clk] [period]                        run Learner on demo signal or sample/VCD file\n"
+                "  crc [--hex] [--lsb] <frame> [frame ...]                            run 16-hypothesis CrcHunter on frames\n"
+                "  wave [start] [step] [width]                                        render ASCII 4-pin waveform\n"
+                "  html <output.html>                                                 write self-contained HTML report\n"
+                "  json <output.json>                                                 write JSON telemetry summary\n"
+                "  quit                                                               exit interactive mode"
             )
             return True
 
@@ -3195,7 +3338,7 @@ class InteractiveSession:
 
             if cmd == "load":
                 if not args:
-                    self._emit("usage: load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks] [bit_index] [signal] [clock]")
+                    self._emit("usage: load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks] [bit_index] [signal] [clock] [sample_period]")
                     return True
                 fmt = args[1] if len(args) > 1 else "auto"
                 bit_clocks = int(args[2]) if len(args) > 2 else 20
@@ -3203,6 +3346,7 @@ class InteractiveSession:
                 signal_name = args[4] if len(args) > 4 else None
                 raw_clk = args[5] if len(args) > 5 else "auto"
                 clock_name = None if raw_clk.lower() == "none" else raw_clk
+                sample_period = int(args[6]) if len(args) > 6 else None
                 self.decoded = load_capture(
                     args[0],
                     fmt=fmt,
@@ -3210,6 +3354,7 @@ class InteractiveSession:
                     bit_index=bit_index,
                     signal=signal_name,
                     clock=clock_name,
+                    sample_period=sample_period,
                 )
                 self.analysis = analyze_frames(self.decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
                 self.filtered = self.analysis
@@ -3246,8 +3391,16 @@ class InteractiveSession:
                 return True
 
             if cmd == "rule-decode":
+                if args and args[0] == "--bytes":
+                    hex_joined = re.sub(r"\b0[xX]", "", " ".join(args[1:]))
+                    hex_clean = re.sub(r"[\s,:\-_]+", "", hex_joined)
+                    if not hex_clean or len(hex_clean) % 2 or re.search(r"[^0-9a-fA-F]", hex_clean):
+                        raise ValueError("rule-decode --bytes requires valid hex byte pairs (multiples of 9 bytes)")
+                    for r_slot, entry in decode_rule_bytes(bytes.fromhex(hex_clean), clk_hz=self.clk_hz):
+                        self._emit(render_ascii_rule_words(entry, slot=r_slot, clk_hz=self.clk_hz))
+                    return True
                 if len(args) != 4:
-                    self._emit("usage: rule-decode <w0> <w1> <w2> <w3>")
+                    self._emit("usage: rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>")
                     return True
                 words = [int(tok, 16) if not tok.lower().startswith("0x") else int(tok, 0) for tok in args]
                 entry = decode_rule_words(words, clk_hz=self.clk_hz)
@@ -3322,10 +3475,16 @@ class InteractiveSession:
             if cmd == "learn":
                 target = args[0] if args else "uart"
                 if os.path.isfile(target):
-                    sig_name = args[1] if len(args) > 1 else None
+                    sig_name = args[1] if len(args) > 1 and args[1].lower() != "auto" else None
                     raw_clk = args[2] if len(args) > 2 else "auto"
                     clk_name = None if raw_clk.lower() == "none" else raw_clk
-                    self.waveform = load_waveform_samples(target, signal=sig_name, clock=clk_name)
+                    sample_period = int(args[3]) if len(args) > 3 else None
+                    self.waveform = load_waveform_samples(
+                        target,
+                        signal=sig_name,
+                        clock=clk_name,
+                        sample_period=sample_period,
+                    )
                     rest = None
                 else:
                     unit = int(args[1]) if len(args) > 1 else 16
@@ -3479,10 +3638,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_crc.add_argument("--json-out", metavar="PATH", help="write JSON CRC hunter summary")
     p_crc.add_argument("--title", default="CRC Hunter Analysis", help="HTML report title")
 
-    p_rd = sub.add_parser("rule-decode", help="decode four 16-bit rule dictionary words (rule_d rule_n rule_line rule_frame)")
-    p_rd.add_argument("words", nargs=4, help="four 16-bit hex words (e.g. 0c35 1006 8002 0000)")
-    p_rd.add_argument("--slot", type=int, default=None, help="optional slot number label (0..7)")
-    p_rd.add_argument("--json-out", metavar="PATH", help="write JSON decoded rule dictionary entry")
+    p_rd = sub.add_parser("rule-decode", help="decode four 16-bit rule dictionary words or 9-byte examples/rules.s records")
+    p_rd.add_argument("words", nargs="+", help="four 16-bit hex words (e.g. 0c35 1006 8002 0000) or hex bytes with --bytes")
+    p_rd.add_argument("--bytes", action="store_true", help="interpret arguments as 9-byte examples/rules.s hex payloads")
+    p_rd.add_argument("--slot", type=int, default=None, help="optional slot number label (0..7, ignored with --bytes)")
+    p_rd.add_argument("--json-out", metavar="PATH", help="write JSON decoded rule dictionary entry (or list with --bytes)")
 
     p_dm = sub.add_parser("demo", help="run a self-contained multi-protocol race + waveform demo")
     p_dm.add_argument("--signal", choices=("uart", "spi", "manchester", "rs485", "redundant", "usb"), default="spi")
@@ -3592,6 +3752,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "rule-decode":
+            if args.bytes:
+                hex_joined = re.sub(r"\b0[xX]", "", " ".join(args.words))
+                hex_clean = re.sub(r"[\s,:\-_]+", "", hex_joined)
+                if not hex_clean or len(hex_clean) % 2 or re.search(r"[^0-9a-fA-F]", hex_clean):
+                    raise ValueError("--bytes requires valid hex byte pairs (multiples of 9 bytes)")
+                decoded_rules = decode_rule_bytes(bytes.fromhex(hex_clean), clk_hz=args.clk)
+                for idx_r, (r_slot, entry) in enumerate(decoded_rules):
+                    if idx_r:
+                        print()
+                    print(render_ascii_rule_words(entry, slot=r_slot, clk_hz=args.clk))
+                if args.json_out:
+                    out_list = [{**entry.to_dict(), "slot": r_slot} for r_slot, entry in decoded_rules]
+                    with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                        json.dump(out_list, fh, indent=2)
+                return 0
+            if len(args.words) != 4:
+                raise ValueError(f"expected 4 16-bit rule words (or pass --bytes), got {len(args.words)}")
             words = [int(w, 16) if not w.lower().startswith("0x") else int(w, 0) for w in args.words]
             entry = decode_rule_words(words, clk_hz=args.clk)
             print(render_ascii_rule_words(entry, slot=args.slot, clk_hz=args.clk))

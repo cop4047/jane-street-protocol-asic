@@ -265,9 +265,10 @@ python3 toolchain/do_parser.py --json capture.bin | \
 ### Run the Protocol Learner, CRC Hunter, Rule Decoder & Waveform Analyzer
 
 ```bash
-# Analyze a recorded 4-pin ui[3:0] sample file (VCD, JSON array/object, or CSV integers 0..15)
+# Analyze a recorded 4-pin ui[3:0] sample file (VCD bus or comma-separated pins, JSON array/object, or CSV integers 0..15)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
 python3 tools/protocol_visualizer.py learn sim_dump.vcd --signal ui_in --clock clk --html learned.html
+python3 tools/protocol_visualizer.py learn logic_la.vcd --signal mosi,sck,cs,- --clock clk --html learned.html
 python3 tools/protocol_visualizer.py learn edge_only.vcd --signal ui_in --clock "" --sample-period 10 --html learned.html
 
 # Synthesize and learn built-in signals (uart, spi, manchester, rs485, redundant, usb, silent)
@@ -276,8 +277,9 @@ python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi_learn
 # Run the 16-hypothesis hardware CRC hunter on hex or bitstring frames
 python3 tools/protocol_visualizer.py crc --hex b1d65dd1 4e29a3d9 f0aa555a 35cc96db --html crc.html
 
-# Decode four 16-bit rule dictionary words (from toolchain/rules.py) and inspect derived hardware regs
+# Decode four 16-bit rule dictionary words or 9-byte examples/rules.s payloads (from toolchain/rules.py)
 python3 tools/protocol_visualizer.py rule-decode 0c35 1006 8002 0000 --slot 0
+python3 tools/protocol_visualizer.py rule-decode --bytes 00 35 0c 06 10 02 80 00 00
 
 # Full end-to-end demo (multi-protocol DO race + SPI learner waveform)
 python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
@@ -289,4 +291,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks] [bit_index] [signal] [clock]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart|vcd] [bit_clocks] [bit_index] [signal] [clock] [sample_period]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3> | --bytes <hex...>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit|signal] [clock] [sample_period]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

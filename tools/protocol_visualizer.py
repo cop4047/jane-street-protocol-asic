@@ -76,9 +76,20 @@ from emu_model import (  # noqa: E402
     Learner,
     PAIRS,
     QUIET,
+    R_CFG,
+    R_INIT,
+    R_LEFT,
+    R_LEN,
+    R_N,
+    R_POLY,
+    R_SHIFT,
     REDUNDANT,
     ROLES as REG_ROLES,
+    Rules,
     SINGLE,
+    T_CFG,
+    T_CRC,
+    T_SHIFT,
     UNIT_D,
     UNIT_N,
 )
@@ -118,6 +129,8 @@ class DecodeResult:
     damaged: int
     trailing_bytes: bytes
     total_bytes: int
+    uart_framing_errors: int = 0
+    uart_bit_clocks: int | None = None
 
 
 @dataclass(frozen=True)
@@ -317,6 +330,8 @@ class TimelineAnalysis:
     anomalies: list[str]
     rules_map: dict[int, Rule] = field(default_factory=dict)
     clk_hz: int = DEFAULT_CLK_HZ
+    uart_framing_errors: int = 0
+    uart_bit_clocks: int | None = None
 
     def filter(
         self,
@@ -331,6 +346,12 @@ class TimelineAnalysis:
         max_us: int | None = None,
     ) -> TimelineAnalysis:
         """Return a new TimelineAnalysis containing only matching frames."""
+        if lane is not None and lane not in (0, 1):
+            raise ValueError(f"invalid lane {lane!r} (expected 0 or 1)")
+        if mode is not None and mode not in DO_MODES:
+            raise ValueError(f"unknown mode {mode!r} (choose: {', '.join(DO_MODES)})")
+        if flag is not None and flag not in FLAG_NAMES:
+            raise ValueError(f"unknown flag {flag!r} (choose: {', '.join(FLAG_NAMES)})")
         needle = payload_contains.lower().strip() if payload_contains else None
         needle_hex = re.sub(r"\s+", "", needle) if needle else None
         kept: list[DataObject] = []
@@ -344,7 +365,7 @@ class TimelineAnalysis:
                 continue
             if mode is not None and obj.mode != mode:
                 continue
-            if flag is not None and (flag not in FLAG_NAMES or not getattr(obj, flag)):
+            if flag is not None and not getattr(obj, flag):
                 continue
             if min_us is not None and _frame_time_us(obj) < min_us:
                 continue
@@ -362,6 +383,8 @@ class TimelineAnalysis:
             damaged=self.damaged,
             trailing_bytes=self.trailing_bytes,
             total_bytes=self.total_bytes,
+            uart_framing_errors=self.uart_framing_errors,
+            uart_bit_clocks=self.uart_bit_clocks,
         )
         return analyze_frames(decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
 
@@ -374,6 +397,8 @@ class TimelineAnalysis:
                 "skipped_bytes": self.skipped,
                 "damaged_frames": self.damaged,
                 "trailing_bytes": len(self.trailing_bytes),
+                "uart_framing_errors": self.uart_framing_errors,
+                "uart_bit_clocks": self.uart_bit_clocks,
                 "start_us": self.start_us,
                 "end_us": self.end_us,
                 "duration_us": self.duration_us,
@@ -492,6 +517,116 @@ class CrcHuntResult:
 
 
 # ------------------------------------------------------------------ Decoding
+@dataclass(frozen=True)
+class DecodedRuleEntry:
+    """Decoded 64-bit rule dictionary slot (rule_d, rule_n, rule_line, rule_frame)."""
+
+    words: tuple[int, int, int, int]
+    valid: bool
+    rule_d: int
+    rule_n: int
+    do_id: int
+    roles: tuple[str, str, str, str]
+    mode: str
+    code: str
+    bits: int
+    sync: int
+    crc_key: str
+    msb: bool
+    clkinv: bool
+    datainv: bool
+    symbol_clocks: float | None
+    symbol_rate_hz: float | None
+    hw_regs: dict[str, int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "words": [f"0x{w:04X}" for w in self.words],
+            "valid": self.valid,
+            "rule_d": self.rule_d,
+            "rule_n": self.rule_n,
+            "do_id": self.do_id,
+            "do_id_hex": f"0x{self.do_id:02X}",
+            "roles": {f"ui{i}": r for i, r in enumerate(self.roles)},
+            "mode": self.mode,
+            "code": self.code,
+            "bits": self.bits,
+            "sync": self.sync,
+            "sync_hex": f"0x{self.sync:02X}",
+            "crc": self.crc_key or None,
+            "msb": self.msb,
+            "clkinv": self.clkinv,
+            "datainv": self.datainv,
+            "symbol_clocks": round(self.symbol_clocks, 4) if self.symbol_clocks is not None else None,
+            "symbol_rate_hz": round(self.symbol_rate_hz, 2) if self.symbol_rate_hz is not None else None,
+            "hw_regs": {k: f"0x{v:04X}" for k, v in self.hw_regs.items()},
+        }
+
+
+def decode_rule_words(words: Sequence[int], *, clk_hz: int = DEFAULT_CLK_HZ) -> DecodedRuleEntry:
+    """Decode four 16-bit rule dictionary words via model/emu_model.Rules."""
+    if len(words) != 4:
+        raise ValueError(f"expected 4 16-bit rule words, got {len(words)}")
+    vals: list[int] = []
+    for idx, raw_w in enumerate(words):
+        w = int(raw_w)
+        if not 0 <= w <= 0xFFFF:
+            raise ValueError(f"rule word {idx} value {w} out of 16-bit range 0..0xFFFF")
+        vals.append(w)
+    w0, w1, w2, w3 = vals
+    rules_hw = Rules()
+    rules_hw.slots[0] = [w0, w1, w2, w3]
+    valid = rules_hw.valid(0)
+    n = w1 & 0xFF
+    do_id = (w1 >> 8) & 0xFF
+    roles = tuple(ROLE_NAMES[r] for r in rules_hw.roles(0))
+    mode = MODE_NAMES[rules_hw.mode(0)]
+    code = CODE_NAMES[(w2 >> 10) & 3]
+    bits = (w2 >> 12) or 16
+    sync = w3 & 0xFF
+    crc_bits = (w3 >> 8) & 0x1F
+    if crc_bits & 0x10:
+        crc_key = _crc_hypothesis(crc_bits & 0xF).key
+    else:
+        crc_key = ""
+    msb = bool(w3 >> 13 & 1)
+    clkinv = bool(w3 >> 14 & 1)
+    datainv = bool(w3 >> 15 & 1)
+    sym_clocks = (w0 / n) if (valid and n > 0) else None
+    sym_rate = (clk_hz * n / w0) if (valid and n > 0 and w0 > 0) else None
+    hw_regs = {
+        "r_cfg": rules_hw.read(0, R_CFG),
+        "r_poly": rules_hw.read(0, R_POLY),
+        "r_init": rules_hw.read(0, R_INIT),
+        "r_left": rules_hw.read(0, R_LEFT),
+        "r_len": rules_hw.read(0, R_LEN),
+        "r_shift": rules_hw.read(0, R_SHIFT),
+        "r_n": rules_hw.read(0, R_N),
+        "t_cfg": rules_hw.read(0, T_CFG),
+        "t_shift": rules_hw.read(0, T_SHIFT),
+        "t_crc": rules_hw.read(0, T_CRC),
+    }
+    return DecodedRuleEntry(
+        words=(w0, w1, w2, w3),
+        valid=valid,
+        rule_d=w0,
+        rule_n=n,
+        do_id=do_id,
+        roles=(roles[0], roles[1], roles[2], roles[3]),
+        mode=mode,
+        code=code,
+        bits=bits,
+        sync=sync,
+        crc_key=crc_key,
+        msb=msb,
+        clkinv=clkinv,
+        datainv=datainv,
+        symbol_clocks=sym_clocks,
+        symbol_rate_hz=sym_rate,
+        hw_regs=hw_regs,
+    )
+
+
 def describe_rule(rule: Rule, clk_hz: int = DEFAULT_CLK_HZ) -> str:
     """Short human-readable summary of a toolchain/rules.Rule."""
     hz = float(Fraction(clk_hz) / Fraction(rule.clocks))
@@ -607,7 +742,16 @@ def decode_do_uart_waveform(
         else:
             i += 1
     raw_bytes = bytes(raw)
-    decoded = decode_do_stream(raw_bytes)
+    base = decode_do_stream(raw_bytes)
+    decoded = DecodeResult(
+        frames=base.frames,
+        skipped=base.skipped,
+        damaged=base.damaged,
+        trailing_bytes=base.trailing_bytes,
+        total_bytes=base.total_bytes,
+        uart_framing_errors=framing_errors,
+        uart_bit_clocks=bit_clocks,
+    )
     return UartDecodeResult(
         raw_bytes=raw_bytes,
         decoded=decoded,
@@ -630,12 +774,26 @@ def decode_do_jsonl(text: str) -> DecodeResult:
             item = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"JSONL line {line_no}: {exc}") from None
+        if not isinstance(item, dict):
+            raise ValueError(f"JSONL line {line_no}: expected JSON object")
         mode = item.get("mode", "single")
         if mode not in DO_MODES:
             raise ValueError(f"JSONL line {line_no}: unknown mode '{mode}'")
-        lane = int(item.get("lane", 0))
+        try:
+            lane = int(item.get("lane", 0))
+            time_us = int(item.get("us", 0))
+            slot = int(item.get("slot", 0))
+            do_id = int(item.get("do", 0))
+            payload_raw = item.get("payload", "")
+            if not isinstance(payload_raw, str):
+                raise ValueError("payload must be a hex string")
+            payload = bytes.fromhex(payload_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"JSONL line {line_no}: {exc}") from None
         if lane not in (0, 1):
             raise ValueError(f"JSONL line {line_no}: lane must be 0 or 1")
+        if time_us < 0:
+            raise ValueError(f"JSONL line {line_no}: negative timestamp {time_us}")
         flags = (
             (WON if item.get("won") else 0)
             | (LOST_LEAD if item.get("lost_lead") else 0)
@@ -645,12 +803,8 @@ def decode_do_jsonl(text: str) -> DecodeResult:
             | (ERRORS if item.get("errors") else 0)
             | (DO_MODES.index(mode) << 6)
         )
-        time_us = int(item.get("us", 0))
-        payload = bytes.fromhex(item.get("payload", ""))
         if len(payload) > MAX_PAYLOAD:
             raise ValueError(f"JSONL line {line_no}: payload length {len(payload)} exceeds {MAX_PAYLOAD}")
-        slot = int(item.get("slot", 0))
-        do_id = int(item.get("do", 0))
         if not (0 <= slot <= 7 and 0 <= do_id <= 255):
             raise ValueError(f"JSONL line {line_no}: slot {slot} or do_id {do_id} out of range")
         obj = DataObject(do_id=do_id, slot=slot, flags=flags, ts=time_us & 0xFFFF, payload=payload, time=time_us)
@@ -729,12 +883,16 @@ def analyze_frames(
         damaged = decoded.damaged
         trailing = decoded.trailing_bytes
         total_bytes = decoded.total_bytes
+        uart_framing_errors = decoded.uart_framing_errors
+        uart_bit_clocks = decoded.uart_bit_clocks
     else:
         frames = list(decoded)
         skipped = 0
         damaged = 0
         trailing = b""
         total_bytes = sum(len(f.to_bytes()) for f in frames)
+        uart_framing_errors = 0
+        uart_bit_clocks = None
 
     rules_dict = dict(rules_map or {})
     records: list[FrameRecord] = []
@@ -860,6 +1018,7 @@ def analyze_frames(
                 "last_index": rec.index,
             }
         assert active is not None
+        active["start_us"] = min(active["start_us"], t_us)
         active["end_us"] = max(active["end_us"], t_us)
         active["frame_count"] += 1
         active["byte_count"] += len(obj.payload)
@@ -883,6 +1042,8 @@ def analyze_frames(
     bps = total_payload / seconds if seconds > 0 else 0.0
     fps = len(records) / seconds if seconds > 0 else 0.0
 
+    if uart_framing_errors:
+        anomalies.append(f"{uart_framing_errors} uo[6] UART framing error(s) (low stop bit during demodulation)")
     if damaged:
         anomalies.append(f"{damaged} damaged frame(s) rejected by CRC/header checks")
     if skipped:
@@ -919,6 +1080,8 @@ def analyze_frames(
         anomalies=anomalies,
         rules_map=rules_dict,
         clk_hz=clk_hz,
+        uart_framing_errors=uart_framing_errors,
+        uart_bit_clocks=uart_bit_clocks,
     )
 
 
@@ -1410,9 +1573,11 @@ def render_ascii_timeline(
     bar_w = max(width - 14, 30)
     span = max(analysis.duration_us, 1)
 
+    marker_priority = {".": 0, "+": 2, "W": 3, "L": 4, "~": 5, "!": 6}
     for lane in (0, 1):
         row = ["."] * bar_w
-        # Paint leadership segments first
+        prio = [0] * bar_w
+        # Paint leadership segments first (priority 1)
         for seg in analysis.segments:
             if seg.lane != lane:
                 continue
@@ -1420,22 +1585,30 @@ def render_ascii_timeline(
             x1 = int((seg.end_us - analysis.start_us) * (bar_w - 1) / span)
             ch = str(seg.slot)
             for pos in range(max(0, x0), min(bar_w - 1, x1) + 1):
-                row[pos] = ch
-        # Overlay notable frame markers
+                if prio[pos] <= 1:
+                    row[pos] = ch
+                    prio[pos] = 1
+        # Overlay notable frame markers without letting lower-priority flags clobber higher ones
         for rec in analysis.records:
             if rec.obj.lane != lane:
                 continue
             pos = int((_frame_time_us(rec.obj) - analysis.start_us) * (bar_w - 1) / span)
             if rec.obj.errors:
-                row[pos] = "!"
+                mark = "!"
             elif rec.obj.lost:
-                row[pos] = "~"
+                mark = "~"
             elif rec.obj.lost_lead:
-                row[pos] = "L"
+                mark = "L"
             elif rec.obj.won:
-                row[pos] = "W"
-            elif rec.obj.merged and row[pos] == ".":
-                row[pos] = "+"
+                mark = "W"
+            elif rec.obj.merged:
+                mark = "+"
+            else:
+                continue
+            p = marker_priority[mark]
+            if p >= prio[pos]:
+                row[pos] = mark
+                prio[pos] = p
         lines.append(f"  Lane {lane} |{''.join(row)}|")
 
     t_start = f"{analysis.start_us}us"
@@ -1678,6 +1851,45 @@ def render_ascii_verdict(verdict: LearnVerdict, *, clk_hz: int = DEFAULT_CLK_HZ)
     return "\n".join(lines)
 
 
+def render_ascii_rule_words(entry: DecodedRuleEntry, *, slot: int | None = None, clk_hz: int = DEFAULT_CLK_HZ) -> str:
+    """Render a formatted ASCII breakdown of a 64-bit rule dictionary entry."""
+    hdr = f"RULE DICTIONARY SLOT {slot}" if slot is not None else "RULE DICTIONARY ENTRY"
+    status = "VALID" if entry.valid else "EMPTY (rule_d=0)"
+    words_hex = " ".join(f"0x{w:04X}" for w in entry.words)
+    lines = [
+        "=" * 78,
+        f"{hdr}  [{status}]  words: {words_hex}",
+        "=" * 78,
+    ]
+    if not entry.valid:
+        lines.append("  Slot is empty (rule_d == 0; skipped during race).")
+        lines.append("=" * 78)
+        return "\n".join(lines)
+    rate_txt = (
+        f"{entry.rule_d}/{entry.rule_n} = {entry.symbol_clocks:.3f} clocks "
+        f"({entry.symbol_rate_hz:,.1f} sym/s @ {clk_hz / 1e6:.1f} MHz)"
+        if (entry.symbol_clocks is not None and entry.symbol_rate_hz is not None)
+        else f"rule_d={entry.rule_d}, rule_n={entry.rule_n}"
+    )
+    flags = [name for name, val in (("msb", entry.msb), ("clkinv", entry.clkinv), ("datainv", entry.datainv)) if val]
+    lines.extend(
+        [
+            f"  DO_ID      : 0x{entry.do_id:02X} ({entry.do_id})    Mode: {entry.mode}    Code: {entry.code}    Bits: {entry.bits}",
+            f"  Symbol time: {rate_txt}",
+            "  Pin roles  : " + ", ".join(f"ui{i}={entry.roles[i]}" for i in range(4)),
+            f"  Sync / CRC : sync=0x{entry.sync:02X}    crc={entry.crc_key or 'none'}    flags={','.join(flags) if flags else 'none'}",
+            "  RX regs    : "
+            + f"r_cfg=0x{entry.hw_regs['r_cfg']:04X} r_poly=0x{entry.hw_regs['r_poly']:04X} "
+            + f"r_init=0x{entry.hw_regs['r_init']:04X} r_left=0x{entry.hw_regs['r_left']:04X} "
+            + f"r_len={entry.hw_regs['r_len']} r_shift={entry.hw_regs['r_shift']} r_n={entry.hw_regs['r_n']}",
+            "  TX regs    : "
+            + f"t_cfg=0x{entry.hw_regs['t_cfg']:04X} t_shift={entry.hw_regs['t_shift']} t_crc={entry.hw_regs['t_crc']}",
+            "=" * 78,
+        ]
+    )
+    return "\n".join(lines)
+
+
 def render_ascii_crc(result: CrcHuntResult) -> str:
     """Render a formatted ASCII table of surviving CRC hunter hypotheses."""
     status = "UNIQUE" if result.unique else ("MATCHES" if result.best else "NONE")
@@ -1769,6 +1981,16 @@ def render_html_report(
                 f'<div class="kpi"><div class="kpi-label">Line Code</div><div class="kpi-val">{html_lib.escape(verdict.code)}</div></div>',
                 f'<div class="kpi"><div class="kpi-label">Symbol Rate</div><div class="kpi-val">{html_lib.escape(rate_txt)}</div></div>',
                 f'<div class="kpi"><div class="kpi-label">Credible</div><div class="kpi-val">{"YES" if verdict.credible else "NO"}</div></div>',
+            ]
+        )
+    if crc_result is not None:
+        best_txt = crc_result.best.key if crc_result.best is not None else "none"
+        kpi_cards.extend(
+            [
+                f'<div class="kpi"><div class="kpi-label">CRC Frames</div><div class="kpi-val">{crc_result.frames_judged}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Surviving CRCs</div><div class="kpi-val">{len(crc_result.surviving)}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">Best CRC</div><div class="kpi-val">{html_lib.escape(best_txt)}</div></div>',
+                f'<div class="kpi"><div class="kpi-label">CRC Unique</div><div class="kpi-val">{"YES" if crc_result.unique else "NO"}</div></div>',
             ]
         )
     if not kpi_cards:
@@ -2011,6 +2233,15 @@ pre.mono-box {{
         <tbody id="slot-tbody"></tbody>
       </table>
     </div>
+    <h3 style="margin:14px 0 8px 0;font-size:0.92rem;color:var(--muted);">Leadership Segments</h3>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>#</th><th>Lane</th><th>Slot</th><th>DO</th><th>Mode</th><th>Start (&micro;s)</th><th>End (&micro;s)</th><th>Span (&micro;s)</th><th>Frames</th><th>Bytes</th><th>Events</th></tr>
+        </thead>
+        <tbody id="seg-tbody"></tbody>
+      </table>
+    </div>
   </section>
 
   <section id="sec-waveform" class="card hidden">
@@ -2081,6 +2312,24 @@ pre.mono-box {{
         + "</td><td>" + s.errors + "</td><td>" + esc(s.rule_label || "-") + "</td>";
       slotTbody.appendChild(tr);
     }});
+
+    const segTbody = document.getElementById("seg-tbody");
+    if (segTbody) {{
+      A.segments.forEach((seg, si) => {{
+        const tr = document.createElement("tr");
+        const ev = [];
+        if (seg.won_explicit) ev.push('<span class="badge b-won">won</span>');
+        if (seg.lost_explicit) ev.push('<span class="badge b-lost_lead">lost_lead</span>');
+        if (seg.had_drops) ev.push('<span class="badge b-lost">drops</span>');
+        if (seg.had_errors) ev.push('<span class="badge b-errors">errors</span>');
+        tr.innerHTML = "<td>" + si + "</td><td>" + seg.lane + "</td><td>" + seg.slot + "</td><td>0x"
+          + seg.do_id.toString(16).toUpperCase().padStart(2, "0") + "</td><td>" + esc(seg.mode)
+          + "</td><td>" + seg.start_us + "</td><td>" + seg.end_us + "</td><td>" + seg.duration_us
+          + "</td><td>" + seg.frame_count + "</td><td>" + seg.byte_count + "</td><td>"
+          + (ev.join("") || "-") + "</td>";
+        segTbody.appendChild(tr);
+      }});
+    }}
 
     function renderInspector(frame) {{
       const empty = document.getElementById("inspector-empty");
@@ -2203,6 +2452,9 @@ pre.mono-box {{
     function renderAll() {{
       const rows = getFiltered();
       document.getElementById("filter-count").textContent = rows.length + " / " + A.frames.length + " frames";
+      const sel = rows.find((f) => f.index === selectedIndex) || rows[0] || null;
+      selectedIndex = sel ? sel.index : null;
+
       tbody.innerHTML = "";
       rows.forEach((f) => {{
         const tr = document.createElement("tr");
@@ -2218,18 +2470,30 @@ pre.mono-box {{
         tbody.appendChild(tr);
       }});
 
-      const sel = rows.find((f) => f.index === selectedIndex) || rows[0] || null;
-      if (sel) selectedIndex = sel.index;
       renderInspector(sel);
 
       // Draw SVG swimlane timeline
       const zoom = Number(fZoom.value) || 1;
       const W = Math.round(1080 * zoom);
-      const H = 185;
+      const H = 195;
       const padL = 74, padR = 24, innerW = W - padL - padR;
       svg.setAttribute("width", String(W));
       svg.setAttribute("height", String(H));
       svg.innerHTML = "";
+
+      // Legend bar at top of timeline SVG
+      let legX = padL;
+      Object.keys(A.slots).sort((a, b) => Number(a) - Number(b)).forEach((sk) => {{
+        const col = SLOT_COLORS[Number(sk) % SLOT_COLORS.length];
+        svg.appendChild(svgEl("rect", {{ x: legX, y: 8, width: 10, height: 10, fill: col, rx: 2 }}));
+        svg.appendChild(svgEl("text", {{ x: legX + 14, y: 17, fill: "#c9d1d9", "font-size": 10 }}, "Slot " + sk));
+        legX += 68;
+      }});
+      [["#f85149", "errors"], ["#bc8cff", "lost"]].forEach(([col, name]) => {{
+        svg.appendChild(svgEl("circle", {{ cx: legX + 5, cy: 13, r: 4, fill: col }}));
+        svg.appendChild(svgEl("text", {{ x: legX + 13, y: 17, fill: "#8b949e", "font-size": 10 }}, name));
+        legX += 64;
+      }});
 
       const startUs = A.summary.start_us;
       const spanUs = Math.max(A.summary.duration_us, 1);
@@ -2292,6 +2556,19 @@ pre.mono-box {{
       fLane.value = fSlot.value = fMode.value = fFlag.value = "all";
       fSearch.value = "";
       fZoom.value = "1";
+      renderAll();
+    }});
+    document.addEventListener("keydown", (ev) => {{
+      if (ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
+      if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+      const rows = getFiltered();
+      if (!rows.length) return;
+      const curPos = rows.findIndex((f) => f.index === selectedIndex);
+      const nextPos = ev.key === "ArrowDown"
+        ? Math.min(curPos < 0 ? 0 : curPos + 1, rows.length - 1)
+        : Math.max(curPos < 0 ? 0 : curPos - 1, 0);
+      selectedIndex = rows[nextPos].index;
+      ev.preventDefault();
       renderAll();
     }});
     renderAll();
@@ -2463,20 +2740,22 @@ class InteractiveSession:
         if cmd in ("help", "?"):
             self._emit(
                 "Commands:\n"
-                "  demo [race|uart|spi|manchester|rs485|redundant|usb]   load demo capture or signal\n"
-                "  load <path> [auto|bin|hex|json|uart] [bit_clocks]     load DO capture or uo[6] UART trace\n"
-                "  rule <slot=... ...>                                   add a toolchain/rules.py slot annotation\n"
-                "  summary                                               show current DO analysis summary\n"
-                "  timeline [width]                                      render ASCII DO timeline\n"
-                "  frame <idx>                                           dissect a single DO frame's TLV bytes\n"
-                "  frame-wave <idx>                                      render uo[6] 8N1 bit-level waveform of frame\n"
-                "  filter [lane=N slot=N mode=M flag=F text=S | clear]   filter active DO frames\n"
-                "  learn <kind|path> [unit]                              run Learner on demo signal or sample file\n"
-                "  crc <bitstring> [bitstring ...]                       run 16-hypothesis CrcHunter on bit frames\n"
-                "  wave [start] [step] [width]                           render ASCII 4-pin waveform\n"
-                "  html <output.html>                                    write self-contained HTML report\n"
-                "  json <output.json>                                    write JSON telemetry summary\n"
-                "  quit                                                  exit interactive mode"
+                "  demo [race|uart|spi|manchester|rs485|redundant|usb]           load demo capture or signal\n"
+                "  load <path> [auto|bin|hex|json|uart] [bit_clocks] [bit_idx]   load DO capture or uo[6] UART trace\n"
+                "  rule <slot=... ...>                                           add a toolchain/rules.py slot annotation\n"
+                "  rules                                                         list registered rule slots & words\n"
+                "  rule-decode <w0> <w1> <w2> <w3>                               decode 4x16-bit rule dictionary words\n"
+                "  summary                                                       show current DO analysis summary\n"
+                "  timeline [width]                                              render ASCII DO timeline\n"
+                "  frame <idx>                                                   dissect a single DO frame's TLV bytes\n"
+                "  frame-wave <idx>                                              render uo[6] 8N1 bit-level waveform of frame\n"
+                "  filter [lane=N slot=N do=X mode=M flag=F text=S | clear]      filter active DO frames\n"
+                "  learn <kind|path> [unit]                                      run Learner on demo signal or sample file\n"
+                "  crc [--hex] [--lsb] <frame> [frame ...]                       run 16-hypothesis CrcHunter on frames\n"
+                "  wave [start] [step] [width]                                   render ASCII 4-pin waveform\n"
+                "  html <output.html>                                            write self-contained HTML report\n"
+                "  json <output.json>                                            write JSON telemetry summary\n"
+                "  quit                                                          exit interactive mode"
             )
             return True
 
@@ -2501,16 +2780,18 @@ class InteractiveSession:
 
             if cmd == "load":
                 if not args:
-                    self._emit("usage: load <path> [auto|bin|hex|json|uart] [bit_clocks]")
+                    self._emit("usage: load <path> [auto|bin|hex|json|uart] [bit_clocks] [bit_index]")
                     return True
                 fmt = args[1] if len(args) > 1 else "auto"
                 bit_clocks = int(args[2]) if len(args) > 2 else 20
-                self.decoded = load_capture(args[0], fmt=fmt, bit_clocks=bit_clocks)
+                bit_index = int(args[3]) if len(args) > 3 else None
+                self.decoded = load_capture(args[0], fmt=fmt, bit_clocks=bit_clocks, bit_index=bit_index)
                 self.analysis = analyze_frames(self.decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
                 self.filtered = self.analysis
+                extra = f", {self.analysis.uart_framing_errors} UART framing err" if self.analysis.uart_framing_errors else ""
                 self._emit(
                     f"Loaded {len(self.analysis.records)} frame(s) from {args[0]} "
-                    f"({self.analysis.skipped} skipped B, {self.analysis.damaged} damaged)."
+                    f"({self.analysis.skipped} skipped B, {self.analysis.damaged} damaged{extra})."
                 )
                 return True
 
@@ -2524,6 +2805,24 @@ class InteractiveSession:
                     self.analysis = analyze_frames(self.decoded, rules_map=self.rules_map, clk_hz=self.clk_hz)
                     self.filtered = self.analysis
                 self._emit(f"Registered slot {slot}: {describe_rule(rule, clk_hz=self.clk_hz)}")
+                return True
+
+            if cmd == "rules":
+                if not self.rules_map:
+                    self._emit("No rules registered. Use 'rule slot=... ...' or 'demo'.")
+                else:
+                    for slot, rule in sorted(self.rules_map.items()):
+                        words_hex = " ".join(f"{w:04X}" for w in rule.words())
+                        self._emit(f"  slot {slot}: {words_hex}  |  {describe_rule(rule, clk_hz=self.clk_hz)}")
+                return True
+
+            if cmd == "rule-decode":
+                if len(args) != 4:
+                    self._emit("usage: rule-decode <w0> <w1> <w2> <w3>")
+                    return True
+                words = [int(tok, 16) if not tok.lower().startswith("0x") else int(tok, 0) for tok in args]
+                entry = decode_rule_words(words, clk_hz=self.clk_hz)
+                self._emit(render_ascii_rule_words(entry, clk_hz=self.clk_hz))
                 return True
 
             if cmd == "summary":
@@ -2599,10 +2898,20 @@ class InteractiveSession:
                 return True
 
             if cmd == "crc":
-                if not args:
-                    self._emit("usage: crc <0101...> [0101...]")
+                hex_mode = False
+                lsb_first = False
+                frame_args: list[str] = []
+                for tok in args:
+                    if tok == "--hex":
+                        hex_mode = True
+                    elif tok == "--lsb":
+                        lsb_first = True
+                    else:
+                        frame_args.append(tok)
+                if not frame_args:
+                    self._emit("usage: crc [--hex] [--lsb] <frame> [frame...]")
                     return True
-                bit_frames = parse_crc_frame_tokens(args)
+                bit_frames = parse_crc_frame_tokens(frame_args, hex_mode=hex_mode, lsb_first=lsb_first)
                 self.crc_result = analyze_crc_frames(bit_frames)
                 self._emit(render_ascii_crc(self.crc_result))
                 return True
@@ -2686,8 +2995,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--rule", action="append", default=[], help="toolchain/rules.py slot spec (repeatable)")
     p_an.add_argument("--lane", type=int, choices=(0, 1), default=None, help="filter to a single lane")
     p_an.add_argument("--slot", type=int, default=None, help="filter to a single slot (0..7)")
+    p_an.add_argument("--do-id", type=lambda s: int(s, 0), default=None, help="filter to a single DO_ID (e.g. 0x10)")
     p_an.add_argument("--mode", choices=DO_MODES, default=None, help="filter by redundancy mode")
     p_an.add_argument("--flag", choices=FLAG_NAMES, default=None, help="filter to frames having a flag")
+    p_an.add_argument("--search", default=None, help="filter frames whose hex or ASCII payload contains text")
     p_an.add_argument("--width", type=int, default=96, help="ASCII output width")
     p_an.add_argument("--frame", type=int, default=None, help="also print detailed TLV dissection of frame N")
     p_an.add_argument("--frame-wave", action="store_true", help="also print uo[6] 8N1 bit-level waveform for --frame N")
@@ -2714,6 +3025,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_crc.add_argument("--html", metavar="PATH", help="write self-contained HTML report")
     p_crc.add_argument("--json-out", metavar="PATH", help="write JSON CRC hunter summary")
     p_crc.add_argument("--title", default="CRC Hunter Analysis", help="HTML report title")
+
+    p_rd = sub.add_parser("rule-decode", help="decode four 16-bit rule dictionary words (rule_d rule_n rule_line rule_frame)")
+    p_rd.add_argument("words", nargs=4, help="four 16-bit hex words (e.g. 0c35 1006 8002 0000)")
+    p_rd.add_argument("--slot", type=int, default=None, help="optional slot number label (0..7)")
+    p_rd.add_argument("--json-out", metavar="PATH", help="write JSON decoded rule dictionary entry")
 
     p_dm = sub.add_parser("demo", help="run a self-contained multi-protocol race + waveform demo")
     p_dm.add_argument("--signal", choices=("uart", "spi", "manchester", "rs485", "redundant", "usb"), default="spi")
@@ -2746,8 +3062,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bit_index=args.bit_index,
             )
             analysis = analyze_frames(decoded, rules_map=rmap, clk_hz=args.clk)
-            if any(v is not None for v in (args.lane, args.slot, args.mode, args.flag)):
-                analysis = analysis.filter(lane=args.lane, slot=args.slot, mode=args.mode, flag=args.flag)
+            if any(v is not None for v in (args.lane, args.slot, args.do_id, args.mode, args.flag, args.search)):
+                analysis = analysis.filter(
+                    lane=args.lane,
+                    slot=args.slot,
+                    do_id=args.do_id,
+                    mode=args.mode,
+                    flag=args.flag,
+                    payload_contains=args.search,
+                )
             print(render_ascii_timeline(analysis, width=args.width))
             if args.frame is not None:
                 if not 0 <= args.frame < len(analysis.records):
@@ -2801,6 +3124,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.json_out:
                 with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
                     json.dump(result.to_dict(), fh, indent=2)
+            return 0
+
+        if args.command == "rule-decode":
+            words = [int(w, 16) if not w.lower().startswith("0x") else int(w, 0) for w in args.words]
+            entry = decode_rule_words(words, clk_hz=args.clk)
+            print(render_ascii_rule_words(entry, slot=args.slot, clk_hz=args.clk))
+            if args.json_out:
+                with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(entry.to_dict(), fh, indent=2)
             return 0
 
         if args.command == "demo":

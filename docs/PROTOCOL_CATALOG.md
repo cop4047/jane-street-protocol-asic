@@ -182,7 +182,7 @@ During any active race (`RACE_ON`), `do_stream.sv` serializes confirmed objects 
 
 ---
 
-## 6. Hardware Learner & CRC Hunter Reference
+## 6. Hardware Learner, CRC Hunter & Thread Bridge Reference
 
 ### 6.1 Protocol Learner (`proto_learner.sv`, `ui[3:0]`)
 
@@ -213,11 +213,26 @@ Evaluates 16 hypotheses simultaneously (`index = 4*p + 2*ones + inverted`) on th
 
 > USB data CRC-16 (`0xA001`) and Ethernet CRC-32 (`0xEDB88320`) are handled directly by the per-thread CRC register rather than the 16-hypothesis hunter.
 
+### 6.3 Thread-to-Thread Bridge (`thread_bridge.sv`, `docs/ISA.md`, section 8)
+
+16-word FIFO from thread 0 to thread 1 used by `examples/bridge.s` (with `race.s -D BRIDGE=1`) and `examples/inline_stamp_relay.s`:
+
+| Register | No. | Access | Meaning |
+|---|---:|---|---|
+| `bridge` | `12` | T0 write / read | Write `7:0` byte + bit `8` (`BRIDGE_LAST`) outside a race; read current occupancy (`0..16`) |
+| `bridge` | `12` | T1 read | Pops next word: bit `15` valid, bit `14` discontinuity/drop preceding this word, bit `8` last byte of object, `7:0` byte (`0` when empty) |
+| `now` | `13` | read | 16-bit microsecond counter at 60 MHz (`cycles // 60 & 0xFFFF`), shared with DO timestamps |
+| `t_cfg` | `27` | read | Derived transmitter `cfg` for thread 1's active rule slot (`DPLL`, line code, `CRC_TX`, `CRCINV`, `TXMSB`, bit `5` = clocked) |
+| `t_shift` | `28` | read | Left-shift amount in `osr` (`16 - bits` if MSB-first, else `0`) |
+| `t_crc` | `29` | read | CRC bit width for thread 1's active rule slot (`0` if none) |
+
+During `RACE_ON | RACE_BRIDGE`, only thread 0 receives (even slots) while thread 1 transmits on role-mapped `uo[3:0]`; confirmed objects cross atomically with 8- or 16-bit CRCs stripped by hardware, and objects that fail or overflow are discarded whole without partial leakage.
+
 ---
 
 ## 7. Visualization & Analysis Workflows (`tools/protocol_visualizer.py`)
 
-`tools/protocol_visualizer.py` combines `toolchain/do_parser.py`, `toolchain/rules.py`, and `model/emu_model.py` (`Learner` and `CrcHunter`) into a single offline CLI and interactive REPL producing both ASCII and self-contained HTML reports (inline SVG + CSS + vanilla JS, zero external network assets).
+`tools/protocol_visualizer.py` combines `toolchain/do_parser.py`, `toolchain/rules.py`, and `model/emu_model.py` (`Learner`, `CrcHunter`, and `Rules`) into a single offline CLI and interactive REPL producing both ASCII and self-contained HTML reports (inline SVG + CSS + vanilla JS, zero external network assets).
 
 ### Decode & Visualize a Captured `uo[6]` DO Stream
 
@@ -230,6 +245,9 @@ python3 tools/protocol_visualizer.py analyze capture.bin \
     --html timeline.html \
     --json-out summary.json
 
+# Filter by DO_ID, lane, slot, mode, flag, or payload hex/ASCII substring
+python3 tools/protocol_visualizer.py analyze capture.bin --do-id 0x21 --search deadbeef
+
 # Demodulate a sampled 8N1 uo[6] digital logic trace directly into binary DO TLV frames
 python3 tools/protocol_visualizer.py analyze uo_trace.json \
     --format uart --bit-clocks 20 --bit-index 6 --html timeline.html
@@ -239,7 +257,7 @@ python3 toolchain/do_parser.py --json capture.bin | \
     python3 tools/protocol_visualizer.py analyze - --format json --html timeline.html
 ```
 
-### Run the Protocol Learner, CRC Hunter & Waveform Analyzer
+### Run the Protocol Learner, CRC Hunter, Rule Decoder & Waveform Analyzer
 
 ```bash
 # Analyze a recorded 4-pin ui[3:0] sample file (JSON array or CSV integers 0..15)
@@ -251,6 +269,9 @@ python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi_learn
 # Run the 16-hypothesis hardware CRC hunter on hex or bitstring frames
 python3 tools/protocol_visualizer.py crc --hex b1d65dd1 4e29a3d9 f0aa555a 35cc96db --html crc.html
 
+# Decode four 16-bit rule dictionary words (from toolchain/rules.py) and inspect derived hardware regs
+python3 tools/protocol_visualizer.py rule-decode 0c35 1006 8002 0000 --slot 0
+
 # Full end-to-end demo (multi-protocol DO race + SPI learner waveform)
 python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
 ```
@@ -261,4 +282,4 @@ python3 tools/protocol_visualizer.py demo --signal spi --html demo_report.html
 python3 tools/protocol_visualizer.py interactive
 ```
 
-Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart] [bit_clocks]`, `rule <spec>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit]`, `crc <bitstring...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.
+Supported REPL commands: `demo`, `load <path> [auto|bin|hex|json|uart] [bit_clocks] [bit_index]`, `rule <spec>`, `rules`, `rule-decode <w0> <w1> <w2> <w3>`, `summary`, `timeline [width]`, `frame <idx>`, `frame-wave <idx>`, `filter [lane=.. slot=.. do=.. mode=.. flag=.. text=.. | clear]`, `learn <kind|path> [unit]`, `crc [--hex] [--lsb] <frame...>`, `wave [start] [step] [width]`, `html <path>`, `json <path>`, `help`, `quit`.

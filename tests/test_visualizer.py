@@ -15,6 +15,7 @@ for _d in ("tools", "toolchain", "model"):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import asm  # noqa: E402
 import do_parser  # noqa: E402
 from do_parser import (  # noqa: E402
     ERRORS,
@@ -27,7 +28,7 @@ from do_parser import (  # noqa: E402
     DataObject,
     crc8,
 )
-from emu_model import Learner, Race, Rules  # noqa: E402
+from emu_model import Emu, Learner, Race, Rules  # noqa: E402
 import protocol_visualizer as pv  # noqa: E402
 from rules import Rule  # noqa: E402
 
@@ -723,3 +724,203 @@ def test_repl_uart_load_and_frame_wave(tmp_path):
     transcript = out_buf.getvalue()
     assert "Loaded 1 frame(s)" in transcript
     assert "SYNC0:AA" in transcript and "DO_ID:41" in transcript
+
+
+# ------------------------------------------------------------------ Regression & Extended Coverage
+def test_ascii_swimlane_renders_merged_marker_and_preserves_priority():
+    frames = [
+        DataObject(0x10, 0, WON, 1000, b"A", time=1000),
+        DataObject(0x10, 0, MERGED, 2000, b"B", time=2000),
+        # Two frames in the exact same timestamp bucket: errors must beat lost_lead
+        DataObject(0x10, 0, ERRORS, 3000, b"C", time=3000),
+        DataObject(0x10, 0, LOST_LEAD, 3000, b"D", time=3000),
+    ]
+    an = pv.analyze_frames(frames)
+    tl = pv.render_ascii_timeline(an, width=80)
+    lane0_line = next(line for line in tl.splitlines() if line.strip().startswith("Lane 0 |"))
+    bar = lane0_line.split("|", 2)[1]
+    assert "+" in bar, f"expected merged '+' marker in swimlane bar: {bar!r}"
+    assert "W" in bar and "!" in bar
+
+
+def test_filter_rejects_invalid_arguments():
+    raw, _ = pv.synthesize_demo_capture()
+    an = pv.analyze_frames(pv.decode_do_stream(raw))
+    with pytest.raises(ValueError, match="unknown flag"):
+        an.filter(flag="bogus")
+    with pytest.raises(ValueError, match="unknown mode"):
+        an.filter(mode="bogus")
+    with pytest.raises(ValueError, match="invalid lane"):
+        an.filter(lane=2)
+
+
+def test_decode_do_jsonl_rejects_non_object_bad_hex_and_negative_us():
+    with pytest.raises(ValueError, match="expected JSON object"):
+        pv.decode_do_jsonl("[1, 2, 3]\n")
+    with pytest.raises(ValueError, match="JSONL line 1"):
+        pv.decode_do_jsonl('{"do": 1, "slot": 0, "lane": 0, "mode": "single", "us": 0, "payload": "zz"}\n')
+    with pytest.raises(ValueError, match="negative timestamp"):
+        pv.decode_do_jsonl('{"do": 1, "slot": 0, "lane": 0, "mode": "single", "us": -5, "payload": ""}\n')
+
+
+def test_non_monotonic_timestamp_updates_segment_bounds_and_anomaly():
+    frames = [
+        DataObject(0x10, 0, WON, 500, b"A", time=500),
+        DataObject(0x10, 0, 0, 300, b"B", time=300),
+    ]
+    an = pv.analyze_frames(frames)
+    assert len(an.segments) == 1
+    assert an.segments[0].start_us == 300 and an.segments[0].end_us == 500
+    assert any("non-monotonic" in note for note in an.anomalies)
+
+
+def test_uart_framing_errors_propagate_into_analysis_and_html(tmp_path):
+    good1 = make_frame(b"A1", do_id=0x10, slot=0, flags=WON, ts=10)
+    good2 = make_frame(b"B2", do_id=0x10, slot=0, flags=0, ts=20)
+    w1 = pv.encode_do_uart_waveform(good1, bit_clocks=4, idle_before=4, idle_after=4, bit_index=6)
+    bad = [0] * 40  # low stop bit -> framing error on bit 6
+    w2 = pv.encode_do_uart_waveform(good2, bit_clocks=4, idle_before=4, idle_after=4, bit_index=6)
+    trace_path = tmp_path / "uo6_err.json"
+    trace_path.write_text(json.dumps(w1 + bad + w2), encoding="utf-8")
+
+    dec = pv.load_capture(str(trace_path), fmt="uart", bit_clocks=4, bit_index=6)
+    assert dec.uart_framing_errors == 1
+    assert dec.uart_bit_clocks == 4
+    an = pv.analyze_frames(dec)
+    assert an.uart_framing_errors == 1
+    assert an.to_dict()["summary"]["uart_framing_errors"] == 1
+    assert any("UART framing error" in note for note in an.anomalies)
+    # Filtering preserves UART diagnostics
+    assert an.filter(slot=0).uart_framing_errors == 1
+
+    html_doc = pv.render_html_report(an)
+    assert "UART framing error" in html_doc
+    assert "seg-tbody" in html_doc
+
+
+def test_crc_only_html_report_renders_crc_kpis():
+    payloads = [b"\xB1\xD6\x5D", b"\x4E\x29\xA3", b"\xF0\xAA\x55", b"\x35\xCC\x96"]
+    bit_frames = pv.parse_crc_frame_tokens([(p + bytes([crc8(p)])).hex() for p in payloads], hex_mode=True)
+    crc_res = pv.analyze_crc_frames(bit_frames)
+    doc = pv.render_html_report(crc_result=crc_res, title="CRC Only")
+    assert "No data loaded" not in doc
+    assert "Best CRC" in doc
+    assert "crc8" in doc
+    assert "CRC Unique" in doc
+
+
+def test_decode_rule_words_roundtrip_and_cli_repl(tmp_path, capsys):
+    specs = [
+        "slot=0 rate=115200 pins=data mode=single code=levels do=0x10",
+        "slot=1 rate=2000000 pins=data,clock,frame mode=clocked msb do=0x21",
+        "slot=2 rate=1000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32",
+    ]
+    for spec in specs:
+        slot, rule = pv.parse_rule_spec(spec)
+        words = rule.words()
+        entry = pv.decode_rule_words(words)
+        assert entry.valid is True
+        assert entry.do_id == rule.do_id
+        assert entry.mode == rule.mode
+        assert entry.code == rule.code
+        assert entry.bits == rule.bits
+        assert entry.sync == rule.sync
+        assert entry.crc_key == rule.crc
+        assert entry.msb == rule.msb
+        txt = pv.render_ascii_rule_words(entry, slot=slot)
+        assert f"RULE DICTIONARY SLOT {slot}" in txt
+        assert f"0x{rule.do_id:02X}" in txt
+
+    # Empty slot (rule_d == 0)
+    empty_entry = pv.decode_rule_words([0, 0, 0, 0])
+    assert empty_entry.valid is False
+    assert "EMPTY" in pv.render_ascii_rule_words(empty_entry, slot=7)
+
+    with pytest.raises(ValueError, match="expected 4"):
+        pv.decode_rule_words([1, 2, 3])
+    with pytest.raises(ValueError, match="16-bit range"):
+        pv.decode_rule_words([0x10000, 0, 0, 0])
+
+    # CLI rule-decode
+    _, r_manch = pv.parse_rule_spec(specs[2])
+    w_hex = [f"{w:04x}" for w in r_manch.words()]
+    json_out = tmp_path / "rule.json"
+    assert pv.main(["rule-decode", *w_hex, "--slot", "2", "--json-out", str(json_out)]) == 0
+    cli_out = capsys.readouterr().out
+    assert "crc16+ones+inv" in cli_out and "0xD5" in cli_out
+    parsed_json = json.loads(json_out.read_text(encoding="utf-8"))
+    assert parsed_json["crc"] == "crc16+ones+inv" and parsed_json["hw_regs"]["r_left"] == "0xF0B8"
+
+    # CLI analyze --do-id and --search
+    raw, _ = pv.synthesize_demo_capture()
+    cap_path = tmp_path / "demo.bin"
+    cap_path.write_bytes(raw)
+    assert pv.main(["analyze", str(cap_path), "--do-id", "0x21", "--search", "deadbeef"]) == 0
+    filt_out = capsys.readouterr().out
+    assert "Frames: 1" in filt_out and "0x21" in filt_out
+
+    # REPL rules, rule-decode, crc --hex, and load uart with bit_index
+    uo_trace = pv.encode_do_uart_waveform(make_frame(b"Z9", do_id=0x66, slot=0, flags=WON, ts=5), bit_clocks=4, bit_index=6)
+    uo_path = tmp_path / "uo6_8b.json"
+    uo_path.write_text(json.dumps(uo_trace), encoding="utf-8")
+    crc8_hex = [(p + bytes([crc8(p)])).hex() for p in (b"\xB1\xD6\x5D", b"\x4E\x29\xA3", b"\xF0\xAA\x55", b"\x35\xCC\x96")]
+
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join(
+        [
+            f"load {uo_path} uart 4 6",
+            "rule slot=0 rate=115200 pins=data do=0x10",
+            "rules",
+            f"rule-decode {' '.join(w_hex)}",
+            f"crc --hex {' '.join(crc8_hex)}",
+            "quit",
+        ]
+    )
+    assert session.run(io.StringIO(script)) == 0
+    rep = out_buf.getvalue()
+    assert "Loaded 1 frame(s)" in rep
+    assert "slot 0:" in rep
+    assert "crc16+ones+inv" in rep
+    assert "CRC HUNTER RESULT  [UNIQUE]" in rep
+
+
+def test_end_to_end_assembled_race_firmware_uo6_capture():
+    """Assemble examples/race.s, run it on model/emu_model.Emu, and decode uo[6] end-to-end."""
+    race_src = open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8").read()
+    prog = asm.assemble(race_src, defines={"AUTO": 0})
+
+    emu = Emu()
+    emu.load(0, prog.words[0])
+    emu.load(1, prog.words[1])
+    # Populate slot 0 with a 3 Mbaud UART rule (20 clocks/bit) on ui0, DO_ID 0x42
+    emu.rules.slots[0] = Rule(20, ("data",), do_id=0x42, mode="single").words()
+    emu.race.baud = 19  # 20 clocks/bit on uo[6]
+    emu.start(0)
+    emu.start(1)
+
+    # Synthesize 8N1 UART stream on ui0 (20 clocks/bit) carrying 14 distinct ASCII bytes
+    payload = b"RACE-FIRMWARE!"
+    ui_stream = pv.encode_do_uart_waveform(payload, bit_clocks=20, idle_before=40, idle_after=7000, bit_index=0)
+    uo_samples: list[int] = []
+    for ui_val in ui_stream:
+        emu.step(ui_in=ui_val)
+        uo_samples.append(emu.uo_out)
+
+    uart_res = pv.decode_do_uart_waveform(uo_samples, bit_clocks=20, bit_index=6)
+    assert uart_res.framing_errors == 0
+    assert uart_res.decoded.damaged == 0
+    assert len(uart_res.decoded.frames) >= 1
+    assert uart_res.decoded.frames[0].do_id == 0x42
+    assert uart_res.decoded.frames[0].slot == 0
+    assert uart_res.decoded.frames[0].won is True
+    combined = b"".join(f.payload for f in uart_res.decoded.frames)
+    assert payload in combined
+
+    an = pv.analyze_frames(uart_res.decoded, rules_map={0: Rule(20, ("data",), do_id=0x42, mode="single")})
+    assert "0x42" in pv.render_ascii_timeline(an)
+    html_doc = pv.render_html_report(an, title="Assembled race.s Capture")
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html_doc, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert payload.decode("ascii") in "".join(f["payload_ascii"] for f in embedded["analysis"]["frames"])

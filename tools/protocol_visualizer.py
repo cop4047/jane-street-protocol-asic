@@ -685,7 +685,7 @@ def decode_do_stream(data: bytes, *, chunk_size: int | None = None) -> DecodeRes
 def decode_do_hex(text: str) -> DecodeResult:
     """Decode whitespace/comment-tolerant hexadecimal text containing DO frames."""
     cleaned_lines = [line.split("#", 1)[0].split(";", 1)[0] for line in text.lstrip("\ufeff").splitlines()]
-    joined = re.sub(r"\b0[xX]", "", "\n".join(cleaned_lines))
+    joined = re.sub(r"\b0[xX](?=[0-9a-fA-F])", "", "\n".join(cleaned_lines))
     bad = re.search(r"[^0-9a-fA-F\s,:\-_]", joined)
     if bad:
         raise ValueError(f"invalid character {bad.group(0)!r} in hex input")
@@ -856,18 +856,9 @@ def load_capture(
         with open(source, "rb") as fh:
             raw = fh.read()
 
-    if fmt == "bin":
-        return decode_do_stream(raw)
-    if fmt == "hex":
-        return decode_do_hex(raw.decode("utf-8"))
-    if fmt == "json":
-        return decode_do_jsonl(raw.decode("utf-8"))
-    if fmt == "uart":
-        samples = _parse_int_samples(raw.decode("utf-8-sig"), mask=0xFF)
-        return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
-    if fmt == "vcd":
+    def _decode_vcd_do(vcd_text: str) -> DecodeResult:
         samples, width = parse_vcd_waveform(
-            raw.decode("utf-8-sig"),
+            vcd_text,
             signal=signal,
             clock=clock,
             mask=0xFF,
@@ -878,6 +869,18 @@ def load_capture(
             raise ValueError(f"bit_index {bit_index} out of range for {width}-bit VCD signal")
         eff_bit_index = bit_index if bit_index is not None else (6 if width >= 7 else 0)
         return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=eff_bit_index).decoded
+
+    if fmt == "bin":
+        return decode_do_stream(raw)
+    if fmt == "hex":
+        return decode_do_hex(raw.decode("utf-8"))
+    if fmt == "json":
+        return decode_do_jsonl(raw.decode("utf-8"))
+    if fmt == "uart":
+        samples = _parse_int_samples(raw.decode("utf-8-sig"), mask=0xFF)
+        return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
+    if fmt == "vcd":
+        return _decode_vcd_do(raw.decode("utf-8-sig"))
     if fmt != "auto":
         raise ValueError(f"unknown capture format '{fmt}'")
 
@@ -890,18 +893,7 @@ def load_capture(
         return decode_do_stream(raw)
     stripped = text.lstrip("\ufeff \t\r\n")
     if _looks_like_vcd(stripped):
-        samples, width = parse_vcd_waveform(
-            text,
-            signal=signal,
-            clock=clock,
-            mask=0xFF,
-            sample_period=sample_period,
-            return_width=True,
-        )
-        if bit_index is not None and not 0 <= bit_index < width:
-            raise ValueError(f"bit_index {bit_index} out of range for {width}-bit VCD signal")
-        eff_bit_index = bit_index if bit_index is not None else (6 if width >= 7 else 0)
-        return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=eff_bit_index).decoded
+        return _decode_vcd_do(text)
     if stripped.startswith("["):
         samples = _parse_int_samples(text, mask=0xFF)
         return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
@@ -915,7 +907,7 @@ def load_capture(
             return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
         return decode_do_jsonl(text)
     cleaned = "\n".join(line.split("#", 1)[0].split(";", 1)[0] for line in stripped.splitlines())
-    cleaned_no_0x = re.sub(r"\b0[xX]", "", cleaned)
+    cleaned_no_0x = re.sub(r"\b0[xX](?=[0-9a-fA-F])", "", cleaned)
     if re.search(r"[0-9a-fA-F]", cleaned_no_0x) and re.fullmatch(r"[\s0-9a-fA-F:\-,_]*", cleaned_no_0x):
         return decode_do_hex(text)
     return decode_do_stream(raw)
@@ -1206,6 +1198,10 @@ def analyze_waveform(
     slot: int = 7,
 ) -> LearnVerdict:
     """Run model/emu_model.Learner on a 4-pin ui[3:0] sample stream and decode its verdict."""
+    if not 0 <= pin_mask <= 0xF:
+        raise ValueError(f"pin_mask {pin_mask} out of 4-bit range 0..15")
+    if stop_cycle is not None and stop_cycle < 0:
+        raise ValueError(f"stop_cycle {stop_cycle} must be >= 0")
     learner = Learner()
     init_level = (samples[0] & 0xF) if (rest is None and samples) else ((rest or 0) & 0xF)
     sync_pipe = [init_level, init_level, init_level]
@@ -1496,7 +1492,13 @@ def parse_vcd_waveform(
                     width = 1
                 id_code = fields[2]
                 raw_ref = fields[3]
-                short_name = raw_ref.split("[", 1)[0]
+                if len(fields) >= 5 and fields[4].startswith("["):
+                    raw_ref = f"{raw_ref}{fields[4]}"
+                # Strip bus range [hi:lo] for short_name, while keeping single-bit selects like uo_out[6] distinct
+                if "[" in raw_ref and ":" in raw_ref.split("[", 1)[1]:
+                    short_name = raw_ref.split("[", 1)[0]
+                else:
+                    short_name = raw_ref
                 full_raw = ".".join((*scope, raw_ref)) if scope else raw_ref
                 full_name = ".".join((*scope, short_name)) if scope else short_name
                 vcd_vars.append((full_raw, raw_ref, full_name, short_name, id_code, width))
@@ -1658,6 +1660,9 @@ def parse_vcd_waveform(
                 prev_clk = cur_clk
                 sig_changed = False
                 in_dump = False
+                if not has_timestamp and sample_period is not None and clk_id is None:
+                    has_timestamp = True
+                    cur_time = 0
             continue
         if tok.startswith("$"):
             while idx < n_tok and tokens[idx] != "$end":
@@ -1773,6 +1778,8 @@ def _render_edges_to_samples(lines: Sequence[Sequence[float]], total_cycles: int
 
 def synthesize_demo_waveform(kind: str, *, unit: int = 16, seed: int = 7) -> tuple[list[int], int]:
     """Generate deterministic 4-pin ui[3:0] waveforms for interactive learning demos."""
+    if int(unit) < 1:
+        raise ValueError(f"unit {unit} must be >= 1")
     rng = random.Random(seed)
     u = max(int(unit), 6)
     kind_low = kind.lower()
@@ -2349,6 +2356,23 @@ def _downsample_waveform_for_html(samples: Sequence[int], max_points: int) -> tu
     return [samples[i] & 0xF for i in range(0, n, step)], step
 
 
+def _extract_waveform_edges(samples: Sequence[int], max_edges: int = 8000) -> list[list[int]] | None:
+    """Encode a 4-pin waveform as exact [cycle, ui_nibble] change points, or None if too dense."""
+    if not samples:
+        return []
+    first = samples[0] & 0xF
+    edges: list[list[int]] = [[0, first]]
+    prev = first
+    for cyc, raw_val in enumerate(samples[1:], 1):
+        val = raw_val & 0xF
+        if val != prev:
+            if len(edges) >= max_edges:
+                return None
+            edges.append([cyc, val])
+            prev = val
+    return edges
+
+
 def render_html_report(
     analysis: TimelineAnalysis | None = None,
     *,
@@ -2362,7 +2386,9 @@ def render_html_report(
 ) -> str:
     """Render a completely self-contained offline HTML5 report with SVG + interactive JS."""
     safe_title = html_lib.escape(title)
-    wave_points, wave_step = _downsample_waveform_for_html(waveform or [], max_wave_samples)
+    wave_seq = waveform or []
+    wave_points, wave_step = _downsample_waveform_for_html(wave_seq, max_wave_samples)
+    wave_edges = _extract_waveform_edges(wave_seq)
 
     effective_rules = rules if rules is not None else (analysis.rules_map if analysis is not None else {})
     if rules is None and not effective_rules and verdict is not None and verdict.suggested_rule is not None:
@@ -2390,6 +2416,7 @@ def render_html_report(
             "samples": wave_points,
             "step": wave_step,
             "original_len": len(waveform) if waveform is not None else 0,
+            "edges": wave_edges,
         },
     }
     embedded_json = _safe_json_for_script(payload_data)
@@ -2698,6 +2725,7 @@ pre.mono-box {{
       <button id="w-reset" type="button">Reset View</button>
       <span id="w-info" style="font-size:0.82rem;color:var(--muted);font-family:var(--mono);"></span>
       <span id="w-cursor" style="font-size:0.82rem;color:var(--cyan);font-family:var(--mono);"></span>
+      <span id="w-measure" style="font-size:0.82rem;color:var(--purple);font-family:var(--mono);"></span>
     </div>
     <div class="svg-box"><svg id="wave-svg" width="1100" height="220"></svg></div>
     <div id="verdict-box"></div>
@@ -3096,61 +3124,131 @@ pre.mono-box {{
   }}
 
   // ---- 4-Pin Logic Waveform & Learner Verdict
-  if ((DATA.waveform && DATA.waveform.samples.length) || DATA.verdict) {{
+  if ((DATA.waveform && (DATA.waveform.samples.length || (Array.isArray(DATA.waveform.edges) && DATA.waveform.edges.length))) || DATA.verdict) {{
     document.getElementById("sec-waveform").classList.remove("hidden");
     const samples = DATA.waveform ? DATA.waveform.samples : [];
     const step = DATA.waveform ? DATA.waveform.step : 1;
+    const edges = (DATA.waveform && Array.isArray(DATA.waveform.edges) && DATA.waveform.edges.length) ? DATA.waveform.edges : null;
+    const origLen = (DATA.waveform && DATA.waveform.original_len) ? DATA.waveform.original_len : samples.length * step;
+    const hasWave = edges ? origLen > 0 : samples.length > 0;
     const wZoom = document.getElementById("w-zoom");
     const wPan = document.getElementById("w-pan");
     const wFirstEdge = document.getElementById("w-first-edge");
     const wReset = document.getElementById("w-reset");
     const wInfo = document.getElementById("w-info");
     const wCursor = document.getElementById("w-cursor");
+    const wMeasure = document.getElementById("w-measure");
     const wSvg = document.getElementById("wave-svg");
     const roles = DATA.verdict ? DATA.verdict.roles : {{}};
     const PIN_COLORS = ["#58a6ff", "#3fb950", "#d29922", "#bc8cff"];
-    let firstEdgeIdx = 0;
-    if (samples.length) {{
-      const maxWin = Math.max(40, samples.length);
+    let cursorA = null, cursorB = null;
+    let firstEdgePos = 0;
+
+    function edgeIdxAt(cyc) {{
+      let lo = 0, hi = edges.length - 1;
+      while (lo < hi) {{
+        const mid = (lo + hi + 1) >> 1;
+        if (edges[mid][0] <= cyc) lo = mid;
+        else hi = mid - 1;
+      }}
+      return lo;
+    }}
+
+    if (hasWave) {{
+      const totalSpan = edges ? origLen : samples.length;
+      const maxWin = Math.max(40, totalSpan);
+      const defWin = Math.min(edges ? 600 : 400, maxWin);
+      wZoom.min = edges ? "20" : "40";
+      wZoom.step = edges ? "10" : "20";
       wZoom.max = String(maxWin);
-      if (Number(wZoom.value) > maxWin) wZoom.value = String(maxWin);
-      for (let i = 1; i < samples.length; i++) {{
-        if ((samples[i] & 0xF) !== (samples[0] & 0xF)) {{ firstEdgeIdx = i; break; }}
+      wZoom.value = String(defWin);
+      if (edges) {{
+        firstEdgePos = edges.length > 1 ? edges[1][0] : 0;
+      }} else {{
+        for (let i = 1; i < samples.length; i++) {{
+          if ((samples[i] & 0xF) !== (samples[0] & 0xF)) {{ firstEdgePos = i; break; }}
+        }}
       }}
     }}
 
-    function panToSample(idx) {{
-      const winSize = Math.min(Number(wZoom.value) || 400, samples.length);
-      const maxStart = Math.max(samples.length - winSize, 0);
+    function panToPos(pos) {{
+      const totalSpan = edges ? origLen : samples.length;
+      const winSize = Math.min(Number(wZoom.value) || 400, totalSpan);
+      const maxStart = Math.max(totalSpan - winSize, 0);
       if (maxStart <= 0) {{ wPan.value = "0"; return; }}
-      const target = Math.min(Math.max(idx - 4, 0), maxStart);
+      const lead = edges ? Math.max(4, Math.round(winSize * 0.05)) : 4;
+      const target = Math.min(Math.max(pos - lead, 0), maxStart);
       wPan.value = String(Math.round((target / maxStart) * 100));
     }}
 
-    let curSlice = [], curStartIdx = 0;
+    function renderMeasureReadout() {{
+      if (!wMeasure) return;
+      if (!hasWave) {{ wMeasure.textContent = ""; return; }}
+      if (cursorA !== null && cursorB !== null) {{
+        const dc = Math.abs(cursorB - cursorA);
+        const us = (dc / (DATA.clk_hz / 1e6)).toFixed(3);
+        const freq = dc > 0
+          ? (DATA.clk_hz / dc >= 1e6 ? (DATA.clk_hz / dc / 1e6).toFixed(2) + " MHz" : (DATA.clk_hz / dc / 1e3).toFixed(1) + " kHz")
+          : "n/a";
+        wMeasure.textContent = "A=" + cursorA + " B=" + cursorB + " | \u0394=" + dc + " clk (" + us + " us, " + freq + ")";
+      }} else if (cursorA !== null) {{
+        wMeasure.textContent = "A=" + cursorA + " clk (click to place B)";
+      }} else {{
+        wMeasure.textContent = "Click wave to measure \u0394t";
+      }}
+    }}
+
+    let curSlice = [], curStartIdx = 0, curWinStartCyc = 0, curWinSpanCyc = 1;
     function drawWave() {{
       wSvg.innerHTML = "";
-      if (!samples.length) {{
+      if (!hasWave) {{
         wSvg.appendChild(svgEl("text", {{ x: 16, y: 30, fill: "#8b949e", "font-size": 12 }}, "No waveform samples supplied."));
         return;
       }}
-      const winSize = Math.min(Number(wZoom.value) || 400, samples.length);
-      const maxStart = Math.max(samples.length - winSize, 0);
-      const startIdx = Math.round((Number(wPan.value) / 100) * maxStart);
-      const slice = samples.slice(startIdx, startIdx + winSize);
-      curSlice = slice;
-      curStartIdx = startIdx;
-      const winStartCyc = startIdx * step;
-      const winEndCyc = (startIdx + slice.length - 1) * step;
-      wInfo.textContent = "Cycles " + winStartCyc + " .. " + winEndCyc + " (step=" + step + " clk)";
-
       const W = 1080, H = 225, padL = 110, padR = 20, innerW = W - padL - padR;
       wSvg.setAttribute("width", String(W));
       wSvg.setAttribute("height", String(H));
 
+      let winStartCyc = 0, winEndCyc = 0, spanCyc = 1;
+      if (edges) {{
+        const winCyc = Math.min(Number(wZoom.value) || 600, origLen);
+        const maxStart = Math.max(origLen - winCyc, 0);
+        winStartCyc = Math.round((Number(wPan.value) / 100) * maxStart);
+        const winStopCyc = Math.min(winStartCyc + winCyc, origLen);
+        winEndCyc = Math.max(winStopCyc - 1, winStartCyc);
+        spanCyc = Math.max(winStopCyc - winStartCyc, 1);
+        curWinStartCyc = winStartCyc;
+        curWinSpanCyc = spanCyc;
+        wInfo.textContent = "Cycles " + winStartCyc + " .. " + winEndCyc + " (exact 1-clk)";
+      }} else {{
+        const winSize = Math.min(Number(wZoom.value) || 400, samples.length);
+        const maxStart = Math.max(samples.length - winSize, 0);
+        const startIdx = Math.round((Number(wPan.value) / 100) * maxStart);
+        const slice = samples.slice(startIdx, startIdx + winSize);
+        curSlice = slice;
+        curStartIdx = startIdx;
+        winStartCyc = startIdx * step;
+        winEndCyc = (startIdx + slice.length - 1) * step;
+        spanCyc = Math.max(slice.length * step, 1);
+        curWinStartCyc = winStartCyc;
+        curWinSpanCyc = spanCyc;
+        wInfo.textContent = "Cycles " + winStartCyc + " .. " + winEndCyc + " (step=" + step + " clk)";
+      }}
+
+      // Shaded A/B measurement span
+      if (cursorA !== null && cursorB !== null) {{
+        const loC = Math.min(cursorA, cursorB), hiC = Math.max(cursorA, cursorB);
+        if (hiC >= winStartCyc && loC <= winStartCyc + spanCyc) {{
+          const x0 = Math.max(padL, padL + ((loC - winStartCyc) / spanCyc) * innerW);
+          const x1 = Math.min(padL + innerW, padL + ((hiC - winStartCyc) / spanCyc) * innerW);
+          if (x1 > x0) {{
+            wSvg.appendChild(svgEl("rect", {{ x: x0.toFixed(1), y: 16, width: (x1 - x0).toFixed(1), height: H - 24, fill: "#bc8cff", "fill-opacity": 0.14 }}));
+          }}
+        }}
+      }}
+
       // Overlay Learner FSM state-transition markers inside the visible window
       if (DATA.verdict && Array.isArray(DATA.verdict.transitions)) {{
-        const spanCyc = Math.max(slice.length * step, 1);
         DATA.verdict.transitions.forEach((tr) => {{
           if (tr.cycle >= winStartCyc && tr.cycle <= winEndCyc) {{
             const tx = padL + ((tr.cycle - winStartCyc) / spanCyc) * innerW;
@@ -3170,54 +3268,113 @@ pre.mono-box {{
         wSvg.appendChild(svgEl("line", {{ x1: padL, y1: yLo + 4, x2: padL + innerW, y2: yLo + 4, stroke: "#1f2630" }}));
 
         const pts = [];
-        const dx = innerW / Math.max(slice.length, 1);
-        for (let i = 0; i < slice.length; i++) {{
-          const bit = (slice[i] >> pin) & 1;
-          const x = padL + i * dx;
-          const y = bit ? yHi : yLo;
-          if (i > 0) {{
-            const prevBit = (slice[i - 1] >> pin) & 1;
-            if (prevBit !== bit) pts.push(x.toFixed(1) + "," + (prevBit ? yHi : yLo));
+        if (edges) {{
+          const i0 = edgeIdxAt(winStartCyc);
+          let prevBit = (edges[i0][1] >> pin) & 1;
+          pts.push(padL.toFixed(1) + "," + (prevBit ? yHi : yLo));
+          const winStopCyc = winStartCyc + spanCyc;
+          for (let k = i0 + 1; k < edges.length && edges[k][0] < winStopCyc; k++) {{
+            const bit = (edges[k][1] >> pin) & 1;
+            if (bit !== prevBit) {{
+              const tx = padL + ((edges[k][0] - winStartCyc) / spanCyc) * innerW;
+              pts.push(tx.toFixed(1) + "," + (prevBit ? yHi : yLo));
+              pts.push(tx.toFixed(1) + "," + (bit ? yHi : yLo));
+              prevBit = bit;
+            }}
           }}
-          pts.push(x.toFixed(1) + "," + y);
-        }}
-        if (slice.length) {{
-          const lastBit = (slice[slice.length - 1] >> pin) & 1;
-          pts.push((padL + innerW).toFixed(1) + "," + (lastBit ? yHi : yLo));
+          pts.push((padL + innerW).toFixed(1) + "," + (prevBit ? yHi : yLo));
+        }} else {{
+          const dx = innerW / Math.max(curSlice.length, 1);
+          for (let i = 0; i < curSlice.length; i++) {{
+            const bit = (curSlice[i] >> pin) & 1;
+            const x = padL + i * dx;
+            const y = bit ? yHi : yLo;
+            if (i > 0) {{
+              const prevBit = (curSlice[i - 1] >> pin) & 1;
+              if (prevBit !== bit) pts.push(x.toFixed(1) + "," + (prevBit ? yHi : yLo));
+            }}
+            pts.push(x.toFixed(1) + "," + y);
+          }}
+          if (curSlice.length) {{
+            const lastBit = (curSlice[curSlice.length - 1] >> pin) & 1;
+            pts.push((padL + innerW).toFixed(1) + "," + (lastBit ? yHi : yLo));
+          }}
         }}
         wSvg.appendChild(svgEl("polyline", {{ points: pts.join(" "), fill: "none", stroke: PIN_COLORS[pin], "stroke-width": 1.7 }}));
       }}
+
+      // Draw A/B cursor lines if visible
+      [[cursorA, "#39c5cf", "A"], [cursorB, "#f778ba", "B"]].forEach(([cVal, col, tag]) => {{
+        if (cVal !== null && cVal >= winStartCyc && cVal <= winStartCyc + spanCyc) {{
+          const cx = padL + ((cVal - winStartCyc) / spanCyc) * innerW;
+          wSvg.appendChild(svgEl("line", {{ x1: cx.toFixed(1), y1: 16, x2: cx.toFixed(1), y2: H - 8, stroke: col, "stroke-width": 1.3 }}));
+          wSvg.appendChild(svgEl("text", {{ x: (cx + 3).toFixed(1), y: H - 10, fill: col, "font-size": 10 }}, tag));
+        }}
+      }});
+
       const hoverLine = svgEl("line", {{ id: "w-hover-line", x1: padL, y1: 16, x2: padL, y2: H - 8, stroke: "#39c5cf", "stroke-width": 1, "stroke-dasharray": "2,2", visibility: "hidden" }});
       wSvg.appendChild(hoverLine);
     }}
 
-    wSvg.addEventListener("mousemove", (ev) => {{
-      if (!curSlice.length) return;
+    function cycleAndValAtClientX(clientX) {{
       const rect = wSvg.getBoundingClientRect();
       const padL = 110, padR = 20, W = 1080, innerW = W - padL - padR;
-      const sx = ((ev.clientX - rect.left) / Math.max(rect.width, 1)) * W;
-      if (sx < padL || sx > padL + innerW) {{
+      const sx = ((clientX - rect.left) / Math.max(rect.width, 1)) * W;
+      if (sx < padL || sx > padL + innerW) return null;
+      if (edges) {{
+        const cyc = Math.min(Math.max(curWinStartCyc + Math.floor(((sx - padL) / innerW) * curWinSpanCyc), 0), Math.max(origLen - 1, 0));
+        const val = edges[edgeIdxAt(cyc)][1] & 0xF;
+        return {{ sx, cyc, val }};
+      }}
+      if (!curSlice.length) return null;
+      const pos = Math.min(Math.max(Math.floor(((sx - padL) / innerW) * curSlice.length), 0), curSlice.length - 1);
+      return {{ sx, cyc: (curStartIdx + pos) * step, val: curSlice[pos] & 0xF }};
+    }}
+
+    wSvg.addEventListener("mousemove", (ev) => {{
+      if (!hasWave) return;
+      const hit = cycleAndValAtClientX(ev.clientX);
+      if (!hit) {{
         if (wCursor) wCursor.textContent = "";
         const hl = document.getElementById("w-hover-line");
         if (hl) hl.setAttribute("visibility", "hidden");
         return;
       }}
-      const pos = Math.min(Math.max(Math.floor(((sx - padL) / innerW) * curSlice.length), 0), curSlice.length - 1);
-      const val = curSlice[pos] & 0xF;
-      const cyc = (curStartIdx + pos) * step;
-      if (wCursor) wCursor.textContent = "Cursor: cyc " + cyc + " | ui[3:0]=0b" + val.toString(2).padStart(4, "0") + " (0x" + val.toString(16).toUpperCase() + ")";
+      if (wCursor) wCursor.textContent = "Cursor: cyc " + hit.cyc + " | ui[3:0]=0b" + hit.val.toString(2).padStart(4, "0") + " (0x" + hit.val.toString(16).toUpperCase() + ")";
       const hl = document.getElementById("w-hover-line");
-      if (hl) {{ hl.setAttribute("x1", sx.toFixed(1)); hl.setAttribute("x2", sx.toFixed(1)); hl.setAttribute("visibility", "visible"); }}
+      if (hl) {{ hl.setAttribute("x1", hit.sx.toFixed(1)); hl.setAttribute("x2", hit.sx.toFixed(1)); hl.setAttribute("visibility", "visible"); }}
+    }});
+    wSvg.addEventListener("click", (ev) => {{
+      if (!hasWave) return;
+      const hit = cycleAndValAtClientX(ev.clientX);
+      if (!hit) return;
+      if (cursorA === null || cursorB !== null) {{
+        cursorA = hit.cyc;
+        cursorB = null;
+      }} else {{
+        cursorB = hit.cyc;
+      }}
+      renderMeasureReadout();
+      drawWave();
     }});
     wSvg.addEventListener("mouseleave", () => {{
       if (wCursor) wCursor.textContent = "";
       const hl = document.getElementById("w-hover-line");
       if (hl) hl.setAttribute("visibility", "hidden");
     }});
-    if (wFirstEdge) wFirstEdge.addEventListener("click", () => {{ panToSample(firstEdgeIdx); drawWave(); }});
-    if (wReset) wReset.addEventListener("click", () => {{ wZoom.value = String(Math.min(400, Math.max(40, samples.length))); panToSample(firstEdgeIdx); drawWave(); }});
+    if (wFirstEdge) wFirstEdge.addEventListener("click", () => {{ panToPos(firstEdgePos); drawWave(); }});
+    if (wReset) wReset.addEventListener("click", () => {{
+      const totalSpan = edges ? origLen : samples.length;
+      wZoom.value = String(Math.min(edges ? 600 : 400, Math.max(40, totalSpan)));
+      cursorA = null;
+      cursorB = null;
+      panToPos(firstEdgePos);
+      renderMeasureReadout();
+      drawWave();
+    }});
     [wZoom, wPan].forEach((el) => el.addEventListener("input", drawWave));
-    if (firstEdgeIdx > 0) panToSample(firstEdgeIdx);
+    if (firstEdgePos > 0) panToPos(firstEdgePos);
+    renderMeasureReadout();
     drawWave();
 
     if (DATA.verdict) {{
@@ -3619,6 +3776,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--mode", choices=DO_MODES, default=None, help="filter by redundancy mode")
     p_an.add_argument("--flag", choices=FLAG_NAMES, default=None, help="filter to frames having a flag")
     p_an.add_argument("--search", default=None, help="filter frames whose hex or ASCII payload contains text")
+    p_an.add_argument("--min-us", type=int, default=None, help="filter to frames with timestamp >= MIN_US")
+    p_an.add_argument("--max-us", type=int, default=None, help="filter to frames with timestamp <= MAX_US")
+    p_an.add_argument("--ui-wave", metavar="PATH", default=None, help="optional 4-pin ui[3:0] sample/VCD file to learn alongside DO frames")
+    p_an.add_argument("--ui-signal", default=None, help="VCD signal name for ui[3:0] learning (reads --ui-wave or same VCD source)")
     p_an.add_argument("--width", type=int, default=96, help="ASCII output width")
     p_an.add_argument("--frame", type=int, default=None, help="also print detailed TLV dissection of frame N")
     p_an.add_argument("--frame-wave", action="store_true", help="also print uo[6] 8N1 bit-level waveform for --frame N")
@@ -3686,17 +3847,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.frame_wave and args.frame is None:
                 raise ValueError("--frame-wave requires --frame <index>")
             rmap = parse_rule_specs(args.rule)
+            clk_arg = args.clock if args.clock != "" else None
             decoded = load_capture(
                 args.source,
                 fmt=args.format,
                 bit_clocks=args.bit_clocks,
                 bit_index=args.bit_index,
                 signal=args.signal,
-                clock=args.clock if args.clock != "" else None,
+                clock=clk_arg,
                 sample_period=args.sample_period,
             )
             analysis = analyze_frames(decoded, rules_map=rmap, clk_hz=args.clk)
-            if any(v is not None for v in (args.lane, args.slot, args.do_id, args.mode, args.flag, args.search)):
+            if any(
+                v is not None
+                for v in (args.lane, args.slot, args.do_id, args.mode, args.flag, args.search, args.min_us, args.max_us)
+            ):
                 analysis = analysis.filter(
                     lane=args.lane,
                     slot=args.slot,
@@ -3704,7 +3869,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     mode=args.mode,
                     flag=args.flag,
                     payload_contains=args.search,
+                    min_us=args.min_us,
+                    max_us=args.max_us,
                 )
+            ui_samples: list[int] | None = None
+            ui_verdict: LearnVerdict | None = None
+            if args.ui_wave or args.ui_signal:
+                ui_src = args.ui_wave if args.ui_wave is not None else args.source
+                if ui_src == "-":
+                    raise ValueError("--ui-signal with stdin requires --ui-wave <path>")
+                ui_samples = load_waveform_samples(
+                    ui_src,
+                    signal=args.ui_signal,
+                    clock=clk_arg,
+                    sample_period=args.sample_period,
+                )
+                ui_verdict = analyze_waveform(ui_samples, clk_hz=args.clk)
             print(render_ascii_timeline(analysis, width=args.width))
             if args.frame is not None:
                 if not 0 <= args.frame < len(analysis.records):
@@ -3714,13 +3894,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.frame_wave:
                     print()
                     print(render_ascii_do_waveform(analysis.records[args.frame]))
+            if ui_verdict is not None and ui_samples is not None:
+                print()
+                print(render_ascii_verdict(ui_verdict, clk_hz=args.clk))
+                print()
+                auto_start = max(_first_edge_cycle(ui_samples) - 8, 0)
+                print(render_ascii_waveform(ui_samples, verdict=ui_verdict, width=min(args.width, 76), start_cycle=auto_start, step=2))
             if args.html:
-                doc = render_html_report(analysis, title=args.title, clk_hz=args.clk)
+                doc = render_html_report(
+                    analysis,
+                    waveform=ui_samples,
+                    verdict=ui_verdict,
+                    title=args.title,
+                    clk_hz=args.clk,
+                )
                 with open(args.html, "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(doc)
             if args.json_out:
+                out_obj = analysis.to_dict()
+                if ui_verdict is not None:
+                    out_obj["verdict"] = ui_verdict.to_dict()
                 with open(args.json_out, "w", encoding="utf-8", newline="\n") as fh:
-                    json.dump(analysis.to_dict(), fh, indent=2)
+                    json.dump(out_obj, fh, indent=2)
             return 0
 
         if args.command == "learn":

@@ -1517,4 +1517,188 @@ def test_repl_load_vcd_auto_signal_and_aliased_vcd_ids(tmp_path):
     assert session.analysis is not None and session.analysis.records[0].obj.payload == b"ALIAS"
 
 
+def test_vcd_spaced_bit_selects_and_dumpvars_without_t0_resampling():
+    # Single-bit select with whitespace declared BEFORE the 8-bit bus must not shadow the bus
+    vcd_spaced = (
+        "$timescale 1ns $end\n"
+        "$scope module dut $end\n"
+        "$var wire 1 # uo_out [6] $end\n"
+        "$var wire 8 ! uo_out [7:0] $end\n"
+        "$var wire 1 a ui_in [0] $end\n"
+        "$var wire 1 b ui_in [1] $end\n"
+        "$var wire 1 c ui_in [2] $end\n"
+        "$var wire 1 d ui_in [3] $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "#0\n"
+        "$dumpvars\n"
+        "0#\nb00000000 !\n0a\n0b\n0c\n0d\n"
+        "$end\n"
+        "#10\n"
+        "1#\nb01000001 !\n1a\n0b\n1c\n0d\n"
+        "#20\n"
+        "0#\nb00000010 !\n0a\n1b\n0c\n1d\n"
+    )
+    assert pv.parse_vcd_waveform(vcd_spaced, signal="uo_out[6]", clock=None, mask=0xFF) == [1, 0]
+    assert pv.parse_vcd_waveform(vcd_spaced, signal="uo_out", clock=None, mask=0xFF) == [0x41, 0x02]
+    assert pv.parse_vcd_waveform(vcd_spaced, signal="ui_in[0],ui_in[1],ui_in[2],ui_in[3]", clock=None, mask=0xF) == [0b0101, 0b1010]
+
+    # Clockless VCD where $dumpvars precedes the first timestamp (no #0) must preserve [0..first_t)
+    vcd_no_t0 = (
+        "$timescale 1ns $end\n"
+        "$scope module la $end\n"
+        "$var wire 1 ! uo6 $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "$dumpvars\n"
+        "1!\n"
+        "$end\n"
+        "#40\n"
+        "0!\n"
+        "#60\n"
+        "1!\n"
+        "#80\n"
+    )
+    assert pv.parse_vcd_waveform(vcd_no_t0, signal="uo6", clock=None, mask=0xFF, sample_period=10) == [1, 1, 1, 1, 0, 0, 1, 1]
+
+
+def test_hex_bare_0x_and_waveform_validation_guards():
+    with pytest.raises(ValueError, match="invalid character"):
+        pv.decode_do_hex("0x")
+    with pytest.raises(ValueError, match="pin_mask"):
+        pv.analyze_waveform([0, 1], pin_mask=16)
+    with pytest.raises(ValueError, match="pin_mask"):
+        pv.analyze_waveform([0, 1], pin_mask=-1)
+    with pytest.raises(ValueError, match="stop_cycle"):
+        pv.analyze_waveform([0, 1], stop_cycle=-1)
+    with pytest.raises(ValueError, match="unit"):
+        pv.synthesize_demo_waveform("uart", unit=0)
+
+
+def test_html_exact_edges_no_aliasing_and_ab_measurement_cursors():
+    # 10,000-cycle waveform with a single 1-clock pulse at cycle 5001 (missed by step=7 subsampling)
+    samples = [0] * 10_000
+    samples[5001] = 0b0101
+    doc = pv.render_html_report(waveform=samples, title="Exact Edge Check", max_wave_samples=1600)
+    assert 'id="w-measure"' in doc
+    assert "Click wave to measure" in doc
+    urls = set(re.findall(r"https?://[^\s'\"<>]+", doc))
+    assert urls <= {"http://www.w3.org/2000/svg"}
+
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', doc, re.S)
+    assert m is not None
+    wf = json.loads(m.group(1))["waveform"]
+    assert wf["original_len"] == 10_000
+    assert wf["step"] > 1
+    assert wf["edges"] == [[0, 0], [5001, 0b0101], [5002, 0]]
+
+    # Dense signal exceeding 8,000 transitions falls back cleanly to samples (edges=None)
+    dense = [i & 1 for i in range(9000)]
+    assert pv._extract_waveform_edges(dense) is None
+
+
+def test_cli_analyze_time_window_and_unified_dual_channel_vcd_e2e(tmp_path, capsys):
+    # 1) --min-us / --max-us CLI filters match TimelineAnalysis.filter()
+    raw_demo, _ = pv.synthesize_demo_capture()
+    cap_path = tmp_path / "demo_win.bin"
+    cap_path.write_bytes(raw_demo)
+    assert pv.main(["analyze", str(cap_path), "--min-us", "2000", "--max-us", "3500"]) == 0
+    assert "Frames: 4" in capsys.readouterr().out
+
+    # 2) Assemble examples/race.s, run on Emu, dump BOTH ui_in and uo_out into one VCD, and analyze in one shot
+    race_src = open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8").read()
+    prog = asm.assemble(race_src, defines={"AUTO": 0})
+    emu = Emu()
+    emu.load(0, prog.words[0])
+    emu.load(1, prog.words[1])
+    emu.rules.slots[0] = Rule(20, ("data",), do_id=0x42, mode="single").words()
+    emu.race.baud = 19
+    emu.start(0)
+    emu.start(1)
+
+    payload = b"DUAL-VCD-LEARNER-AND-DO-STREAM-0123456789!?"
+    ui_stream = pv.encode_do_uart_waveform(payload, bit_clocks=20, idle_before=40, idle_after=4000, bit_index=0)
+    uo_stream: list[int] = []
+    for ui_val in ui_stream:
+        emu.step(ui_in=ui_val)
+        uo_stream.append(emu.uo_out)
+
+    # Build a dual-channel IEEE 1364 VCD containing clk, ui_in[7:0], and uo_out[7:0]
+    vcd_lines = [
+        "$timescale 1ns $end",
+        "$scope module sim $end",
+        "$var wire 1 ! clk $end",
+        '$var wire 8 " ui_in [7:0] $end',
+        "$var wire 8 # uo_out [7:0] $end",
+        "$upscope $end",
+        "$enddefinitions $end",
+        "#0",
+        "$dumpvars",
+        "0!",
+        f'b{ui_stream[0]:08b} "',
+        f"b{uo_stream[0]:08b} #",
+        "$end",
+    ]
+    t = 10
+    prev_ui, prev_uo = ui_stream[0], uo_stream[0]
+    for ui_v, uo_v in zip(ui_stream, uo_stream):
+        vcd_lines.append(f"#{t}")
+        vcd_lines.append("1!")
+        if ui_v != prev_ui:
+            vcd_lines.append(f'b{ui_v:08b} "')
+            prev_ui = ui_v
+        if uo_v != prev_uo:
+            vcd_lines.append(f"b{uo_v:08b} #")
+            prev_uo = uo_v
+        t += 10
+        vcd_lines.append(f"#{t}")
+        vcd_lines.append("0!")
+        t += 10
+    dual_vcd = tmp_path / "dual_sim.vcd"
+    dual_vcd.write_text("\n".join(vcd_lines) + "\n", encoding="utf-8")
+
+    html_out = tmp_path / "combined.html"
+    json_out = tmp_path / "combined.json"
+    rc = pv.main(
+        [
+            "analyze",
+            str(dual_vcd),
+            "--format",
+            "vcd",
+            "--signal",
+            "uo_out",
+            "--ui-signal",
+            "ui_in",
+            "--bit-clocks",
+            "20",
+            "--html",
+            str(html_out),
+            "--json-out",
+            str(json_out),
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    assert "PROTOCOL DO-FRAME TIMELINE ANALYZER" in stdout
+    assert "0x42" in stdout
+    assert "PROTOCOL LEARNER VERDICT  [CREDIBLE]" in stdout
+
+    exported = json.loads(json_out.read_text(encoding="utf-8"))
+    assert exported["summary"]["frame_count"] >= 1
+    assert exported["verdict"]["credible"] is True and exported["verdict"]["mode"] == "single"
+
+    html_txt = html_out.read_text(encoding="utf-8")
+    m = re.search(r'<script id="report-data" type="application/json">(.*?)</script>', html_txt, re.S)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert embedded["analysis"]["summary"]["frame_count"] >= 1
+    assert embedded["verdict"]["credible"] is True
+    assert isinstance(embedded["waveform"]["edges"], list) and len(embedded["waveform"]["edges"]) > 10
+
+    # Reject --ui-signal on stdin without --ui-wave
+    assert pv.main(["analyze", "-", "--ui-signal", "ui_in"]) == 1
+    capsys.readouterr()
+
+
+
 

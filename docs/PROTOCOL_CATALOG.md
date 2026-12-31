@@ -245,14 +245,17 @@ python3 tools/protocol_visualizer.py analyze capture.bin \
     --html timeline.html \
     --json-out summary.json
 
-# Filter by DO_ID, lane, slot, mode, flag, or payload hex/ASCII substring
-python3 tools/protocol_visualizer.py analyze capture.bin --do-id 0x21 --search deadbeef
+# Filter by DO_ID, lane, slot, mode, flag, time window, or payload hex/ASCII substring
+python3 tools/protocol_visualizer.py analyze capture.bin --do-id 0x21 --min-us 2000 --max-us 3500 --search deadbeef
 
 # Demodulate a sampled 8N1 uo[6] digital logic trace (JSON/CSV or IEEE 1364 VCD) into binary DO TLV frames
 python3 tools/protocol_visualizer.py analyze uo_trace.json \
     --format uart --bit-clocks 20 --bit-index 6 --html timeline.html
 python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
     --format vcd --signal uo_out --clock clk --bit-clocks 20 --html timeline.html
+# Combined single-VCD analysis: decode uo[6] DO frames AND learn ui[3:0] into one unified HTML report
+python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
+    --format vcd --signal uo_out --ui-signal ui_in --clock clk --bit-clocks 20 --html combined.html
 # Clockless logic-analyzer VCD resampled uniformly every 10 VCD ticks
 python3 tools/protocol_visualizer.py analyze logic_dump.vcd \
     --format vcd --signal uo6 --clock "" --sample-period 10 --bit-clocks 20 --html timeline.html

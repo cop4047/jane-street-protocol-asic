@@ -50,14 +50,14 @@ up to 32 bits, line codes (NRZI, Manchester, USB bit stuffing) inside the shift 
 |---|---|---|
 | One instruction does everything that belongs to one bit | One or two clocks per bit; `wait tick \| out TX \| djnz bit` is a UART transmitter's whole inner loop | 32-bit instructions, a wide decoder |
 | Two complete threads, not one that alternates | An edge of one protocol never moves because of the other | A second datapath, 0.038 mm² |
-| The next address goes to the program store, not the current one | A taken branch costs no clock | condition → next address → 64:1 multiplexer in one clock: the critical path, 9.57 ns in the whole chip [synthesised, slow corner, no wires] |
+| The next address goes to the program store, not the current one | A taken branch costs no clock | SRAM output → condition → next address → SRAM input in one clock: at most 14.3 ns, of which 5.5 are the SRAM's own [synthesised, slow corner, no wires] |
 | A free-running timer, not delays counted by instructions | Bit times do not depend on the path through the program | 25 flip-flops per thread |
 | A second time base with a rate *n*/*d* | A measured rate is used without rounding | 49 flip-flops per thread |
-| Program store in flip-flops | Plain static timing and gate-level simulation | more than half of the cell area, and routing effort. J9 plans to replace it |
+| Program store in four SRAM macros of the PDK (J9) | 4,160 flip-flops less, 0.27 mm², and a layout that can be routed | one port: a running thread needs it in every clock, so the host cannot write to its program |
 | Rules are data, and a race decides between them | One receiver of 63 instructions for every protocol of the dictionary and every pin assignment; it follows a change without a host | 0.095 mm² for dictionary, race and data objects; a wrong rule can lead for a while |
 | Run bits clear a thread; reset clears only what others can see | No reset tree to most registers | Stopping a thread leaves pins, flags and FIFOs as they are. Section 5.3 shows what follows from that |
 
-Size [synthesised]: 29,088 cells, 6,599 flip-flops, 0.609 mm², 50.4 % of the placement rows. Areas per module and the script that checks them: README.md.
+Size [synthesised]: 18,459 cells, 2,622 flip-flops and 4 SRAM macros, 0.354 mm², 29.3 % of the placement rows. Areas per module and the script that checks them: README.md.
 
 ### 2.1 Where bytes can get lost
 
@@ -122,7 +122,7 @@ A program can set 0 < *d* < *n*. Then there is a tick in every clock, the first 
 | `thread_bridge` | `thread_bridge` | How many words there are, how many are good and how many thread 1 can see, in every clock. Any one word is followed: it comes out once, in order, with its value and its two marks, or it is thrown away for a reason that ISA.md names. During a race what waits or can be seen always stops at the end of an object, a word without a report is never called the last one, and a word behind something that did not cross has bit 14, so there is no hole inside of an object | a race ends with `off` and only so, and a thread writes one register in a clock (both proven in `joint`) |
 | `dict` | `rule_dict` | Any word is the last one written to it. What a receiver and a sender read for a rule follows from its four words by the tables of ISA.md; the verdict of the learner arrives in slot 7 and leaves its DO_ID alone | reset at the start |
 | `hunter` | `crc_hunter` | Its registers and its verdict are those of ISA.md, section 6, for any bits and commands. And what it is for: a sender takes any one of the 16 hypotheses and sends frames of any length and content with that CRC, and after any number of them this hypothesis has not been ruled out | reset at the start |
-| `imem` | `proto_imem` | Any word is the last one written to it, and it comes a clock after its address | – |
+| `imem` | `proto_imem` with IHP's model of the SRAM | Any word is the last one written to it, it comes a clock after its address, and a write leaves the output as it is | – |
 | `chip` | the top level | The host link and the core get the same signals from each other; SCK, MOSI, CS#, MISO and all other pins are where HOST.md says; the reset ends in step with the clock, two clocks late | – |
 | `dpll` | `proto_dpll` | Section 3; the time between two ticks is one of the two whole numbers next to *d/n*. Also what happens outside the contract. Free *n*, *d*, loads and resets in every clock | reset at the start |
 | `learner` | `proto_learner` with its `proto_dpll`, any levels in every clock | `unit_n` ≤ `unit_d` in every state, so neither its own time base nor that of a thread that copies the two numbers leaves the contract. "Credible" is said only of a finished answer and never of 0/0. The symbol is the sum of the clocks by the sum of the units of all whole runs but the pauses, as far as they fit. `LEARN_STOP` is answered within 12 clocks. The answer is that quotient, unless a clock was found, and it says "done" and "busy" when that is so. None of the counts behind the verdict wraps, and no subtraction in it goes below zero | reset at the start |
@@ -186,7 +186,7 @@ For `do_stream.sv`, `proto_learner.sv` and 8 changes of `proto_race.sv` "counter
 
 As long as the `dpll` proof assumed *n* ≤ *d*, two changes went unnoticed, and an earlier version of this paper explained that they make no difference. They do, outside the assumption. It is gone now, and so are they.
 
-The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 204, of which 33 came with J8. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
+The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 208, of which 33 came with J8 and 4 with the SRAM of J9. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
 
 | Search | Tried | Passed unnoticed |
 |---|---:|---:|
@@ -420,7 +420,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 ```
 python3 formal/run.py                          # all proofs; OSS CAD Suite on the PATH or in $OSS_CAD_SUITE
 python3 formal/run.py core --src DIR           # one proof, on another copy of the RTL
-python3 formal/run.py --faults                 # 204 known mistakes, each has to break its proof
+python3 formal/run.py --faults                 # 208 known mistakes, each has to break its proof
 python3 formal/run.py --engine "smtbmc bitwuzla"    # the same with another solver
 python3 formal/run.py --mutate timer           # do the proofs notice changes?
 cd tb && make -j8 adversarial                  # hostile stimuli, RTL and model in lockstep

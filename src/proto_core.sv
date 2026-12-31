@@ -20,7 +20,7 @@ module proto_core #(
     input  wire           h_thr,
     input  wire           h_run_we,
     input  wire  [1:0]    h_run,
-    input  wire           h_prog_we,
+    input  wire           h_prog_we,        // ignored while the thread is running
     input  wire           h_prog_re,        // h_prog_q is the word at h_addr two clocks later, if the thread is not running
     input  wire  [AW-1:0] h_addr,
     input  wire  [31:0]   h_prog_d,
@@ -84,22 +84,24 @@ module proto_core #(
     logic [15:0]   now, bridge_q;
     logic [4:0]    bridge_n;
     logic [1:0]    drain, kill;             // the race holds a thread; it starts it again
+    logic          ln_arm;                  // it asks the learner
 
     for (genvar t = 0; t < 2; t++) begin : g_thr
         wire           sel = (h_thr == 1'(t));
-        logic [AW-1:0] npc, raddr;
+        logic [AW-1:0] npc, addr;
         logic [7:0]    tx_d, rx_d;
         logic          tx_empty, tx_pop, rx_push, rx_full, rx_empty;
         wire           go      = run[t] && !drain[t];
         wire           go_next = run_next[t] && !kill[t];
 
-        // While a thread stands still its store reads word 0, so that it can start in the very clock its run bit becomes 1.
+        // The store has one port.  A running thread needs it in every clock, so the host can only write and read while the thread stands still; a write to a
+        // running thread does nothing.  Otherwise it reads word 0, so that the thread can start in the very clock its run bit becomes 1.
         always_comb
-            if (run[t])                raddr = kill[t] ? '0 : npc;
-            else if (h_prog_re && sel) raddr = h_addr;
-            else                       raddr = '0;
+            if (run[t])                               addr = kill[t] ? '0 : npc;
+            else if (sel && (h_prog_we || h_prog_re)) addr = h_addr;
+            else                                      addr = '0;
 
-        proto_imem #(.AW(AW)) u_imem (.clk, .we(h_prog_we && sel), .waddr(h_addr), .wdata(h_prog_d), .raddr, .rdata(t_instr[t]));
+        proto_imem #(.AW(AW)) u_imem (.clk, .we(h_prog_we && sel && !run[t]), .addr, .wdata(h_prog_d), .rdata(t_instr[t]));
 
         // During a race a receiver sees the pins by their role: ui0 is the data pin, ui1 the clock, ui2 the frame signal, ui3 the other data pin.
         wire  [3:0]    is_clock, is_data, is_frame;
@@ -213,7 +215,7 @@ module proto_core #(
     logic [1:0]       clocked, has_crc, lead, bad, good, works, win, trip, clear, drained, cut;
     logic [1:0][4:0]  level;
     logic [7:0]       valid;
-    logic             race_off, leader, ln_arm, install, flip, do_tx;
+    logic             race_off, leader, install, flip, do_tx;
     for (genvar t = 0; t < 2; t++) begin : g_lane
         assign race_we[t] = t_sig_we[t] && t_sig_r[t] == S_RACE;
         assign do_we[t]   = t_sig_we[t] && t_sig_r[t] == S_DO;

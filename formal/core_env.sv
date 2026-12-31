@@ -8,13 +8,12 @@ module proto_imem #(
 ) (
     input  wire           clk,
     input  wire           we,
-    input  wire  [AW-1:0] waddr,
+    input  wire  [AW-1:0] addr,
     input  wire  [31:0]   wdata,
-    input  wire  [AW-1:0] raddr,
-    output logic [31:0]   rdata
+    output wire  [31:0]   rdata
 );
     any_value #(.WIDTH(32)) u_word (.Y(rdata));
-    wire _unused = &{clk, we, waddr, wdata, raddr, 1'b0};
+    wire _unused = &{clk, we, addr, wdata, 1'b0};
 endmodule
 
 // The four byte channels of proto_core, as the outside sees them, and the start of a program.
@@ -29,7 +28,7 @@ module core_props #(
     input wire [7:0]    h_push_d, h_pop_d,
     input wire [7:0]    t_rx_d [0:1],
     input wire [1:0][7:0]    tx_wr_d,
-    input wire [1:0][AW-1:0] raddr, npc,
+    input wire [1:0][AW-1:0] mem_addr, npc,
     input wire [1:0]    tx_pop, rx_push,
     input wire          race_on, solo, do_tx,                                   // section 7: the pins have the names of their roles, uo6 belongs to the data objects,
     input wire [1:0]    drain, kill,                                      // a thread is held, and it starts again
@@ -44,7 +43,6 @@ module core_props #(
     input wire [1:0][7:0]    tx_rd_d, thr_tx_d, thr_rx_d, rx_wr_d,        // both ends of the wires between a thread and its FIFOs
     input wire [1:0]         thr_tx_empty, thr_rx_full, thr_tx_pop, thr_rx_push, tx_rd, rx_wr,
     input wire [1:0]         mem_we,                                      // the ports of the program stores
-    input wire [1:0][AW-1:0] mem_waddr,
     input wire [1:0][31:0]   mem_wdata,
     input wire [7:0]    ui_in, uio_in, uo_out, uio_out, uio_oe,           // the pins, and what each thread wants of them
     input wire [15:0]   sync_s1,
@@ -71,7 +69,7 @@ module core_props #(
 
     // What proto_host_spi guarantees; host_props.sv proves both, and top_props.sv that it is this host.
     `GIVEN(g_no_run, rst_n || !h_run_we)
-    `GIVEN(g_no_read, !(h_run_we && h_prog_re))
+    `GIVEN(g_no_prog, !(h_run_we && (h_prog_re || h_prog_we)))
 
     `ALWAYS(a_run_next, run_next == (h_run_we ? h_run : run))
     `IF_NEXT(a_run, 1'b1, run == $past(run_next))
@@ -135,11 +133,12 @@ module core_props #(
         `IF_NEXT(a_rx_level, 1'b1, t_rxl[t] == $past(t_rxl[t]) + (FAW+1)'($past(rx_push[t])) - (FAW+1)'($past(h_pop && sel && rx_avail[t])))
         `IF_THEN(a_stopped, !run[t], !tx_pop[t] && !rx_push[t])
         // the store delivers word 0 for the first clock of a thread, and then what the thread asks for
-        `IF_THEN(a_start, !run[t] && run_next[t], raddr[t] == '0)
-        `IF_THEN(a_next, run[t] && !kill[t], raddr[t] == npc[t])
-        `IF_THEN(a_again, run[t] && kill[t], raddr[t] == '0)
-        `IF_THEN(a_read, !run[t] && h_prog_re && sel, raddr[t] == h_addr)
-        `ALWAYS(a_write, mem_we[t] == (h_prog_we && sel) && mem_waddr[t] == h_addr && mem_wdata[t] == h_prog_d)
+        `IF_THEN(a_start, !run[t] && run_next[t], mem_addr[t] == '0 && !mem_we[t])
+        `IF_THEN(a_next, run[t] && !kill[t], mem_addr[t] == npc[t] && !mem_we[t])
+        `IF_THEN(a_again, run[t] && kill[t], mem_addr[t] == '0 && !mem_we[t])
+        `IF_THEN(a_read, !run[t] && h_prog_re && !h_prog_we && sel, mem_addr[t] == h_addr && !mem_we[t])
+        `ALWAYS(a_write, mem_we[t] == (h_prog_we && sel && !run[t]) && mem_wdata[t] == h_prog_d)
+        `IF_THEN(a_where, mem_we[t], mem_addr[t] == h_addr)
         // with this the proofs of the FIFOs and of the threads are about the same bytes
         `ALWAYS(a_bytes, thr_tx_d[t] == tx_rd_d[t] && rx_wr_d[t] == thr_rx_d[t] && t_rx_d[t] == rx_rd_d[t])
         `ALWAYS(a_ports, tx_wr[t] == (h_push && sel) && rx_rd[t] == (h_pop && sel))
@@ -451,14 +450,14 @@ bind proto_core pll_glue_props u_pll_glue1 (
     .sig_r(t_sig_r[1]), .sig_q(g_thr[1].u_thread.sig_q));
 
 bind proto_core core_props #(.AW(AW), .FAW(FAW)) u_core_props (
-    .tx_wr_d({g_thr[1].u_tx.wr_data, g_thr[0].u_tx.wr_data}), .raddr({g_thr[1].u_imem.raddr, g_thr[0].u_imem.raddr}), .npc({g_thr[1].u_thread.npc, g_thr[0].u_thread.npc}),
+    .tx_wr_d({g_thr[1].u_tx.wr_data, g_thr[0].u_tx.wr_data}), .mem_addr({g_thr[1].u_imem.addr, g_thr[0].u_imem.addr}), .npc({g_thr[1].u_thread.npc, g_thr[0].u_thread.npc}),
     .tx_pop({g_thr[1].tx_pop, g_thr[0].tx_pop}), .rx_push({g_thr[1].rx_push, g_thr[0].rx_push}),
     .tx_rd_d({g_thr[1].u_tx.rd_data, g_thr[0].u_tx.rd_data}), .thr_tx_d({g_thr[1].u_thread.tx_data, g_thr[0].u_thread.tx_data}),
     .thr_rx_d({g_thr[1].u_thread.rx_data, g_thr[0].u_thread.rx_data}), .rx_wr_d({g_thr[1].u_rx.wr_data, g_thr[0].u_rx.wr_data}),
     .thr_tx_pop({g_thr[1].u_thread.tx_pop, g_thr[0].u_thread.tx_pop}), .thr_rx_push({g_thr[1].u_thread.rx_push, g_thr[0].u_thread.rx_push}),
     .tx_rd({g_thr[1].u_tx.rd_en, g_thr[0].u_tx.rd_en}), .rx_wr({g_thr[1].u_rx.wr_en, g_thr[0].u_rx.wr_en}),
     .thr_tx_empty({g_thr[1].u_thread.tx_empty, g_thr[0].u_thread.tx_empty}), .thr_rx_full({g_thr[1].u_thread.rx_full, g_thr[0].u_thread.rx_full}),
-    .mem_we({g_thr[1].u_imem.we, g_thr[0].u_imem.we}), .mem_waddr({g_thr[1].u_imem.waddr, g_thr[0].u_imem.waddr}),
+    .mem_we({g_thr[1].u_imem.we, g_thr[0].u_imem.we}),
     .mem_wdata({g_thr[1].u_imem.wdata, g_thr[0].u_imem.wdata}),
     .thr_halted({g_thr[1].u_thread.halted, g_thr[0].u_thread.halted}), .thr_illegal({g_thr[1].u_thread.illegal, g_thr[0].u_thread.illegal}),
     .thr_rxovf({g_thr[1].u_thread.rxovf, g_thr[0].u_thread.rxovf}), .thr_overrun({g_thr[1].u_thread.overrun, g_thr[0].u_thread.overrun}),

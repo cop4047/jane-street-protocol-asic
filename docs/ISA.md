@@ -21,7 +21,7 @@ CRC, count a loop and branch. One protocol bit therefore costs one or two instru
 | Words go from one thread to the other through a FIFO, not through the host | A protocol comes in and another one goes out without anybody else, and an object crosses whole or not at all | 182 flip-flops, 0.016 mm² (section 8) |
 | Pins named in the instruction, except the receive pin | Programs read like a waveform; two pins change in the same clock | 8 instruction bits for the output pins |
 
-State in flip-flops, counted from the definitions below (64 instructions per thread, FIFOs of 8 bytes). This is arithmetic, not a
+State, counted from the definitions below (64 instructions per thread, FIFOs of 8 bytes). This is arithmetic, not a
 synthesis result:
 
 | Item | Bits |
@@ -39,8 +39,8 @@ synthesis result:
 | Bridge: 16 words of 9 bits, marks 16, pointers 20, 2 | 182 |
 | **Total** | **6655** |
 
-The program store is 62 % of it, which makes it the first candidate for latches or a RAM macro. Targets have 8 bits, so a bank can
-grow to 256 instructions without a change to the encoding.
+The program store is 62 % of it, so it is not made of flip-flops but of four SRAM macros of the PDK. Targets have 8 bits, so a bank can
+grow to 256 instructions without a change to the encoding, with larger macros.
 
 ## 2. Programmer's view
 

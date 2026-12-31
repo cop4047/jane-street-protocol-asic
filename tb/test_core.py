@@ -4,11 +4,11 @@ from collections import Counter
 
 import cocotb
 
-from lockstep import Lockstep, describe, new_rng, program
+from lockstep import Lockstep, describe, new_rng, program, word
 import asm
 
 SHARD = int(os.environ.get("SHARD", "0"))
-PROGRAMS = int(os.environ.get("CORE_PROGRAMS", "180"))
+PROGRAMS = int(os.environ.get("CORE_PROGRAMS", "300"))
 
 UART_LOOP = """
         .thread 0
@@ -183,6 +183,10 @@ async def test_random_programs(dut):
                 h["run"] = 3
             elif rng.random() < 0.005:
                 h["run"] = rng.getrandbits(2)
+            elif rng.random() < 0.05:                                  # a running thread takes no notice of a write, and a stopped one keeps it
+                h["prog"] = (rng.randrange(64), word(rng))
+                seen["written while it runs"] += ls.emu.run[h["thr"]]
+                seen["written while it stands still"] += not ls.emu.run[h["thr"]]
             for i in range(2):
                 th = ls.emu.th[i]
                 seen["overrun"] += th.overrun
@@ -218,7 +222,7 @@ async def test_random_programs(dut):
             + [f"sget {i}" for i in (*range(14), *range(16, 30))]
             + [f"sput {i} imm {k}" for i in (0, 1, 2, 7, 10, 11, 12, 16, 17, 18, 19) for k in range(2)] + ["tick of the rational time base", "window of the rational time base"]
             + ["sixth one", "window 0", "window 1", "stufferr"]
-            + ["overrun", "rxovf", "halted", "illegal", "host full", "host empty", "reserved"])
+            + ["overrun", "rxovf", "halted", "illegal", "host full", "host empty", "reserved", "written while it runs", "written while it stands still"])
     missing = [k for k in want if seen[k] < 3]
     dut._log.info(f"{ls.compared} clocks compared, {sum(seen[f'wait {i}'] for i in range(8))} events, rarest: "
                   f"{sorted((seen[k], k) for k in want)[:6]}")

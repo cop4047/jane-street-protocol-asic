@@ -90,7 +90,7 @@ bit:    wait tick | out TX | djnz bit   ; eight data bits, one instruction
 | Rules name the role of each pin | One receiver of 63 instructions for every pin assignment | Rules, race and data objects together: 0.095 mm² |
 | A FIFO between the threads in which an object crosses whole or not at all | Protocol in, other protocol out, without a host, and nothing leaves that was not found good | 0.016 mm² |
 | Line codes and CRC inside `out` and `in` | Manchester, NRZI and bit stuffing are too fast for software at 60 MHz | 69 flip-flops per thread |
-| Program store in flip-flops | Ordinary timing analysis and gate-level simulation | More than half of the cell area |
+| Program store in SRAM macros of the PDK, two of 64 × 16 per thread | It was more than half of the cell area as flip-flops, and is a sixth now | One port: the host cannot write to a running thread. The macros need a fixed place and power stripes of their own |
 
 The instruction set is in [docs/ISA.md](docs/ISA.md), the host link, the pins and the structure of the RTL in [docs/HOST.md](docs/HOST.md).
 
@@ -101,34 +101,37 @@ wires]
 
 | | Result | Limit |
 |---|---:|---:|
-| Cells | 29,985 | 31,000 |
-| Flip-flops | 6,782 | exactly 6,782 |
+| Cells | 18,459 | 31,000 |
+| Flip-flops | 2,622 | exactly 2,622 |
 | Latches | 0 | 0 |
-| Cell area | 0.627 mm² | |
-| Share of the 8x4 block, 1.225 mm² | 51.2 % | |
-| Share of its placement rows, 1.208 mm² | 51.9 % | 60 % |
-| Longest path, slow corner, without wires | 10.02 ns | 12.5 ns |
+| SRAM macros | 4 | exactly 4 |
+| Area of cells and macros | 0.354 mm² | |
+| Share of the 8x4 block, 1.225 mm² | 28.9 % | |
+| Share of its placement rows, 1.208 mm² | 29.3 % | 60 % |
+| Longest path, slow corner, without wires | 8.84 ns | 12.5 ns |
+| The same with the clock-to-output and setup times of a program store | 14.34 ns | 16.7 ns |
 
 * The size of the block and its rows is that of the template in
   [tt-support-tools](https://github.com/TinyTapeout/tt-support-tools/blob/199a5c0a961cfa33a6c7e1b92a4194939b6a84e7/tech/ihp-sg13cmos5l/tile_sizes.yaml).
 * The number of flip-flops is calculated from the parameters, module by module, and has to be met exactly: a register that nobody meant to have, or one that was optimised away, fails the check.
-* 12.5 ns is three quarters of the clock period. The path is the estimate of ABC, without setup and clock-to-output times. Only place and route can say that the chip runs at 60 MHz.
+* 12.5 ns is three quarters of the clock period. The path is the estimate of ABC, without setup and clock-to-output times. The last line adds those of the SRAM, 5.5 ns together, as if the longest path began and ended there.
+* With flip-flops as program store it was 29,985 cells, 6,782 flip-flops and 0.627 mm².
 
 | Module, synthesised on its own | Instances | Cells | Flip-flops | Area in mm² | Share |
 |---|---:|---:|---:|---:|---:|
-| `proto_imem`, program store | 2 | 11,502 | 4,160 | 0.3349 | 53.2 % |
-| `proto_thread` | 2 | 5,686 | 446 | 0.0759 | 12.0 % |
-| `rule_dict`, eight rules | 1 | 2,647 | 512 | 0.0528 | 8.4 % |
-| `proto_learner` | 1 | 3,007 | 354 | 0.0426 | 6.8 % |
-| `do_stream`, buffers and UART of the data objects | 1 | 1,630 | 422 | 0.0369 | 5.9 % |
-| `proto_fifo` | 4 | 1,088 | 288 | 0.0234 | 3.7 % |
-| `thread_bridge` | 1 | 712 | 182 | 0.0165 | 2.6 % |
-| `proto_core`, pins, flags, signal registers | 1 | 1,136 | 112 | 0.0154 | 2.4 % |
-| `proto_dpll`, rational time base | 3 | 816 | 51 | 0.0100 | 1.6 % |
-| `crc_hunter` | 1 | 434 | 109 | 0.0083 | 1.3 % |
-| `proto_race`, scores and watchdog | 1 | 443 | 51 | 0.0061 | 1.0 % |
-| `proto_host_spi` | 1 | 313 | 61 | 0.0056 | 0.9 % |
-| `proto_sync2`, `proto_rst_sync` | 1 each | 34 | 34 | 0.0017 | 0.2 % |
+| `proto_thread` | 2 | 5,642 | 446 | 0.0761 | 21.4 % |
+| `proto_imem`, program store, four SRAM macros | 2 | 2 | 0 | 0.0610 | 17.1 % |
+| `rule_dict`, eight rules | 1 | 2,647 | 512 | 0.0528 | 14.8 % |
+| `proto_learner` | 1 | 3,004 | 354 | 0.0426 | 12.0 % |
+| `do_stream`, buffers and UART of the data objects | 1 | 1,638 | 422 | 0.0370 | 10.4 % |
+| `proto_fifo` | 4 | 1,088 | 288 | 0.0234 | 6.6 % |
+| `thread_bridge` | 1 | 712 | 182 | 0.0165 | 4.6 % |
+| `proto_core`, pins, flags, signal registers | 1 | 1,140 | 112 | 0.0154 | 4.3 % |
+| `proto_dpll`, rational time base | 3 | 816 | 51 | 0.0100 | 2.8 % |
+| `crc_hunter` | 1 | 434 | 109 | 0.0083 | 2.3 % |
+| `proto_race`, scores and watchdog | 1 | 444 | 51 | 0.0061 | 1.7 % |
+| `proto_host_spi` | 1 | 313 | 61 | 0.0056 | 1.6 % |
+| `proto_sync2`, `proto_rst_sync` | 1 each | 34 | 34 | 0.0017 | 0.4 % |
 
 ## How do you know that it works?
 
@@ -139,7 +142,7 @@ chip on purpose:
 |---|---:|
 | Scenarios with devices on the pins, RTL and model in lockstep | 168 of 168 pass |
 | Random boards inside the documented limits, on the model | 18,000 of 18,000 pass |
-| Synthesised netlist: loading, all programs and random SPI traffic through the pins | 35 of 35 tests pass |
+| Synthesised netlist: loading, all programs and random SPI traffic through the pins | 37 of 37 tests pass |
 | Automatic changes of the RTL, one at a time, that the tests notice | 2,488 of 2,526 |
 | Changes that make no difference, each with a written reason | 38 of 2,526 |
 

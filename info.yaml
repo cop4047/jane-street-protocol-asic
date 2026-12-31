@@ -13,6 +13,7 @@ project:
     - "proto_core.sv"
     - "proto_thread.sv"
     - "proto_imem.sv"
+    - "sram_bb.v"
     - "proto_dpll.sv"
     - "proto_learner.sv"
     - "crc_hunter.sv"

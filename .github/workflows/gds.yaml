@@ -12,7 +12,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build Tiny Tapeout IHP GDS & Run Precheck
+      - name: Build Tiny Tapeout IHP GDS
         uses: TinyTapeout/tt-gds-action@main
         with:
           pdk: ihp-sg13cmos5l
+
+  # The design rule check of the finished layout: src/config.json leaves it out of the build, as Tiny Tapeout's template does.
+  precheck:
+    needs: gds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run Tiny Tapeout Precheck
+        uses: TinyTapeout/tt-gds-action/precheck@main

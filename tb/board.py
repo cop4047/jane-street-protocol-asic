@@ -36,12 +36,13 @@ def advance(e, ui, uio, h):
     t = h.get("thr", 0)
     push = h.get("push") is not None and not e.tx[t].full
     pop = h.get("pop") and not e.rx[t].empty
+    write = h.get("prog") and not e.run[t]     # the store of a running thread is busy with reading
     e.step(ui, uio)
     if push:
         e.tx[t].q.append(h["push"])
     if pop:
         e.rx[t].q.popleft()
-    if h.get("prog"):
+    if write:
         e.imem[t][h["prog"][0]] = h["prog"][1]
     if h.get("run") is not None:
         for i in range(N_THREADS):

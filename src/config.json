@@ -1,11 +1,13 @@
 {
-  "//": "Tiny Tapeout IHP CMOS5L (8x4 tiles) LibreLane/OpenLane configuration",
+  "//": "LibreLane configuration for Tiny Tapeout, IHP sg13cmos5l, 8x4 tiles.  The tools add DIE_AREA, the pin template and RT_MAX_LAYER (tt-support-tools).",
+  "//": "The die size is fixed by the tiles, so FP_CORE_UTIL would have no effect: PL_TARGET_DENSITY_PCT says how close the cells stand.",
   "DESIGN_NAME": "tt_um_cop4047_proto_emu",
   "VERILOG_FILES": [
     "dir::tt_um_cop4047_proto_emu.v",
     "dir::proto_core.sv",
     "dir::proto_thread.sv",
     "dir::proto_imem.sv",
+    "dir::sram_bb.v",
     "dir::proto_dpll.sv",
     "dir::proto_learner.sv",
     "dir::crc_hunter.sv",
@@ -18,11 +20,74 @@
     "dir::proto_sync2.sv",
     "dir::proto_rst_sync.sv"
   ],
+  "USE_SLANG": true,
   "CLOCK_PORT": "clk",
-  "CLOCK_NET": "clk",
   "CLOCK_PERIOD": 16.66,
-  "FP_CORE_UTIL": 45,
-  "PL_TARGET_DENSITY_PCT": 50,
-  "SYNTH_ELABORATE_ONLY": 0,
-  "RUN_LINTER": 1
+  "//": "At 50 the cells stand so close in the middle of the block that Metal3 has 1,295 overflows in the global router, which then never ends its repairs.  At 40 it has 1.",
+  "PL_TARGET_DENSITY_PCT": 40,
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
+  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
+  "RUN_LINTER": 1,
+  "LINTER_INCLUDE_PDK_MODELS": 1,
+
+  "//": "======== program stores: four RM_IHPSG13_1P_64x16_c2 ========",
+  "//": "From Tiny Tapeout's ttihp-cmos5l-sram-example.  The only power grid of a tile are Metal4 stripes, the layer of the macro's supply pins, so that pdngen cannot",
+  "//": "connect it.  Project.ExtendPowerStripes (librelane_plugin_sram_pdn.py) draws the stripes across the macros on their own supply columns.",
+  "meta": {
+    "flow": "Classic",
+    "substituting_steps": { "+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes" }
+  },
+  "//": "One row at the bottom edge, flipped (FS) so that the signal pins face the logic; x = 3.36 + n * 11.24 puts the supply columns under the stripes.",
+  "MACROS": {
+    "RM_IHPSG13_1P_64x16_c2": {
+      "instances": {
+        "u_core.g_thr[0].u_imem.u_lo": { "location": [351.8, 3.78], "orientation": "FS" },
+        "u_core.g_thr[0].u_imem.u_hi": { "location": [610.32, 3.78], "orientation": "FS" },
+        "u_core.g_thr[1].u_imem.u_lo": { "location": [868.84, 3.78], "orientation": "FS" },
+        "u_core.g_thr[1].u_imem.u_hi": { "location": [1127.36, 3.78], "orientation": "FS" }
+      },
+      "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_64x16_c2.gds"],
+      "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_64x16_c2.lef"],
+      "lib": {
+        "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_64x16_c2_typ_1p20V_25C.lib"],
+        "*_fast_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_64x16_c2_fast_1p32V_m55C.lib"],
+        "*_slow_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_64x16_c2_slow_1p08V_125C.lib"]
+      }
+    }
+  },
+  "PDN_MACRO_CONNECTIONS": [
+    "u_core.g_thr.*.u_imem.u_(lo|hi) VPWR VGND VDD! VSS!",
+    "u_core.g_thr.*.u_imem.u_(lo|hi) VPWR VGND VDDARRAY! VSS!"
+  ],
+  "//": "21.72 um between two macros: with the usual halo of 10 um a strip of cell rows would be left there, too narrow for any power stripe.",
+  "FP_MACRO_HORIZONTAL_HALO": 11,
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+  "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": true,
+  "//": "pdngen checks the connections of the macros before ExtendPowerStripes makes them.  LVS and the check of the final power grid see the result.",
+  "ERROR_ON_PDN_VIOLATIONS": 0,
+  "//": "Magic takes the macros from their abstract, whose Metal4 obstruction the stripes cross, and finds errors inside them.  Tiny Tapeout's precheck runs KLayout's full rule deck on the final GDS.",
+  "RUN_MAGIC_DRC": 0,
+  "ERROR_ON_ILLEGAL_OVERLAPS": 0,
+
+  "//": "======== as in Tiny Tapeout's template ========",
+  "RUN_KLAYOUT_XOR": 0,
+  "RUN_KLAYOUT_DRC": 0,
+  "DESIGN_REPAIR_BUFFER_OUTPUT_PORTS": 0,
+  "TOP_MARGIN_MULT": 1,
+  "BOTTOM_MARGIN_MULT": 1,
+  "LEFT_MARGIN_MULT": 6,
+  "RIGHT_MARGIN_MULT": 6,
+  "FP_SIZING": "absolute",
+  "GRT_ALLOW_CONGESTION": 1,
+  "FP_IO_HLENGTH": 2,
+  "FP_IO_VLENGTH": 2,
+  "//": "Stripes on the supply columns of the macros: 44.96 = 4 x 11.24 um.",
+  "FP_PDN_VPITCH": 44.96,
+  "FP_PDN_VWIDTH": 2.1,
+  "FP_PDN_VSPACING": 3.52,
+  "FP_PDN_VOFFSET": 6.15,
+  "RUN_CTS": 1,
+  "FP_PDN_MULTILAYER": 0,
+  "MAGIC_DEF_LABELS": 0,
+  "MAGIC_WRITE_LEF_PINONLY": 1
 }

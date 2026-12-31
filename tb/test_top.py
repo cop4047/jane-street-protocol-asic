@@ -120,6 +120,83 @@ async def test_partial_and_wrapping_loads(dut):
 
 
 @cocotb.test()
+async def test_a_running_thread_keeps_its_program(dut):
+    """Its store has one port, which it needs in every clock.  What the host writes meanwhile is lost, and no clock of the program either: a pin that changes
+    in every loop of 5 clocks goes on doing so."""
+    h = await boot(dut)
+    rng = random.Random(9)
+    loop = asm.assemble("""
+        l: tgl uo2
+        nop
+        nop
+        nop
+        jmp l""").words[0]
+    rest = [rng.getrandbits(32) for _ in range(64 - len(loop))]
+    other = [rng.getrandbits(32) for _ in range(64)]
+    await h.load(0, loop + rest)
+    await h.load(1, other)
+    await h.run(1)
+    level, since, on = None, 0, True
+
+    async def pin():
+        nonlocal level, since
+        while on:
+            await RisingEdge(dut.clk)
+            now = int(dut.uo_out.value) >> 2 & 1
+            assert since < 5 or now != level, "the program has lost a clock"
+            assert level is None or now == level or since == 5 or not steady, f"a change after {since} clocks"
+            level, since = now, 1 if now != level else since + 1
+    steady = False
+    watch = cocotb.start_soon(pin())
+    await ClockCycles(dut.clk, 12)
+    steady = True
+    for i in range(3):
+        h.half = SCK_4 + rng.randrange(CLK_PS)
+        await h.load(0, [0xF0000000 + i] * 64)
+        await h.load(1, [other[i]], addr=i)                    # the other store is free
+    on = False
+    await watch
+    await h.run(0)
+    h.half = SCK_6
+    assert await h.read_program(0, 64) == loop + rest
+    assert await h.read_program(1, 64) == other
+
+
+@cocotb.test()
+async def test_programs_survive_a_reset(dut):
+    """The store has no reset (docs/ISA.md): only what a reset cuts off in the middle is lost.  One thread runs, the other one stands still, and the host is in the middle
+    of a word, whose first bytes must not get into the store."""
+    h = await boot(dut, SCK_4)
+    rng = random.Random(10)
+    for t in range(2):
+        await h.load(t, [rng.getrandbits(32) for _ in range(64)])          # it runs, so every word needs a value
+    h.half = SCK_6
+    for n in range(2 if GATES else 6):
+        first = 0 if n % 2 else rng.randrange(1, 60)
+        want = [[rng.getrandbits(32) for _ in range(4)] for _ in range(2)]
+        for t in range(2):
+            await h.load(t, [want[t][0]])
+            await h.load(t, want[t], addr=first)
+        zero = [w[0] for w in want]
+        await h.run(1 << (n & 1))
+        await h.select()
+        await h.bits(WPROG << 4 | (~n & 1))                    # to the thread that stands still
+        await h.bits(first)
+        await h.bits(rng.getrandbits(8), 8)
+        await h.bits(rng.getrandbits(15) | 1, 8 + rng.randrange(1, 8))
+        await Timer(rng.randrange(CLK_PS), unit="ps")
+        dut.rst_n.value = 0
+        await ClockCycles(dut.clk, rng.randrange(3, 9))
+        await Timer(rng.randrange(1, CLK_PS), unit="ps")
+        dut.rst_n.value = 1
+        await ClockCycles(dut.clk, 6)
+        await h.deselect()
+        for t in range(2):
+            assert await h.read_program(t, 1) == [zero[t]], f"word 0 of thread {t}"
+            assert await h.read_program(t, 4, addr=first) == want[t], f"thread {t} at {first}"
+
+
+@cocotb.test()
 async def test_shortest_chip_select_times(dut):
     """5 clocks from CS# to SCK and 3 clocks between transactions, at every phase of the core clock."""
     h = await boot(dut, SCK_6)

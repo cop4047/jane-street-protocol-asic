@@ -253,6 +253,9 @@ python3 tools/protocol_visualizer.py analyze uo_trace.json \
     --format uart --bit-clocks 20 --bit-index 6 --html timeline.html
 python3 tools/protocol_visualizer.py analyze sim_dump.vcd \
     --format vcd --signal uo_out --clock clk --bit-clocks 20 --html timeline.html
+# Clockless logic-analyzer VCD resampled uniformly every 10 VCD ticks
+python3 tools/protocol_visualizer.py analyze logic_dump.vcd \
+    --format vcd --signal uo6 --clock "" --sample-period 10 --bit-clocks 20 --html timeline.html
 
 # Pipe directly from toolchain/do_parser.py --json
 python3 toolchain/do_parser.py --json capture.bin | \
@@ -265,6 +268,7 @@ python3 toolchain/do_parser.py --json capture.bin | \
 # Analyze a recorded 4-pin ui[3:0] sample file (VCD, JSON array/object, or CSV integers 0..15)
 python3 tools/protocol_visualizer.py learn samples.json --html learned.html
 python3 tools/protocol_visualizer.py learn sim_dump.vcd --signal ui_in --clock clk --html learned.html
+python3 tools/protocol_visualizer.py learn edge_only.vcd --signal ui_in --clock "" --sample-period 10 --html learned.html
 
 # Synthesize and learn built-in signals (uart, spi, manchester, rs485, redundant, usb, silent)
 python3 tools/protocol_visualizer.py learn --demo spi --unit 16 --html spi_learn.html

@@ -1151,3 +1151,139 @@ def test_end_to_end_assembled_bridge_and_race_uo6_and_uo3_capture():
     # 2) Bridged UART output on uo[0] carries the same payload autonomously
     bridged_uart = pv.decode_do_uart_waveform(uo_samples, bit_clocks=20, bit_index=0)
     assert payload in bridged_uart.raw_bytes
+
+
+def test_vcd_iverilog_dumpvars_after_t0_bit_slice_and_uniform_resampling(tmp_path, capsys):
+    # 1) Standard Icarus Verilog layout (#0 followed by $dumpvars), string token, and bit-sliced var name
+    vcd_iv = (
+        "$timescale 1ns $end\n"
+        "$scope module top $end\n"
+        "$var wire 8 ! uo_out [7:0] $end\n"
+        "$var wire 1 # uo_out[6] $end\n"
+        "$var string 1 $ note $end\n"
+        "$upscope $end\n"
+        "$enddefinitions $end\n"
+        "#0\n"
+        "$dumpvars\n"
+        "b00000000 !\n"
+        "0#\n"
+        "$end\n"
+        "#10\n"
+        "shello 0$\n"
+        "1#\n"
+        "b01000000 !\n"
+        "#20\n"
+        "0#\n"
+        "b00000000 !\n"
+    )
+    assert pv.parse_vcd_waveform(vcd_iv, signal="uo_out[6]", clock=None, mask=0xFF) == [1, 0]
+    assert pv.parse_vcd_waveform(vcd_iv, signal="uo_out", clock=None, mask=0xFF) == [0x40, 0x00]
+
+    # 2) Clockless edge-only VCD resampled uniformly via sample_period
+    raw_do = make_frame(b"EDGE", do_id=0x61, slot=0, flags=WON, ts=99)
+    trace = pv.encode_do_uart_waveform(raw_do, bit_clocks=4, idle_before=4, idle_after=4)
+    # Build compressed edge-only VCD with 10 ticks per cycle
+    edge_lines = [
+        "$timescale 1ns $end",
+        "$scope module la $end",
+        "$var wire 1 ! uo6 $end",
+        "$upscope $end",
+        "$enddefinitions $end",
+        "#0",
+        "$dumpvars",
+        f"{trace[0]}!",
+        "$end",
+    ]
+    prev = trace[0]
+    for cyc, bit in enumerate(trace[1:], 1):
+        if bit != prev:
+            edge_lines.append(f"#{cyc * 10}")
+            edge_lines.append(f"{bit}!")
+            prev = bit
+    edge_lines.append(f"#{len(trace) * 10}")
+    edge_vcd = "\n".join(edge_lines) + "\n"
+
+    resampled = pv.parse_vcd_waveform(edge_vcd, signal="uo6", clock=None, mask=0xFF, sample_period=10)
+    assert resampled == trace
+
+    vcd_path = tmp_path / "edge_uo6.vcd"
+    vcd_path.write_text(edge_vcd, encoding="utf-8")
+    rc = pv.main(
+        [
+            "analyze",
+            str(vcd_path),
+            "--format",
+            "vcd",
+            "--signal",
+            "uo6",
+            "--clock",
+            "",
+            "--sample-period",
+            "10",
+            "--bit-clocks",
+            "4",
+        ]
+    )
+    assert rc == 0
+    assert "EDGE" in capsys.readouterr().out
+
+    with pytest.raises(ValueError, match="sample_period"):
+        pv.parse_vcd_waveform(edge_vcd, sample_period=0)
+
+
+def test_embedded_frame_resync_mode_switch_segment_and_edge_case_guards(tmp_path):
+    # Valid DO frame beginning immediately inside a damaged frame's fake header must still decode
+    inner = make_frame(b"INNER", do_id=0x25, slot=2, flags=WON, ts=120)
+    # Fake AA 55 with valid-looking length 10, immediately followed by the real AA 55 frame
+    fake_prefix = b"\xAA\x55\x99\x00\x00\x00\x00\x0A"
+    res = pv.decode_do_stream(fake_prefix + inner)
+    assert res.damaged >= 1
+    assert len(res.frames) == 1
+    assert res.frames[0].do_id == 0x25 and res.frames[0].payload == b"INNER"
+
+    # Mode change on same (lane, slot, do_id) without explicit WON still starts a new LeadSegment
+    f_single = DataObject(0x70, 7, LANE, 100, b"A", time=100)
+    f_clocked = DataObject(0x70, 7, (1 << 6) | LANE, 200, b"B", time=200)
+    an = pv.analyze_frames([f_single, f_clocked])
+    assert len(an.segments) == 2
+    assert [s.mode for s in an.segments] == ["single", "clocked"]
+
+    # Zero-duration ASCII timeline prints single timestamp without duplicate mid/end labels
+    one = pv.analyze_frames([DataObject(0x10, 0, WON, 500, b"Z", time=500)])
+    tl = pv.render_ascii_timeline(one, width=80)
+    axis_line = [ln for ln in tl.splitlines() if "500us" in ln][-1]
+    assert axis_line.count("500us") == 1
+
+    # JSONL rejects boolean values for integer fields
+    with pytest.raises(ValueError, match="not bool"):
+        pv.decode_do_jsonl('{"do": true, "slot": 0, "lane": 0, "mode": "single", "us": 0, "payload": ""}\n')
+
+    # CLI rejects --frame-wave without --frame
+    raw = make_frame(b"OK", do_id=0x10, slot=0, flags=WON, ts=10)
+    cap_path = tmp_path / "one.bin"
+    cap_path.write_bytes(raw)
+    assert pv.main(["analyze", str(cap_path), "--frame-wave"]) == 1
+
+    # REPL handles empty filtered frame list, auto-seeks wave, and exports rules in JSON
+    json_path = tmp_path / "repl_rules.json"
+    out_buf = io.StringIO()
+    session = pv.InteractiveSession(out=out_buf)
+    script = "\n".join(
+        [
+            "demo race",
+            "filter slot=7",
+            "frame 0",
+            "filter clear",
+            "wave",
+            f"json {json_path}",
+            "quit",
+        ]
+    )
+    assert session.run(io.StringIO(script)) == 0
+    transcript = out_buf.getvalue()
+    assert "error: no frames available" in transcript
+    assert "/" in transcript and "\\" in transcript  # auto-seeked SPI wave shows active transitions
+    exported = json.loads(json_path.read_text(encoding="utf-8"))
+    assert len(exported["rules"]) == 3
+    assert [r["slot"] for r in exported["rules"]] == [0, 1, 2]
+

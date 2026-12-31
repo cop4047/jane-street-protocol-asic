@@ -780,6 +780,9 @@ def decode_do_jsonl(text: str) -> DecodeResult:
         if mode not in DO_MODES:
             raise ValueError(f"JSONL line {line_no}: unknown mode '{mode}'")
         try:
+            for field_name in ("lane", "us", "slot", "do"):
+                if field_name in item and isinstance(item[field_name], bool):
+                    raise ValueError(f"{field_name} must be an integer, not bool")
             lane = int(item.get("lane", 0))
             time_us = int(item.get("us", 0))
             slot = int(item.get("slot", 0))
@@ -821,6 +824,7 @@ def load_capture(
     bit_index: int | None = None,
     signal: str | None = None,
     clock: str | None = "auto",
+    sample_period: int | None = None,
 ) -> DecodeResult:
     """Load a binary, hex, JSONL, 8N1 uo[6] UART waveform, or VCD DO-frame capture."""
     if isinstance(source, (bytes, bytearray)):
@@ -841,7 +845,14 @@ def load_capture(
         samples = _parse_int_samples(raw.decode("utf-8-sig"), mask=0xFF)
         return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=bit_index).decoded
     if fmt == "vcd":
-        samples, width = parse_vcd_waveform(raw.decode("utf-8-sig"), signal=signal, clock=clock, mask=0xFF, return_width=True)
+        samples, width = parse_vcd_waveform(
+            raw.decode("utf-8-sig"),
+            signal=signal,
+            clock=clock,
+            mask=0xFF,
+            sample_period=sample_period,
+            return_width=True,
+        )
         eff_bit_index = bit_index if bit_index is not None else (6 if width >= 7 else 0)
         return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=eff_bit_index).decoded
     if fmt != "auto":
@@ -856,7 +867,14 @@ def load_capture(
         return decode_do_stream(raw)
     stripped = text.lstrip("\ufeff \t\r\n")
     if _looks_like_vcd(stripped):
-        samples, width = parse_vcd_waveform(text, signal=signal, clock=clock, mask=0xFF, return_width=True)
+        samples, width = parse_vcd_waveform(
+            text,
+            signal=signal,
+            clock=clock,
+            mask=0xFF,
+            sample_period=sample_period,
+            return_width=True,
+        )
         eff_bit_index = bit_index if bit_index is not None else (6 if width >= 7 else 0)
         return decode_do_uart_waveform(samples, bit_clocks=bit_clocks, bit_index=eff_bit_index).decoded
     if stripped.startswith("{"):
@@ -1008,6 +1026,7 @@ def analyze_frames(
             and active["lane"] == obj.lane
             and active["slot"] == obj.slot
             and active["do_id"] == obj.do_id
+            and active["mode"] == obj.mode
             and not obj.won
         )
         if not same_owner:
@@ -1367,20 +1386,20 @@ def _parse_vcd_vector(bits: str) -> int:
 
 
 def _resolve_vcd_var(
-    vcd_vars: Sequence[tuple[str, str, str, int]],
+    vcd_vars: Sequence[tuple[str, str, str, str, str, int]],
     name: str,
-) -> tuple[str, str, str, int] | None:
-    """Match a VCD variable by full hierarchical path, short name, or dotted suffix."""
-    for item in vcd_vars:
-        if item[0] == name:
-            return item
-    for item in vcd_vars:
-        if item[1] == name:
-            return item
+) -> tuple[str, str, str, str, str, int] | None:
+    """Match a VCD variable by exact full/raw name, stripped name, or dotted suffix."""
+    # Each entry: (full_raw, raw_ref, full_name, short_name, id_code, width)
+    for col in (0, 1, 2, 3):
+        for item in vcd_vars:
+            if item[col] == name:
+                return item
     suffix = "." + name
-    for item in vcd_vars:
-        if item[0].endswith(suffix):
-            return item
+    for col in (0, 2):
+        for item in vcd_vars:
+            if item[col].endswith(suffix):
+                return item
     return None
 
 
@@ -1390,22 +1409,26 @@ def parse_vcd_waveform(
     signal: str | None = None,
     clock: str | None = "auto",
     mask: int = 0xF,
+    sample_period: int | None = None,
     return_width: bool = False,
 ) -> list[int] | tuple[list[int], int]:
     """Parse an IEEE 1364 VCD waveform dump into integer samples.
 
     When `clock` resolves to a 1-bit clock signal (auto-detecting `clk`/`clock` when
     `clock="auto"`), samples `signal` on every rising edge (0 -> 1) of the clock.
-    When `clock` is None/"" or auto-detection finds no clock, records `signal` at
-    each value-change timestamp.
+    When `sample_period` is given for a clockless VCD, resamples the held value of
+    `signal` uniformly every `sample_period` VCD ticks. Otherwise, records `signal`
+    at each value-change timestamp.
     """
+    if sample_period is not None and sample_period < 1:
+        raise ValueError("sample_period must be >= 1")
     cleaned = text.lstrip("\ufeff")
     tokens = cleaned.split()
     n_tok = len(tokens)
     idx = 0
     scope: list[str] = []
-    # (full_name, short_name, id_code, width)
-    vcd_vars: list[tuple[str, str, str, int]] = []
+    # (full_raw, raw_ref, full_name, short_name, id_code, width)
+    vcd_vars: list[tuple[str, str, str, str, str, int]] = []
     header_done = False
 
     while idx < n_tok:
@@ -1437,9 +1460,11 @@ def parse_vcd_waveform(
                 except ValueError:
                     width = 1
                 id_code = fields[2]
-                short_name = fields[3].split("[", 1)[0]
+                raw_ref = fields[3]
+                short_name = raw_ref.split("[", 1)[0]
+                full_raw = ".".join((*scope, raw_ref)) if scope else raw_ref
                 full_name = ".".join((*scope, short_name)) if scope else short_name
-                vcd_vars.append((full_name, short_name, id_code, width))
+                vcd_vars.append((full_raw, raw_ref, full_name, short_name, id_code, width))
         elif tok == "$enddefinitions":
             while idx < n_tok and tokens[idx] != "$end":
                 idx += 1
@@ -1455,7 +1480,7 @@ def parse_vcd_waveform(
         raise ValueError("invalid VCD input: missing $enddefinitions or $var declarations")
 
     # Resolve clock signal
-    clk_var: tuple[str, str, str, int] | None = None
+    clk_var: tuple[str, str, str, str, str, int] | None = None
     if clock == "auto":
         for candidate in ("clk", "clock"):
             clk_var = _resolve_vcd_var(vcd_vars, candidate)
@@ -1464,15 +1489,15 @@ def parse_vcd_waveform(
     elif clock:
         clk_var = _resolve_vcd_var(vcd_vars, clock)
         if clk_var is None:
-            avail = ", ".join(v[0] for v in vcd_vars[:12])
+            avail = ", ".join(v[2] for v in vcd_vars[:12])
             raise ValueError(f"VCD clock signal {clock!r} not found (available: {avail})")
 
     # Resolve target data signal
-    sig_var: tuple[str, str, str, int] | None = None
+    sig_var: tuple[str, str, str, str, str, int] | None = None
     if signal:
         sig_var = _resolve_vcd_var(vcd_vars, signal)
         if sig_var is None:
-            avail = ", ".join(v[0] for v in vcd_vars[:12])
+            avail = ", ".join(v[2] for v in vcd_vars[:12])
             raise ValueError(f"VCD signal {signal!r} not found (available: {avail})")
     else:
         defaults = ("ui_in", "ui", "pins") if mask == 0xF else ("uo_out", "uo", "uo6", "tx")
@@ -1481,16 +1506,16 @@ def parse_vcd_waveform(
             if sig_var is not None:
                 break
         if sig_var is None:
-            non_clk = [v for v in vcd_vars if clk_var is None or v[2] != clk_var[2]]
+            non_clk = [v for v in vcd_vars if clk_var is None or v[4] != clk_var[4]]
             if len(non_clk) == 1:
                 sig_var = non_clk[0]
             else:
-                avail = ", ".join(v[0] for v in vcd_vars[:12])
+                avail = ", ".join(v[2] for v in vcd_vars[:12])
                 raise ValueError(f"could not infer VCD signal; pass signal=<name> (available: {avail})")
 
-    sig_id = sig_var[2]
-    sig_width = sig_var[3]
-    clk_id = clk_var[2] if clk_var is not None else None
+    sig_id = sig_var[4]
+    sig_width = sig_var[5]
+    clk_id = clk_var[4] if clk_var is not None else None
 
     cur_sig = 0
     cur_clk = 0
@@ -1498,9 +1523,22 @@ def parse_vcd_waveform(
     sig_changed = False
     in_dump = False
     has_timestamp = False
+    cur_time = 0
+    next_sample_time: int | None = None
     samples: list[int] = []
 
-    def flush_time() -> None:
+    def emit_uniform_until(end_time: int) -> None:
+        nonlocal next_sample_time
+        if sample_period is None or clk_id is not None:
+            return
+        if next_sample_time is None:
+            next_sample_time = cur_time
+        val = cur_sig & mask
+        while next_sample_time < end_time:
+            samples.append(val)
+            next_sample_time += sample_period
+
+    def flush_time(new_time: int | None = None) -> None:
         nonlocal prev_clk, sig_changed
         if not has_timestamp:
             return
@@ -1508,6 +1546,11 @@ def parse_vcd_waveform(
             if prev_clk == 0 and cur_clk == 1:
                 samples.append(cur_sig & mask)
             prev_clk = cur_clk
+        elif sample_period is not None:
+            if new_time is not None:
+                emit_uniform_until(new_time)
+            elif sig_changed:
+                emit_uniform_until(cur_time + 1)
         elif sig_changed:
             samples.append(cur_sig & mask)
         sig_changed = False
@@ -1521,6 +1564,7 @@ def parse_vcd_waveform(
         if tok == "$end":
             if in_dump:
                 prev_clk = cur_clk
+                sig_changed = False
                 in_dump = False
             continue
         if tok.startswith("$"):
@@ -1529,11 +1573,16 @@ def parse_vcd_waveform(
             idx += 1
             continue
         if tok.startswith("#"):
+            try:
+                ts_val = int(tok[1:])
+            except ValueError:
+                ts_val = cur_time
             if has_timestamp:
-                flush_time()
+                flush_time(ts_val)
             else:
                 prev_clk = cur_clk
                 sig_changed = False
+            cur_time = ts_val
             has_timestamp = True
             continue
         if tok[0] in "bB":
@@ -1547,7 +1596,7 @@ def parse_vcd_waveform(
                 sig_changed = True
             if clk_id is not None and var_id == clk_id:
                 cur_clk = val & 1
-        elif tok[0] in "rR":
+        elif tok[0] in "rRsS":
             if idx < n_tok:
                 idx += 1
         elif tok[0] in "01xXzZ" and len(tok) >= 2:
@@ -1560,7 +1609,7 @@ def parse_vcd_waveform(
                 cur_clk = val
 
     if has_timestamp:
-        flush_time()
+        flush_time(None)
     elif clk_id is None and sig_changed:
         samples.append(cur_sig & mask)
 
@@ -1575,6 +1624,7 @@ def load_vcd_waveform(
     signal: str | None = None,
     clock: str | None = "auto",
     mask: int = 0xF,
+    sample_period: int | None = None,
 ) -> list[int]:
     """Load integer logic samples from a VCD file ('-' for stdin)."""
     if path == "-":
@@ -1582,7 +1632,7 @@ def load_vcd_waveform(
     else:
         with open(path, "r", encoding="utf-8-sig") as fh:
             text = fh.read()
-    res = parse_vcd_waveform(text, signal=signal, clock=clock, mask=mask)
+    res = parse_vcd_waveform(text, signal=signal, clock=clock, mask=mask, sample_period=sample_period)
     assert isinstance(res, list)
     return res
 
@@ -1593,6 +1643,7 @@ def load_waveform_samples(
     mask: int = 0xF,
     signal: str | None = None,
     clock: str | None = "auto",
+    sample_period: int | None = None,
 ) -> list[int]:
     """Load logic samples from VCD, JSON array/object, CSV, or whitespace-separated integers ('-' for stdin)."""
     if path == "-":
@@ -1601,7 +1652,7 @@ def load_waveform_samples(
         with open(path, "r", encoding="utf-8-sig") as fh:
             text = fh.read()
     if _looks_like_vcd(text):
-        res = parse_vcd_waveform(text, signal=signal, clock=clock, mask=mask)
+        res = parse_vcd_waveform(text, signal=signal, clock=clock, mask=mask, sample_period=sample_period)
         assert isinstance(res, list)
         return res
     return _parse_int_samples(text, mask=mask)
@@ -1873,11 +1924,14 @@ def render_ascii_timeline(
         lines.append(f"  Lane {lane} |{''.join(row)}|")
 
     t_start = f"{analysis.start_us}us"
-    t_mid = f"{analysis.start_us + analysis.duration_us // 2}us"
-    t_end = f"{analysis.end_us}us"
-    mid_pad = max((bar_w - len(t_start) - len(t_mid) - len(t_end)) // 2, 1)
-    right_pad = max(bar_w - len(t_start) - len(t_mid) - len(t_end) - mid_pad, 1)
-    lines.append(f"          {t_start}{' ' * mid_pad}{t_mid}{' ' * right_pad}{t_end}")
+    if analysis.duration_us == 0:
+        lines.append(f"          {t_start}")
+    else:
+        t_mid = f"{analysis.start_us + analysis.duration_us // 2}us"
+        t_end = f"{analysis.end_us}us"
+        mid_pad = max((bar_w - len(t_start) - len(t_mid) - len(t_end)) // 2, 1)
+        right_pad = max(bar_w - len(t_start) - len(t_mid) - len(t_end) - mid_pad, 1)
+        lines.append(f"          {t_start}{' ' * mid_pad}{t_mid}{' ' * right_pad}{t_end}")
 
     # Leadership segments summary
     if analysis.segments:
@@ -2840,8 +2894,9 @@ pre.mono-box {{
         const fillOp = segMatch ? 0.22 : 0.06;
         const strokeOp = segMatch ? 1.0 : 0.25;
         const segW = x1 - x0;
-        const segRect = svgEl("rect", {{ x: x0, y: y, width: segW, height: 34, fill: col, "fill-opacity": fillOp, stroke: col, "stroke-opacity": strokeOp, "stroke-width": 1.2, rx: 4 }});
-        segRect.appendChild(svgEl("title", {{}}, "Lane " + seg.lane + " Slot " + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0") + " (" + seg.mode + ") " + seg.start_us + ".." + seg.end_us + " us, " + seg.frame_count + " frames, " + seg.byte_count + " B"));
+        const segRect = svgEl("rect", {{ x: x0, y: y, width: segW, height: 34, fill: col, "fill-opacity": fillOp, stroke: col, "stroke-opacity": strokeOp, "stroke-width": 1.2, rx: 4, style: "cursor:pointer" }});
+        segRect.appendChild(svgEl("title", {{}}, "Lane " + seg.lane + " Slot " + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0") + " (" + seg.mode + ") " + seg.start_us + ".." + seg.end_us + " us, " + seg.frame_count + " frames, " + seg.byte_count + " B (click to inspect)"));
+        segRect.addEventListener("click", () => {{ selectedIndex = seg.first_index; renderAll(); }});
         svg.appendChild(segRect);
         if (segW >= 62) {{
           svg.appendChild(svgEl("text", {{ x: x0 + 4, y: y + 13, fill: col, "fill-opacity": strokeOp, "font-size": 10 }}, "S" + seg.slot + " DO 0x" + seg.do_id.toString(16).toUpperCase().padStart(2, "0")));
@@ -3146,7 +3201,8 @@ class InteractiveSession:
                 bit_clocks = int(args[2]) if len(args) > 2 else 20
                 bit_index = int(args[3]) if len(args) > 3 and args[3].lower() != "auto" else None
                 signal_name = args[4] if len(args) > 4 else None
-                clock_name = args[5] if len(args) > 5 else "auto"
+                raw_clk = args[5] if len(args) > 5 else "auto"
+                clock_name = None if raw_clk.lower() == "none" else raw_clk
                 self.decoded = load_capture(
                     args[0],
                     fmt=fmt,
@@ -3220,6 +3276,9 @@ class InteractiveSession:
                 if target is None or not args:
                     self._emit(f"usage: {cmd} <index>")
                     return True
+                if not target.records:
+                    self._emit("error: no frames available")
+                    return True
                 idx = int(args[0])
                 if not 0 <= idx < len(target.records):
                     self._emit(f"error: frame index {idx} out of range 0..{len(target.records) - 1}")
@@ -3264,7 +3323,8 @@ class InteractiveSession:
                 target = args[0] if args else "uart"
                 if os.path.isfile(target):
                     sig_name = args[1] if len(args) > 1 else None
-                    clk_name = args[2] if len(args) > 2 else "auto"
+                    raw_clk = args[2] if len(args) > 2 else "auto"
+                    clk_name = None if raw_clk.lower() == "none" else raw_clk
                     self.waveform = load_waveform_samples(target, signal=sig_name, clock=clk_name)
                     rest = None
                 else:
@@ -3297,9 +3357,12 @@ class InteractiveSession:
                 if not self.waveform:
                     self._emit("No waveform loaded. Use 'learn <kind>' or 'demo'.")
                     return True
-                start = int(args[0]) if len(args) > 0 else 0
                 step = int(args[1]) if len(args) > 1 else 2
                 width = int(args[2]) if len(args) > 2 else 72
+                if len(args) > 0:
+                    start = int(args[0])
+                else:
+                    start = max(_first_edge_cycle(self.waveform) - 4 * max(step, 1), 0)
                 self._emit(render_ascii_waveform(self.waveform, verdict=self.verdict, width=width, start_cycle=start, step=step))
                 return True
 
@@ -3324,10 +3387,15 @@ class InteractiveSession:
                 if not args:
                     self._emit("usage: json <output.json>")
                     return True
+                rules_list = [
+                    {**decode_rule_words(rule_obj.words(), clk_hz=self.clk_hz).to_dict(), "slot": slot_idx}
+                    for slot_idx, rule_obj in sorted(self.rules_map.items())
+                ]
                 payload = {
                     "analysis": (self.filtered or self.analysis).to_dict() if (self.filtered or self.analysis) else None,
                     "verdict": self.verdict.to_dict() if self.verdict else None,
                     "crc": self.crc_result.to_dict() if self.crc_result else None,
+                    "rules": rules_list,
                 }
                 with open(args[0], "w", encoding="utf-8", newline="\n") as fh:
                     json.dump(payload, fh, indent=2)
@@ -3372,6 +3440,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_an.add_argument("--bit-index", type=int, default=None, help="bit index 0..7 to extract from multi-bit uart/vcd samples")
     p_an.add_argument("--signal", default=None, help="VCD signal name to sample (default auto: uo_out/uo/uo6)")
     p_an.add_argument("--clock", default="auto", help="VCD clock signal name for rising-edge sampling (default auto; '' for none)")
+    p_an.add_argument("--sample-period", type=int, default=None, help="uniform VCD tick period for resampling clockless VCDs")
     p_an.add_argument("--rule", action="append", default=[], help="toolchain/rules.py slot spec (repeatable)")
     p_an.add_argument("--lane", type=int, choices=(0, 1), default=None, help="filter to a single lane")
     p_an.add_argument("--slot", type=int, default=None, help="filter to a single slot (0..7)")
@@ -3390,6 +3459,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ln.add_argument("source", nargs="?", help="VCD/JSON/CSV/text file of 4-bit ui[3:0] samples")
     p_ln.add_argument("--signal", default=None, help="VCD signal name to sample (default auto: ui_in/ui/pins)")
     p_ln.add_argument("--clock", default="auto", help="VCD clock signal name for rising-edge sampling (default auto; '' for none)")
+    p_ln.add_argument("--sample-period", type=int, default=None, help="uniform VCD tick period for resampling clockless VCDs")
     p_ln.add_argument("--demo", choices=("uart", "spi", "manchester", "rs485", "redundant", "usb", "silent"), help="synthesize a demo waveform")
     p_ln.add_argument("--unit", type=int, default=16, help="clocks per symbol for --demo (default %(default)s)")
     p_ln.add_argument("--seed", type=int, default=7, help="RNG seed for --demo")
@@ -3437,6 +3507,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return InteractiveSession(clk_hz=args.clk).run()
 
         if args.command == "analyze":
+            if args.frame_wave and args.frame is None:
+                raise ValueError("--frame-wave requires --frame <index>")
             rmap = parse_rule_specs(args.rule)
             decoded = load_capture(
                 args.source,
@@ -3445,6 +3517,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bit_index=args.bit_index,
                 signal=args.signal,
                 clock=args.clock if args.clock != "" else None,
+                sample_period=args.sample_period,
             )
             analysis = analyze_frames(decoded, rules_map=rmap, clk_hz=args.clk)
             if any(v is not None for v in (args.lane, args.slot, args.do_id, args.mode, args.flag, args.search)):
@@ -3482,6 +3555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.source,
                     signal=args.signal,
                     clock=args.clock if args.clock != "" else None,
+                    sample_period=args.sample_period,
                 )
                 rest = None
             else:

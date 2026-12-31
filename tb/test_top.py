@@ -526,9 +526,14 @@ async def test_example_relay(dut):
     h.set_user(s.idle[0])
     await h.run(3)
     s.line = [5] * 40
-    while int(dut.uo_out.value) & 7 != 5:
+    for _ in range(20_000):                    # a chip that never gets there has failed; it must not hang the test
+        if int(dut.uo_out.value) & 7 == 5:
+            break
         await FallingEdge(dut.clk)
+    else:
+        raise AssertionError("the program never drives the idle line")
     while not s.finished():
+        assert s.c < 200_000, "the relay does not come to an end"
         await FallingEdge(dut.clk)
         uo, uio, oe = outputs(dut)
         h.set_user(s.wires(uo, uio, oe)[0])

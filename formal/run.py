@@ -55,8 +55,8 @@ PROOFS = {
     "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8),
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["imem_props.sv"], cover=8),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
-    "core": Proof("proto_core", CORE, ["core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE"),
-    "chip": Proof(CHIP, [CHIP + ".v", "proto_rst_sync.sv", "proto_host_spi.sv", *CORE], ["core_env.sv", "fifo_props.sv", "host_props.sv", "top_props.sv"], cover=56, define="IN_TOP"),
+    "core": Proof("proto_core", CORE, ["core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
+    "chip": Proof(CHIP, [CHIP + ".v", "proto_rst_sync.sv", "proto_host_spi.sv", *CORE], ["core_env.sv", "fifo_props.sv", "host_props.sv", "top_props.sv"], cover=56, define="IN_TOP", search=False),
     "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24),
     "learner": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv"], cover=160, define="IN_LEARNER", witness="WITNESS", search=False),
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1, 2)},
@@ -109,7 +109,8 @@ def prove(name, src, base):
 
 # ------------------------------------------------------------------ do the proofs notice a change?  The changes are those of tb/mutation_test.py.
 JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["event", "alu", "timer", "handshake"],
-          "do_stream.sv": ["stream"], "proto_race.sv": ["race"], "rule_dict.sv": ["dict"], "crc_hunter.sv": ["hunter"], "proto_imem.sv": ["imem"], "thread_bridge.sv": ["bridge"]}
+          "do_stream.sv": ["stream"], "proto_race.sv": ["race"], "rule_dict.sv": ["dict"], "crc_hunter.sv": ["hunter"], "proto_imem.sv": ["imem"], "thread_bridge.sv": ["bridge"],
+          "proto_core.sv": ["core"], CHIP + ".v": ["chip"]}
 # proto_learner.sv: only the lines that measure, count and take the steps, not
 # the comparisons that make the verdict
 SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|ticks|un|clocks|units|counting|restart|refind|synced|waited|w0|w1|hm|hg) *(<=|=[^=])|\bstate *<=|\bdone *<=|\bk *<=|m\[4\*i|q\[p\]"}
@@ -208,6 +209,8 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "miso does not tell of a waiting byte": ("host", "proto_host_spi.sv", "tx    <= {|rx_avail, 7'd0};", "tx    <= '0;"),
     "pop of nothing gives FF": ("host", "proto_host_spi.sv", "rx_avail[h_thr] ? h_pop_d : 8'd0;", "rx_avail[h_thr] ? h_pop_d : 8'hFF;"),
     "the level to the host is 0": ("host", "proto_host_spi.sv", "answer = 8'(h_rx_level);", "answer = 8'd0;"),
+    "the learner counts whole units from an edge": ("learner", "proto_learner.sv", ".load(pe), .half(1'b1)", ".load(pe), .half(1'b0)"),
+    "the threads exchange their programs": ("core", "proto_core.sv", ".raddr, .rdata(t_instr[t])", ".raddr, .rdata(t_instr[1-t])"),
     # J7: the data objects
     "a lost byte is not told": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || (lost[l] && !begins);"),
     "a byte that is pushed out is not told": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= miss || (lost[l] && !begins);"),
@@ -412,7 +415,7 @@ def mutate(src, names, text_filter, jobs):
         if os.path.exists(os.path.join(src, file)) and (not names or set(names) & set(JUDGES[file])):
             for n, what, text in mt.mutants(file):
                 line = re.sub(r"//.*", "", text.split("\n")[n - 1])
-                if text_filter in what and re.search(SCOPE.get(file, ""), line):
+                if text_filter in what and (what.startswith("port ") or re.search(SCOPE.get(file, ""), line)):
                     work.append((file, n, what, text))
 
     def one(job):
@@ -437,6 +440,14 @@ def mutate(src, names, text_filter, jobs):
             return job, "missed" if set(verdicts) == {"PASS"} else "no verdict" if "TIMEOUT" in verdicts else "not compiled", str(verdicts)
     count = Counter()
     with ThreadPoolExecutor(jobs) as pool:
+        # the control, as for the faults: a proof that fails without any change notices nothing
+        judges = sorted({name for file, *_ in work for name in JUDGES[file]})
+        with tempfile.TemporaryDirectory(prefix="fmut_") as d:
+            broken = [(name, *r) for name, r in zip(judges, pool.map(lambda name: sby(PROOFS[name], "prove", src, os.path.join(d, name)), judges)) if r[0] != "PASS"]
+        for name, verdict, detail in broken:
+            print(f"INVALID: {name} fails without any change: {verdict} {detail[:200]}")
+        if broken:
+            return 2
         for (file, n, what, _), verdict, detail in pool.map(one, work):
             count[file, verdict] += 1
             if verdict not in ("counterexample", "proof lost"):

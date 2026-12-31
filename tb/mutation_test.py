@@ -4,7 +4,7 @@
     python3 mutation_test.py [-k text] [-f file] [-j jobs] [--sample n] [--list]
 
 The changes are not chosen by hand: every operator, condition, constant, bit select and register assignment of src/ is changed, one at a time
-(OPERATORS below).  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
+(OPERATORS below); whatever belongs to one of the two threads or lanes is taken from the other one; and every port of every instance is tied to 0 and to 1.  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
 makes no difference, or it is a hole in the tests and the exit code is 1.  What does not compile is no evidence and is counted by itself.
 
 Adapted from tb_itch/mutation_test.py of the fpga-pipeline library: a copy of the RTL for every change, so that the repository is never
@@ -35,7 +35,7 @@ def units(*names):
 
 
 LEARNER, HUNTER = units("corner_values", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
-DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once")
+DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once", "a_program_reads_the_whole_verdict")
 RACE = units("race_soak", "race_corners", "a_reset_in_the_middle_of_a_race")
 TALKS = [("protocols", f"test_race_{t}", "1") for t in ("faults_1", "unknown_2", "hot_1")]
 BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
@@ -69,6 +69,9 @@ NO_HYPOTHESIS = "after a reset no hypothesis is left, and the command that bring
 CLEARED = "its user holds it at 0 with `clr` after a reset: the thread is stopped, the learner is idle"
 NO_RACE = "as long as no race is on, every clock sets it, and nobody looks at it"
 MODULO = "the same number modulo its width"
+EITHER = "a flag is set, or cleared, if either thread asks for it, so it does not matter which one did"
+UNUSED = "the top level reads the run bits only to keep them from being reported as unused"
+CHIP = "tt_um_cop4047_proto_emu"
 STOPPED = "both threads are stopped after a reset, which clears it in the next clock"
 EQUIVALENT = {
     ("proto_race.sv", "{score[l], miss[l], idle[l], drain[l]} <= ['0"): NO_RACE,
@@ -94,6 +97,12 @@ EQUIVALENT = {
     ("crc_hunter.sv", "[ones <= '1; -> ;] (1 of 2)"): NO_HYPOTHESIS,
     ("proto_learner.sv", "rarer = (part [< -> <=] whole - part)"): "the smaller of two equal numbers is either of them",
     ("proto_learner.sv", "if (rc [< -> <=] tm) tm <= rc;"): "it writes the value that is there",
+    ("proto_learner.sv", "port u_unit.rst_n [rst_n -> '1]"): CLEARED,
+    ("proto_core.sv", "port u_pll.rst_n [rst_n -> '1]"): CLEARED,
+    (f"{CHIP}.v", "port u_core.run [run -> '0]"): UNUSED,
+    (f"{CHIP}.v", "port u_core.run [run -> '1]"): UNUSED,
+    ("proto_core.sv", ".flag_set(t_set[[t] -> [1-t]])"): EITHER,
+    ("proto_core.sv", ".flag_clr(t_clr[[t] -> [1-t]])"): EITHER,
     ("proto_dpll.sv", "acc <= ['0 -> '1]; (1 of 2)"): CLEARED,
     ("proto_dpll.sv", "[acc <= '0; -> ;] (1 of 2)"): CLEARED,
     ("proto_dpll.sv", "tick <= [1'b0 -> 1'b1]; (1 of 2)"): CLEARED,
@@ -154,9 +163,70 @@ def boundaries(line):
         yield m.start(), m.end(), m[1][:-1] if len(m[1]) == 2 else m[1] + "="
 
 
+def ports(module):
+    """{name: input or output} of a module of src/"""
+    for name in sorted(os.listdir(SRC)):
+        if not name.endswith((".sv", ".v")):
+            continue
+        with open(os.path.join(SRC, name), encoding="utf-8") as f:
+            text = re.sub(r"//.*", "", f.read())
+        m = re.search(rf"\bmodule {module}\b(.*?)\n\);", text, re.S)
+        if m:
+            return {p: way for way, p in re.findall(r"\b(input|output)\b[^,\n]*?(\w+)[ ]*(?=,|\n|$)", m[1])}
+    raise ValueError(f"no module {module}")
+
+
+def closing(text, i):
+    """The place behind the bracket that closes the one at `i`."""
+    depth = 0
+    while True:
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        i += 1
+        if not depth:
+            return i
+
+
+def connections_of(file):
+    """The wires between the modules, which no operator is part of: every port of every instance is tied to 0 and to 1, one at a time.  Of an output, the wire is tied that it drives."""
+    with open(os.path.join(SRC, file), encoding="utf-8") as f:
+        text = f.read()
+    code = re.sub(r"//[^\n]*", lambda m: " " * len(m[0]), text)
+    for m in re.finditer(r"^ +(proto_\w+|crc_hunter|rule_dict|do_stream|thread_bridge) (?=#\(|u_)", code, re.M):
+        start = m.end()
+        if code[start] == "#":
+            start = closing(code, start + 1)
+        inst = re.compile(r"\s*(u_\w+)\s*(?=\()").match(code, start)
+        end, way, seen = closing(code, inst.end()), ports(m[1]), set()
+        for c in re.finditer(r"\.(\w+)", code[inst.end():end]):
+            a, b, name = inst.end() + c.start(), inst.end() + c.end(), c[1]
+            wire = name
+            if code[b] == "(":
+                wire, b = code[b + 1:closing(code, b) - 1], closing(code, b)
+            if name not in way:
+                raise ValueError(f"{file}: {name} is no port of {m[1]}")
+            seen.add(name)
+            if name == "clk":
+                continue                       # without a clock there is no circuit
+            for value in ("'0", "'1"):
+                if re.fullmatch(rf"\d*'[bd]?{value[1]}", wire):
+                    continue                   # it is that already
+                tied, head = (f".{name}({value})", "") if way[name] == "input" else (f".{name}()", f" assign {wire} = {value};")
+                yield text.count("\n", 0, a) + 1, f"port {inst[1]}.{name} [{wire} -> {value}]", text[:m.start()] + head + text[m.start():a] + tied + text[b:]
+        if seen != set(way):                   # nothing is left out in silence
+            raise ValueError(f"{file}: {inst[1]} leaves {sorted(set(way) - seen)} open")
+
+
+def lanes_of(line, var):
+    """`[t]` -> `[1-t]`: what belongs to the other thread, or to the other lane.  Not on the left of an assignment, where both would drive the same."""
+    left = re.match(r"\s*(?:assign |if \([^=]*\) |else )*[^=(]*?(?=<?=(?!=))", line)
+    for m in re.finditer(rf"(?<=\w)\[{var}\]", line):
+        if not left or m.start() >= left.end():
+            yield m.start(), m.end(), f"[1-{var}]"
+
+
 def mutants(file):
     """(line number, text for people, the whole changed file).  Lines that occur more than once get a number: "(2 of 3)"."""
-    found = list(changes_of(file))
+    found = [*changes_of(file), *connections_of(file)]
     total, so_far = Counter(what for _, what, _ in found), Counter()
     for n, what, text in found:
         so_far[what] += 1
@@ -167,15 +237,19 @@ def changes_of(file):
     with open(os.path.join(SRC, file), encoding="utf-8") as f:
         lines = f.read().split("\n")
     inside = False                             # the body of the module
-    debug = False
+    debug, lane = False, None
     for n, full in enumerate(lines):
         line = re.sub(r"/\*.*?\*/", lambda m: " " * len(m[0]), full).split("//")[0].rstrip()
         debug = (debug or line.startswith("`ifndef SYNTHESIS")) and not line.startswith("`endif")
         if not inside or debug or line.startswith("`") or re.match(r"\s*wire _unused", line):
             inside = inside or line == ");"
             continue
+        two = re.search(r"\bfor \(genvar (\w) = 0; \1 < 2;", line)
+        lane = two[1] if two else lane
+        if re.match(r"    end\b", line):       # the end of the block with one half for each of the two
+            lane = None
         changes = [(m.start(), m.end(), new(m) if callable(new) else new) for old, new in OPERATORS for m in re.finditer(old, line)]
-        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)):
+        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + (list(lanes_of(line, lane)) if lane else []):
             text = f"{line[:a]}[{line[a:b].strip()} -> {new.strip()}]{line[b:]}".strip()
             yield n + 1, re.sub(r"\s+", " ", text), "\n".join(lines[:n] + [line[:a] + new + line[b:]] + lines[n + 1:])
 

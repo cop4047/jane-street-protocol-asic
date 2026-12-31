@@ -14,6 +14,7 @@ module learner_props (
     input wire             clk, rst_n, arm, stop, done, synced, tick, credible, pe,
     input wire [2:0]       state,
     input wire [15:0]      rc, tm, unit_d, fd, result, pll_n, pll_d,
+    input wire             pll_rst_n, pll_clr, pll_en, pll_load, pll_half, pll_tick,
     input wire [7:0]       unit_n, fn, w0, w1, hm, hg,
     input wire [3:0]       u, k,
     input wire [5:0]       cnt,
@@ -35,6 +36,9 @@ module learner_props (
     `ALWAYS(a_unit, {8'd0, unit_n} <= unit_d)
     `ALWAYS(a_contract, pll_n <= pll_d && (state != MEAS || pll_d != '0))
     `IF_THEN(a_credible, result[8], result[15] && !result[14] && unit_n != '0)
+    // Its time base is that of dpll_props.sv: the symbol measured so far, restarted at each edge with half a symbol, so that the ticks round the length of a run; it stands at 0 outside of MEAS.
+    `ALWAYS(a_base, pll_n == {8'd0, unit_n} && pll_d == unit_d && pll_load == pe && pll_half && pll_en && pll_clr == (arm || state != MEAS) && tick == pll_tick)
+    a_base_reset: assert property (@(posedge clk) pll_rst_n == rst_n);
     // the way there: every run that counts has at least one clock, and never more units than clocks
     `IF_THEN(a_run, synced, rc != '0)
     `IF_THEN(a_shortest, state inside {TMIN, AVG, MEAS}, tm != '0)
@@ -113,6 +117,7 @@ module learner_props (
     `REACH(c_credible, credible && result[8])
 endmodule
 
-bind proto_learner learner_props u_learner_props (.credible(ok), .pll_n(u_unit.n), .pll_d(u_unit.d), .*);
+bind proto_learner learner_props u_learner_props (.credible(ok), .pll_n(u_unit.n), .pll_d(u_unit.d), .pll_rst_n(u_unit.rst_n), .pll_clr(u_unit.clr), .pll_en(u_unit.en),
+    .pll_load(u_unit.load), .pll_half(u_unit.half), .pll_tick(u_unit.tick), .*);
 
 `default_nettype wire

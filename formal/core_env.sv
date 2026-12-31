@@ -45,7 +45,7 @@ module core_props #(
     input wire [1:0]         thr_tx_empty, thr_rx_full, thr_tx_pop, thr_rx_push, tx_rd, rx_wr,
     input wire [1:0]         mem_we,                                      // the ports of the program stores
     input wire [1:0][AW-1:0] mem_waddr,
-    input wire [1:0][31:0]   mem_wdata,
+    input wire [1:0][31:0]   mem_wdata, mem_rdata,
     input wire [7:0]    ui_in, uio_in, uo_out, uio_out, uio_oe,           // the pins, and what each thread wants of them
     input wire [15:0]   sync_s1,
     input wire [15:0]   t_out_we [0:1], t_out_d [0:1],
@@ -141,6 +141,8 @@ module core_props #(
         `IF_THEN(a_again, run[t] && kill[t], raddr[t] == '0)
         `IF_THEN(a_read, !run[t] && h_prog_re && sel, raddr[t] == h_addr)
         `ALWAYS(a_write, mem_we[t] == (h_prog_we && sel) && mem_waddr[t] == h_addr && mem_wdata[t] == h_prog_d)
+        // The store of this file returns any word, so nothing else would notice if a thread got the program of the other one.  What a store returns: imem_props.sv
+        `ALWAYS(a_store, t_instr[t] == mem_rdata[t])
         // with this the proofs of the FIFOs and of the threads are about the same bytes
         `ALWAYS(a_bytes, thr_tx_d[t] == tx_rd_d[t] && rx_wr_d[t] == thr_rx_d[t] && t_rx_d[t] == rx_rd_d[t])
         `ALWAYS(a_ports, tx_wr[t] == (h_push && sel) && rx_rd[t] == (h_pop && sel))
@@ -467,7 +469,7 @@ bind proto_core core_props #(.AW(AW), .FAW(FAW)) u_core_props (
     .tx_rd({g_thr[1].u_tx.rd_en, g_thr[0].u_tx.rd_en}), .rx_wr({g_thr[1].u_rx.wr_en, g_thr[0].u_rx.wr_en}),
     .thr_tx_empty({g_thr[1].u_thread.tx_empty, g_thr[0].u_thread.tx_empty}), .thr_rx_full({g_thr[1].u_thread.rx_full, g_thr[0].u_thread.rx_full}),
     .mem_we({g_thr[1].u_imem.we, g_thr[0].u_imem.we}), .mem_waddr({g_thr[1].u_imem.waddr, g_thr[0].u_imem.waddr}),
-    .mem_wdata({g_thr[1].u_imem.wdata, g_thr[0].u_imem.wdata}),
+    .mem_wdata({g_thr[1].u_imem.wdata, g_thr[0].u_imem.wdata}), .mem_rdata({g_thr[1].u_imem.rdata, g_thr[0].u_imem.rdata}),
     .thr_halted({g_thr[1].u_thread.halted, g_thr[0].u_thread.halted}), .thr_illegal({g_thr[1].u_thread.illegal, g_thr[0].u_thread.illegal}),
     .thr_rxovf({g_thr[1].u_thread.rxovf, g_thr[0].u_thread.rxovf}), .thr_overrun({g_thr[1].u_thread.overrun, g_thr[0].u_thread.overrun}),
     .thr_pc({g_thr[1].u_thread.pc, g_thr[0].u_thread.pc}), .thr_lvl({g_thr[1].u_thread.in_lvl, g_thr[0].u_thread.in_lvl}),

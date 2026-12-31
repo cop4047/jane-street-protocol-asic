@@ -189,14 +189,20 @@ A proof can be true and empty. Three checks run against that. The key situations
 | `do_stream.sv` | 223 | 221 | 2 let an empty ring begin at another place |
 | `thread_bridge.sv` | 94 | 92 | 2 are the reset value of the marks, and a mark is written with its word before anybody reads it |
 | `rule_dict.sv`, `crc_hunter.sv`, `proto_imem.sv` | 181 | 178 | 3 are reset values of the hunter, which `start` writes again |
+| `proto_core.sv`, also its wires | 683 | 681 | 2: the accumulator of the time base, which only the tests look at |
+| top level, also its wires | 126 | 124 | 2: the run bits, which it does not use |
+| `proto_learner.sv`, only the wires to its time base | 15 | 13 | 2: the accumulator again |
 
-The last six files, from `proto_race.sv` on, were run again with J8. Since then the generator also exchanges `>` and `>=`; the rows above them do not have these changes.
+The last three rows are the newest; search 11 below is where they come from. They include every port of every instance, tied to 0 and to 1, and in `proto_core.sv` each signal of a thread taken from the other one. The same exchange of the lanes in `do_stream.sv`, `proto_race.sv` and `rule_dict.sv` is noticed in 104 of 104 cases. For `proto_core.sv` and the top level
+no counterexample was searched for if the induction failed, so for most of these changes the evidence is that the proof is lost.
+
+The six files from `proto_race.sv` to `proto_imem.sv` were run again with J8. Since then the generator also exchanges `>` and `>=`; the rows above them do not have these changes.
 
 For `do_stream.sv`, `proto_learner.sv` and 8 changes of `proto_race.sv` "counterexample" means that the induction fails. The way from a reset to the violation is too long to be searched, so nothing shows that it exists.
 
 As long as the `dpll` proof assumed *n* ≤ *d*, two changes went unnoticed, and an earlier version of this paper explained that they make no difference. They do, outside the assumption. It is gone now, and so are they.
 
-The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 225, of which 54 came with J8. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
+The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 227, of which 54 came with J8. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
 
 | Search | Tried | Passed unnoticed |
 |---|---:|---:|
@@ -209,8 +215,12 @@ The third check is `run.py --faults`: mistakes with a name, such as "a halted th
 | 7. Second model, on the repairs of 6 | 12 | 12 |
 | 8. Second model, on the proofs of J7 and of the events | 14 | 13 |
 | 9. Second model, on the repairs of 8 | 9 | 9 |
+| 10. Second model, on the repairs of 9: bridge, dictionary, data objects and their wires | 0 | – |
+| 11. By machine, on the same version: the wires to the learner's time base, and the programs exchanged | 14 | 12 |
 
 All but one are noticed now, and none of the new properties found a bug in the RTL. The exception is a reset of the output pins that waits for the clock. The translation for the solver makes every reset wait for the clock, so no proof here can tell the two apart; the test `identity_and_status_after_reset` can, and was tried on this fault. After search 5 this paper said that a sixth would probably find something, too. It did: the text claimed the wiring of `proto_core`, and nothing looked at the wires to the learner and the CRC hunter. Twelve faults in them passed, such as commands taken from the wrong thread. Nine more, in the ALU and in the branches, passed as well; only for the ALU did the paper say so. Search 7 found twelve more on the result of search 6. The worst of them: a gate on the wire between thread and FIFO that drops every byte `00`, without a word, although section 2.1 is about just that. Both sides were proven, and the checker sat on the wrong side of the gate. The reviewer found no such fault in `proto_fifo` and `proto_dpll`, whose proofs fix every output in every clock.
+In search 10 the second model found nothing to propose. Search 11 was made on just that version and found **a chip in which each thread runs the program of the other one**, and `core`, `chip` and `joint` passed. The reason is the trick of section 4.2: the program store is replaced by one that returns any word, and so nobody asked whose words they are. `a_store` compares the
+two ends of that wire now. Nor had anything been said about the wires between the learner and its time base: both sides were proven, and 11 of the 13 changes between them that matter passed. All are noticed now. That a reviewer finds nothing is no proof, and neither is an empty list from a generator that does not know about wires.
 What the proofs are worth is what their properties say, and not the number of them. Search 3 shows how such a gap looks: the paper said "a thread that waits stands still", and what was proven was that its
 `pc` does. A waiting `djnz` could count, and a waiting instruction could move its pins.
 
@@ -432,7 +442,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 ```
 python3 formal/run.py                          # all proofs; OSS CAD Suite on the PATH or in $OSS_CAD_SUITE
 python3 formal/run.py core --src DIR           # one proof, on another copy of the RTL
-python3 formal/run.py --faults                 # 225 known mistakes, each has to break its proof
+python3 formal/run.py --faults                 # 227 known mistakes, each has to break its proof
 python3 formal/run.py --engine "smtbmc bitwuzla"    # the same with another solver
 python3 formal/run.py --mutate timer           # do the proofs notice changes?
 cd tb && make -j8 adversarial                  # hostile stimuli, RTL and model in lockstep

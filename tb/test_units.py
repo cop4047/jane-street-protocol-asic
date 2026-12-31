@@ -108,6 +108,32 @@ async def test_signals(dut):
 
 
 @cocotb.test()
+async def test_a_program_reads_the_whole_verdict(dut):
+    """The answer as a host gets it, 8 bytes from examples/learn.s.  test_signals looks at the learner itself, so a wire between it and `sget` could be broken; the pairs are read by no other program."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "learn.s"), encoding="utf-8") as f:
+        ls = await begin(dut, f.read())
+    await ls.clock(run=1)
+    told = set()
+    for kind, (_, least) in KINDS.items():
+        b = Board(kind, least * 1.5, SHARD, .3)
+        await ls.clock(ui=b.rest, thr=0, push=1)
+        for level in b.waveform():
+            await ls.clock(ui=level, thr=0)
+            if len(ls.emu.rx[0].q) == 8:
+                break
+        got = []
+        while not ls.emu.rx[0].empty:
+            await ls.clock(thr=0, pop=True)
+            got.append(int(dut.h_pop_d.value))           # as it was before the edge that takes the byte
+        assert len(got) == 8, (kind, got)
+        result, roles, pairs, n, d = got[0] | got[1] << 8, got[2], got[3] | got[4] << 8, got[5], got[6] | got[7] << 8
+        bad = b.problems(result, roles, pairs, n, d)
+        assert not bad, (kind, bad)
+        told |= {i for i, byte in enumerate(got) if byte}
+    assert told == set(range(8)), f"these bytes were always 0: {set(range(8)) - told}"
+
+
+@cocotb.test()
 async def test_very_slow_signals(dut):
     """Down to 1400 symbols per second the length is right, though a run does not fit into 16 bits any more; below that nothing is claimed.
     The quiet clocks are left out, in the RTL and in the model alike."""

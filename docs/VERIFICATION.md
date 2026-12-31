@@ -19,7 +19,7 @@ and the RTL on purpose.
 | `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects, the bridge; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
-| `make mutate-rtl` | every operator of `src/`, changed | the RTL tests have to notice |
+| `make mutate-rtl` | every operator of `src/`, changed; signals of the other thread or lane; every wire between two modules, tied to 0 and to 1 | the RTL tests have to notice |
 
 `python3 -m pytest tests` covers the assembler, the model and the programs on the model.
 
@@ -181,6 +181,10 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
 * The 36 without a difference are listed in `EQUIVALENT`, each with its reason: 31 are reset values that are written before anybody can see them, two are the same number modulo its width, two are bits of the answer register that never reach a
   sampling edge, and one is a read of the program store whose result nobody looks at.
 * The limits, `>` for `>=` and the like, came later: 30 changes in all files, 27 noticed. The other three make no difference: the smaller of two equal numbers is either of them, a register gets the value that it has, and 11 + 4 and 14 + 1 are the 15 at which the score stops.
+* The wires between the modules came last. None of the changes above touches a connection such as `.clear`, because there is no operator in it. Now every port of every instance is tied to 0 and to 1 (496 changes), and what belongs to one thread or lane is taken from the other one
+  (163). Of the 163, 161 are noticed, and two make no difference: a flag is set, or cleared, whichever thread asks.
+  Of the 496, 490 were noticed at once and four make no difference: two resets of a time base that `clr` holds at 0 anyway, and the run bits, which the top level does not use. The other two were holes. `pairs` of the learner could read 0 for ever, because the tests looked at the learner and not at what a program gets from it;
+  `test_a_program_reads_the_whole_verdict` now judges the 8 bytes that a host receives. And with `uo` tied to 0 the test of the relay waited for ever, which is no verdict; it has a limit now.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
 **What it found.** An early run missed ten changes in the reset of the SPI receiver: the bit counter, "a byte is complete", "the command is over" and others could have come out of a reset with another value.
@@ -199,6 +203,14 @@ The programs, `make mutate`: 1,082 of 1,145 changes are noticed. The other 63, m
 
 It also found a scenario of the race that had gone blind: frames whose end should look like a sync header did not, because the high level that ends them had not been counted. Without `mov isr, 0` in `race.s` everything still passed.
 Now the scenario fails without it.
+
+## The parser and the demo
+
+`toolchain/do_parser.py` and `scripts/demo_cli.py` are what a reader tries first, so they were attacked like the RTL. The second reviewer (Gemini) named eight faults in them; six passed all tests of the parser, the race and the demo. Changing every operator and number of the parser found more. What could have been wrong unnoticed: most
+flags of a frame, the count of damaged frames, a frame with an impossible `LEN` or slot whose CRC fits, a capture that is cut between `AA` and `55` behind other bytes, the lowest bit of the time, and in the demo everything about a verdict but its rate, and lost bytes. There is a test for each now.
+
+* The demo judges a recorded race again and again, each time with one thing wrong in what the chip has said: a byte outside of the frames, a damaged frame, a loss, wrong data in one slot, a wrong rate or DO_ID in slot 7. It has to name just that. Unchanged, the same recording passes.
+* Of 131 changes of the parser 9 are left: the size of a read, how often the output is flushed, a default value, `frozen`, and a search that goes on two bytes behind an `AA 55` and not one, where no other `AA 55` can begin.
 
 ## What is not covered
 

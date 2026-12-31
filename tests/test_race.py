@@ -36,6 +36,55 @@ def test_a_frame_by_hand():
     assert f.to_bytes() == b"\xAA\x55" + body + bytes([crc8(body)])
 
 
+def test_every_flag_by_itself():
+    """docs/ISA.md, section 7, FLAGS: 0 first frame, 1 last one, 2 lane, 3 lost, 4 more than one object, 5 bad words, 7:6 mode.  Each value of the byte, and each name is there if and only if its bit is."""
+    names = {"won": 0, "lost_lead": 1, "lost": 3, "merged": 4, "errors": 5}
+    for flags in range(256):
+        (f,) = Parser().feed(frame(flags=flags))
+        told, text = f.as_dict(), str(f).split()
+        for name, bit in names.items():
+            want = bool(flags >> bit & 1)
+            assert (getattr(f, name), told.get(name, False), name in text) == (want, want, want), (flags, name)
+        assert f.lane == told["lane"] == flags >> 2 & 1
+        assert f.mode == told["mode"] == ("single", "clocked", "differential", "redundant")[flags >> 6]
+
+
+def test_the_limits_of_a_header_do_not_depend_on_the_crc():
+    """The chip never sends LEN above 16 or a slot above 7.  Such a frame is refused although its CRC fits, and as soon as its header is there; the values at the limits are taken."""
+    for good in frame(bytes(16), slot=7), frame(b"", slot=0):
+        p = Parser()
+        assert len(p.feed(good)) == 1 and not (p.damaged or p.skipped or p.buf)
+    for bad in frame(bytes(17)), frame(bytes(255)), frame(b"", slot=8), frame(b"", slot=255):
+        p = Parser()
+        assert p.feed(bad[:8]) == [] and p.damaged == 1 and p.skipped == 8, "it is not refused at once"
+        assert Parser().feed(bad) == [], "in one piece, with a CRC that fits"
+        assert p.feed(bad[8:]) == [] and [f.payload for f in p.feed(frame(b"ok"))] == [b"ok"]
+
+
+def test_what_is_thrown_away_is_counted():
+    p = Parser()
+    broken = bytearray(frame(b"abc"))
+    broken[-1] ^= 1
+    assert [f.payload for f in p.feed(b"\x01\x02" + bytes(broken) + frame(b"x") + bytes(broken) + frame(b"y"))] == [b"x", b"y"]
+    assert (p.damaged, p.skipped) == (2, 2 + 2 * len(broken))
+
+
+def test_a_piece_may_end_between_aa_and_55():
+    """Whatever is in front of the AA.  A serial port cuts the stream anywhere."""
+    for junk in b"", b"\x00", b"\x01\x02\x03", b"\xAA":
+        p = Parser()
+        data = junk + frame(b"ok")
+        assert p.feed(data[:len(junk) + 1]) == [] and [f.payload for f in p.feed(data[len(junk) + 1:])] == [b"ok"], junk
+        assert (p.skipped, p.damaged) == (len(junk), 0)
+
+
+def test_every_bit_of_the_time():
+    for ts in [0, 0xFFFF, *(1 << i for i in range(16))]:
+        p = Parser()
+        first, second = p.feed(frame(ts=0) + frame(ts=ts))
+        assert (first.ts, second.ts, second.time) == (0, ts, ts)
+
+
 def test_pieces_of_any_size():
     data = b"".join(frame(bytes(range(n)), ts=n) for n in range(17))
     for size in (1, 2, 3, 7, 1000):

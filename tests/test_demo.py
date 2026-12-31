@@ -1,4 +1,6 @@
 """scripts/demo_cli.py: it runs, what it says is what it has seen, and it notices when something is wrong."""
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -9,7 +11,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import demo_cli  # noqa: E402
-from do_parser import Parser  # noqa: E402
+from do_parser import LOST, DataObject, Parser  # noqa: E402
 
 
 def lines(capsys):
@@ -51,6 +53,103 @@ def test_a_wrong_verdict_is_an_error(monkeypatch, capsys):
     monkeypatch.setattr(demo_cli, "Talk", lambda *a, **kw: talk(*a, **{**kw, "error": -.05}))
     assert demo_cli.main(["learn"]) == 1
     assert "WRONG" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("byte, change", [(1, 0x01), (0, 0x01), (0, 0x04), (2, 0xFF)], ids=["not credible", "mode", "line code", "pins"])
+def test_each_part_of_a_verdict_counts(byte, change, monkeypatch, capsys):
+    """The rate is right, and one other thing is not."""
+    class Liar(demo_cli.Chip):
+        def until(self, what, limit):
+            there = super().until(what, limit)
+            self.from_chip[0][byte] ^= change
+            return there
+    monkeypatch.setattr(demo_cli, "Chip", Liar)
+    assert demo_cli.main(["learn", "--json"]) == 1
+    got = lines(capsys)
+    assert [x["ok"] for x in got] == [False] * 5 and all(abs(x["clocks"] / x["true_clocks"] - 1) < .01 for x in got[:4])
+
+
+def test_no_answer_is_an_error(monkeypatch, capsys):
+    monkeypatch.setattr(demo_cli.Chip, "until", lambda self, what, limit: False)
+    assert demo_cli.main(["learn", "--json"]) == 1
+    assert [x["ok"] for x in lines(capsys)] == [False] * 5
+
+
+# ------------------------------------------------------------------ the stream, once, and then again with something wrong in what the chip has said
+@pytest.fixture(scope="module")
+def replay():
+    """Runs the judgement of the demo on one recorded race: replay(bytes of uo6 -> other bytes, words of slot 7 -> other words) gives (exit code, its lines)."""
+    class Recorder(demo_cli.Chip):
+        def attach(self, talks):
+            self.begin = self.c
+            super().attach(talks)
+    chips, learned = [], []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(demo_cli, "Chip", lambda: chips.append(Recorder()) or chips[-1])
+        read_back = demo_cli.read_back
+        mp.setattr(demo_cli, "read_back", lambda chip, slot: learned.append(read_back(chip, slot)) or learned[-1])
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert demo_cli.main(["stream", "--json"]) == 0
+    (chip,), (words,) = chips, learned
+
+    class Recorded:
+        c, uo6 = chip.begin, chip.uo6
+
+        def load(self, *a):
+            pass
+        attach = step = load
+
+    def again(wire=lambda data: data, slot7=lambda words: words):
+        with pytest.MonkeyPatch.context() as mp:
+            decode = demo_cli.uart_decode
+            mp.setattr(demo_cli, "Chip", Recorded)
+            mp.setattr(demo_cli, "fill", lambda chip, rules: None)
+            mp.setattr(demo_cli, "read_back", lambda chip, slot: slot7(list(words)))
+            mp.setattr(demo_cli, "uart_decode", lambda *a: (list(wire(bytes(decode(*a)[0]))), None))
+            with contextlib.redirect_stdout(io.StringIO()) as text:
+                code = demo_cli.main(["stream", "--json"])
+        return code, [json.loads(line) for line in text.getvalue().splitlines()]
+    return again
+
+
+def wrong(said):
+    """What the demo has called wrong, without the line that sums it up."""
+    return [x.get("slot", x["kind"]) for x in said if x.get("ok") is False and x["kind"] != "result"]
+
+
+def test_the_replay_is_the_race(replay):
+    """The control for the tests behind it: unchanged, everything is right."""
+    code, said = replay()
+    assert code == 0 and wrong(said) == [] and sum(x["kind"] == "device" for x in said) == 4
+
+
+def test_bytes_that_belong_to_no_frame_are_an_error(replay):
+    code, said = replay(lambda data: b"\x00" + data)
+    assert code == 1 and wrong(said) == ["line"]
+
+
+def test_a_damaged_frame_is_an_error(replay):
+    code, said = replay(lambda data: data[:-1] + bytes([data[-1] ^ 1]))
+    assert code == 1 and "line" in wrong(said)
+
+
+def changed(data, slot, change):
+    """The frames of a slot behind the first one of each lead, changed, with a CRC that fits."""
+    return b"".join((change(f) if f.slot == slot and not f.won else f).to_bytes() for f in Parser().feed(data))
+
+
+@pytest.mark.parametrize("slot", (0, 1, 2, 7))
+def test_a_byte_that_is_lost_or_wrong_is_an_error(slot, replay):
+    code, said = replay(lambda data: changed(data, slot, lambda f: DataObject(f.do_id, f.slot, f.flags | LOST, f.ts, f.payload)))
+    assert code == 1 and wrong(said) == [slot]
+    code, said = replay(lambda data: changed(data, slot, lambda f: DataObject(f.do_id, f.slot, f.flags, f.ts, bytes(b ^ 0xFF for b in f.payload))))
+    assert code == 1 and wrong(said) == [slot]
+
+
+@pytest.mark.parametrize("change", (lambda w: [round(w[0] * 1.02), *w[1:]], lambda w: [w[0], w[1] ^ 0x100, *w[2:]]), ids=["rate", "DO_ID"])
+def test_a_wrong_slot_7_is_an_error(change, replay):
+    code, said = replay(slot7=change)
+    assert code == 1 and wrong(said) == ["learned"]
 
 
 def test_a_wrong_rule_is_an_error(monkeypatch, capsys):

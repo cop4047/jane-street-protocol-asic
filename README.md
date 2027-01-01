@@ -152,7 +152,7 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
 | Power in the typical corner while both threads run, with every edge of a simulation counted ([each program](docs/VERIFICATION.md#power)) | 15.7 to 17.0 mW, 13.7 of them for the clock alone |
 
-`python3 scripts/layout_report.py runs/wokwi/final/metrics.json` compares this table with a run. In GitHub Actions the job `netlist` does that for the layout made there, and runs the tests of `make gates` on its netlist; both results are annotations of the run. A second workflow, `.github/workflows/docs.yaml`, checks `info.yaml` and `docs/info.md` and builds the page of the datasheet from them.
+`python3 scripts/layout_report.py runs/wokwi/final/metrics.json` compares this table with a run. In GitHub Actions the job `netlist` does that for the layout made there, compares the places of the cells and the wires with `scripts/layout_hash.py`, and runs the tests of `make gates` on its netlist; the three results are annotations of the run. A second workflow, `.github/workflows/docs.yaml`, checks `info.yaml` and `docs/info.md` and builds the page of the datasheet from them.
 
 What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF
 the tools took every wire for half as heavy as it is: no violation before the detailed router, 4.7 ns too slow behind it. `scripts/wire_rc.py` measures them on a routed layout.

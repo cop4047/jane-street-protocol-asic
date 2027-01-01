@@ -194,7 +194,11 @@ wires with README.md. A failed test, or a failed check in the metrics, fails the
 
 In the first run with this job, [`f20088e`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53163350346), all 37 tests passed in a job of 4 minutes, all eight rows of the table that are compared were equal, and the netlist had the SHA-256
 `6d1e901b39d47fcb5e01df8991cd2b4c6a0d4dc4698f6619095e656df5c5e9df`. That is also the one of the layout on the PC, with every buffer and every filler cell that the layout tools have added. So the tests above, those with delays included, ran on the netlist
-that GitHub Actions makes. The delays and the power below come from the wires of the PC's layout. The places of the cells and the wires themselves were not compared, only their sums in the table.
+that GitHub Actions makes. The delays and the power below come from the wires of the PC's layout. In that run the places of the cells and the wires themselves were not compared, only their sums in the table.
+
+**The same netlist can be placed and wired in another way**, and then the delays and the power here would be those of another layout. So the job also runs `scripts/layout_hash.py` on the GDS and the extracted wires (SPEF) that would be submitted, and compares four SHA-256 with those of the PC's layout in `scripts/layout.sha256`:
+the library cells and macros, the places of all cells and vias, the wires, and the resistances and capacitances. Both files contain the time at which they were written, which is left out, as is the order of the shapes in a cell, which means nothing in GDS. A difference is reported in an annotation and is no error, for the same reason as above. Tried on the PC: extracted and written a second time from the same routed layout,
+the GDS had another SHA-256 of its own and the same four here. Of two earlier layouts of this chip, one differs in all four, and the other, whose only difference in the settings of the layout is a smaller margin for hold, in all but the library cells.
 
 Would that job notice a wrong netlist? Three were tried on a PC, each with one cell of the routed netlist changed. An XNOR in the place of an XOR failed all of the six tests that were run on it, an SRAM that is never written five of six. **An SRAM with the delay setting `A_DLY` at 0 passed all six.** IHP's model prints an error and calls `$stop`, which a simulation
 without a terminal survives. The same had been found in the RTL before, and was repaired only there. `tb/run.py` makes the model end the simulation now, and the netlist fails.

@@ -49,6 +49,14 @@ the byte it accompanies:
   in the same clock. Stopping a thread clears its error flags, so read them before.
 * The design loses its programs when it is deselected or loses power.
 
+### Replace a rule
+
+`examples/rules.s` writes the four words of a slot one after the other, and word 0 makes it a full one. If the host stops the load behind that, the slot has the new rate and the old pins, and the next race uses it. So for a slot that is not empty, send its nine bytes twice, the first time with 0 for `rule_d`: `python3 toolchain/rules.py --replace "slot=0 ..."`.
+Then from the first write on the slot is empty or has the whole new rule, wherever the load stops (proven: `whole`). If it has stopped, send all of it again.
+
+* **A stop does not empty the FIFO.** Bytes that `rules.s` has not taken would be the first ones of the next load, and everything behind them would be in the wrong place. Before a stop, wait until the FIFO to the thread is empty and a few clocks more; or let a program pull the rest, or reset the chip.
+* A program in thread 1 that writes rules itself loses a word if thread 0 writes one in the same clock, also into another slot, and is not told. Let only one thread write.
+
 ### Speed
 
 SCK and CS# are sampled with the core clock; there is no second clock domain. Tested in simulation, with an SCK that drifts through all phases of a 60 MHz clock:

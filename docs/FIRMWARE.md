@@ -54,7 +54,7 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | Bridge, `bridge.s` | it receives by the even slots only, within the limits of `race.s` | Thread 1 sends, so there is one receiver; it needs longer to find the right rules than two do |
 | | what comes before the rules of the device lead waits, as far as it fits into the 16 words. In the tests nothing of a UART was lost that begins after the chip, and up to 5 frames of 1 to 6 bytes of the others | Nothing crosses that could be wrong |
 | | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
-| | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole |
+| | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole. How far it may fall behind: docs/ISA.md, section 8 |
 | | out: UART up to clk / 5 = 12 Mbaud, clocked up to clk / 16 = 3.75 MHz, Manchester up to clk / 18 = 3.3 Mbit/s | The instructions between two words. **A clocked link or Manchester can come in faster than it can go out.** One clock per symbol less, and some symbols are a clock too long |
 | | nothing leaves by a slot whose *n* or *d* is 0 | It has no ticks. The host can name another slot at any time |
 | | a change of the slot counts from the next frame on; behind a UART from the next word on | A UART has no frames, so the rest of an object leaves by the new slot |

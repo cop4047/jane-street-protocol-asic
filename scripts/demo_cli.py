@@ -35,6 +35,7 @@ from emu_model import Emu  # noqa: E402
 from rules import CODES, MODES, ROLES, Rule  # noqa: E402
 
 LEARN_ARM, SLOT_LEARNED = 1, 7
+OLDEST = 340                                   # bits of uo6: so old is the time in a frame at most when it is fixed.  Proven: formal/age_props.sv
 BAUD = 6                                       # clocks per bit of uo6: 10 Mbaud.  The payload needs room for 9 bytes more in every frame
 ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}      # bytes of an object, with its CRC: with so many bits of uo6 from one byte to the next none is ever lost behind the first frame of a lead.  Proven: formal/enough_props.sv
 WORDS = ("rule_d", "rule_n", "rule_line", "rule_frame")
@@ -45,7 +46,7 @@ class Chip:
 
     def __init__(self):
         self.e, self.c = Emu(), 0
-        self.levels, self.events, self.uo6 = [1] * 4, deque(), []
+        self.levels, self.events, self.uo6, self.race_at = [1] * 4, deque(), [], 0
         self.to_chip, self.from_chip = [deque(), deque()], [[], []]
 
     def load(self, name, defines=None):
@@ -72,6 +73,7 @@ class Chip:
                 if byte is not None:
                     self.from_chip[t].append(byte)
             if self.e.race.on:
+                self.race_at = self.race_at or self.e.race.cycles      # the clock of uo6[0]
                 self.uo6.append(self.e.uo_out >> 6 & 1)
             self.e.step(0xF0 | sum(v << i for i, v in enumerate(self.levels)), 0xFF)
             self.c += 1
@@ -236,7 +238,7 @@ def stream(seed, out, capture=None):
     end = int(t) + 20_000
     chip.step(end - chip.c)
     at = chip.uo6.index(1)
-    data, _ = uart_decode(chip.uo6[at:], BAUD)
+    data, starts = uart_decode(chip.uo6[at:], BAUD)
     if capture:
         with open(capture, "wb") as f:
             f.write(bytes(data))
@@ -260,6 +262,16 @@ def stream(seed, out, capture=None):
     ok &= right
     out(f"Their times never go back: from {frames[0].time} to {frames[-1].time} us, the longest step {max(steps, default=0)} us" + ("" if right else f"    WRONG, the chip has run for {end // 60} us") if frames else "no frame    WRONG",
         kind="times", first=frames[0].time if frames else None, last=frames[-1].time if frames else None, longest=max(steps, default=0), ok=right)
+    # And how old is a time when it leaves?  A host with a clock of its own counts the overflows with it, if that has a limit
+    if frames and not parser.skipped and not parser.damaged:                        # else nobody knows which byte is where, and that is an error already
+        limit, place, ages = (OLDEST * BAUD + 4 + 1 + 59) // 60, 0, []
+        for f in frames:
+            fixed = chip.race_at + at + starts[place + 3]                            # SLOT begins
+            ages.append(fixed // 60 - f.ts & 0xFFFF)
+            place += len(f.to_bytes())
+        right = max(ages) <= limit
+        ok &= right
+        out(f"When SLOT begins, TS is {min(ages)} to {max(ages)} us old; never more than {limit} at this speed, that is proven" + ("" if right else "    WRONG"), kind="ages", oldest=max(ages), limit=limit, ok=right)
     payload = sum(len(f.payload) for f in frames)
     out(f"{len(frames)} frames, {len(data)} bytes on the line, {payload} of them payload; {sum(f.lost for f in frames)} frames say that bytes were lost\n",
         kind="totals", frames=len(frames), bytes=len(data), payload=payload, lost=sum(f.lost for f in frames))

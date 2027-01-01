@@ -2,6 +2,7 @@
 """Rules for the dictionary of the chip (docs/ISA.md, section 7), as four words of 16 bits.
 
     python3 toolchain/rules.py "slot=0 rate=115200 pins=data do=0x10" "slot=1 pins=clock,data,frame mode=clocked msb do=0x21"
+    python3 toolchain/rules.py --replace "slot=0 ..."        for a slot that is in use: wherever the load stops, the slot is empty or has the whole rule
 
 prints the words of each slot and the bytes for examples/rules.s.  Fields: slot, rate or clocks (per symbol), pins (ui0 first: data, clock, frame or -), mode,
 code, bits, sync, crc (crc5, crc8, crc15, crc16, with +ones and +inv), do, and msb, clkinv, datainv.
@@ -50,6 +51,11 @@ class Rule:
         if not 0 <= slot <= 7:
             raise ValueError("there are slots 0 to 7")
         return bytes([slot]) + b"".join(w.to_bytes(2, "little") for w in self.words())
+
+    def replacing(self, slot):
+        """The same rule twice, the first time without a rate.  Once alone, a load that stops behind the rate leaves the new rate with the old pins, and the slot counts as full (formal/whole_props.sv)."""
+        once = self.to_bytes(slot)
+        return once[:1] + bytes(2) + once[3:] + once
 
 
 def ratio(clocks, most=0xFFFF):
@@ -100,10 +106,11 @@ def main(argv):
     if not argv:
         print(__doc__)
         return 2
+    replace = "--replace" in argv
     try:
-        for text in argv:
+        for text in (a for a in argv if a != "--replace"):
             slot, rule = parse(text)
-            print(f"slot {slot}: " + " ".join(f"{w:04x}" for w in rule.words()) + "   bytes " + rule.to_bytes(slot).hex(" "))
+            print(f"slot {slot}: " + " ".join(f"{w:04x}" for w in rule.words()) + "   bytes " + (rule.replacing(slot) if replace else rule.to_bytes(slot)).hex(" "))
     except (ValueError, KeyError, ZeroDivisionError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

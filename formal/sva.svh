@@ -23,6 +23,12 @@
 `ifdef PACE_MOST                            // the same with those of thread_bridge_props.sv and `bridge`
 `define NO_REACH
 `endif
+`ifdef AGE_ALONE                            // `stream` has the covers of stream_props.sv; age_props.sv has its own
+`define NO_REACH
+`endif
+`ifdef LAG_SUM                              // and here
+`define NO_REACH
+`endif
 `ifdef NO_REACH
 `define REACH(NAME, B)
 `else

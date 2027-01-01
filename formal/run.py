@@ -52,6 +52,7 @@ PROOFS = {
     "stream_any": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=32, define="STREAM_ALONE"),      # the same proof; covers with any stimulus
     "receiver": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "receiver_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the same line, from its other end
     "order": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "order_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the times of its frames
+    "age": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "age_props.sv"], cover=92, define="STREAM_ALONE -D AGE_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # and how old they can be
     "told": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "told_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # its holes, as the host sees them
     "resync": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "resync_props.sv"], cover=60, define="STREAM_ALONE", search=False),      # a serial port that is not told when a race ends
     # when nothing is lost: bytes so many bits of uo6 apart, in objects of up to so many bytes
@@ -61,12 +62,14 @@ PROOFS = {
     "bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
     "taker": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "taker_props.sv"], cover=30, define="BRIDGE_ALONE", engine="smtbmc bitwuzla"),      # the same words, from the far end
     "pace": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=40, define="BRIDGE_ALONE -D PACE_MOST=15", engine="smtbmc bitwuzla"),      # how fast thread 1 has to be
+    "lag": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "lag_props.sv"], cover=40, define="BRIDGE_ALONE -D LAG_SUM=15", engine="smtbmc bitwuzla"),      # how far it may fall behind
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
     "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
                    engine="smtbmc bitwuzla"),      # Yices proves it, too, and needs eight times as long
     "agree": Proof("proto_core", CORE, ["any_program.sv", "agree_props.sv"], cover=24, define="IN_AGREE", engine="smtbmc bitwuzla"),      # what would be too much for `joint`, which proves what this one assumes
     "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8, engine="smtbmc bitwuzla"),
+    "whole": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # nobody sees half a rule
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["../tb/ihp/RM_IHPSG13_1P_core_behavioral.v", "../tb/ihp/RM_IHPSG13_1P_64x16_c2.v", "imem_props.sv"], cover=8, define="FUNCTIONAL -D SYNTHESIS"),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
@@ -77,6 +80,9 @@ PROOFS = {
     **{f"bridge_lazy{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r, "STALL": 3}) for r in (0, 1, 2)},
     # controls: these have to fail, and at this assertion
     "pace_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=30, define="BRIDGE_ALONE -D PACE_MOST=16 -D PACE_SIGNAL", fails="u_pace.p_room"),      # one byte more is too much
+    "lag_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "lag_props.sv"], cover=26, define="BRIDGE_ALONE -D LAG_SUM=16", fails="u_lag.l_room", engine="smtbmc bitwuzla"),
+    "whole_once": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_ONCE", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # the rule is written once, from word 0 on
+    "whole_lost": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_LOST", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # thread 0 writes into another slot in the same clock
     **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": reg, "STALL": stall}, fails=f"u_contract.{a}")
        for b, reg, stall, a in ((1, 0, 0, "a_host"), (2, 0, 0, "a_push"), (3, 0, 0, "a_held"), (4, 0, 0, "a_progress"), (5, 0, 0, "a_claim"), (6, 0, 0, "a_dst_data"),
                                 (7, 1, 0, "a_progress"), (8, 2, 3, "a_progress"), (9, 2, 0, "a_order"))},
@@ -443,6 +449,12 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a frame of the other lane pays the debt": ("told", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || miss || (lost[l] && !fix);"),
     "a frame that breaks off leaves the line low": ("resync", "do_stream.sv", "busy <= 1'b0;\n            sh   <= '1;", "busy <= 1'b0;"),
     "the last free word is not free while one leaves": ("bridge", "thread_bridge.sv", "wire         room  = !level[4];", "wire         room  = !level[4] && !(taken && (&level[3:0]));"),
+    "fifteen words fill the bridge": ("lag", "thread_bridge.sv", "wire         room  = !level[4];", "wire         room  = !level[4] && !(&level[3:0]);"),
+    "a slot counts as full as soon as any word is there": ("whole", "rule_dict.sv", "valid[s] = |mem[64*s +: 16];", "valid[s] = |mem[64*s +: 64];"),
+    "a word of 0 is not written": ("whole", "rule_dict.sv", "if (|we) mem", "if (|we && |w_d) mem"),
+    "the last word of a rule is that of slot 0": ("whole", "rule_dict.sv", "assign rule[l] = r;", "assign rule[l] = {mem[48 +: 16], r[47:0]};"),
+    "the time of an object is that of the first one since the win": ("age", "do_stream.sv", "(works[l] && (!want[l] || begins))) ts[l] <= now;", "(works[l] && !want[l])) ts[l] <= now;"),
+    "a frame begins only with a new microsecond": ("age", "do_stream.sv", "assign go   = on && !busy && (", "assign go   = on && !busy && (pre == 6'd0) && ("),
     "a CRC-15 lets an odd number of wrong bits pass": ("dict", "rule_dict.sv", "{16'h8408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in", "{16'h8408, 16'h4CC1, 16'h00E0, 16'h0014};      // as in"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }

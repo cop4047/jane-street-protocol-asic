@@ -712,6 +712,153 @@ def test_a_parser_that_gives_up_a_whole_frame_is_noticed():
     assert any(not_told(seed, names["Parser"])[1] for seed in range(6))
 
 
+def takeover(bit, before, behind):
+    """Lane 1 wins just when the frame of lane 0 with `before` bytes has been fixed, and `behind` more are still to come in its last one.  How old the time of lane 1 is when its own frame is fixed: (clocks, microseconds by its TS)."""
+    b = Bench({0: WEAK, 1: SURE}, bit=bit)
+    for _ in range(8):
+        b.word(0)
+    while not b.race.keeps[0]:                 # the first frame takes what there is
+        b()
+    while b.race.frame:
+        b()
+    for _ in range(before):
+        b.word(0)
+    for _ in range(3):
+        b.word(1)
+    while not b.race.keeps[0]:
+        b()
+    for _ in range(behind):
+        b.word(0)
+    b(push=(None, 7))
+    assert b.leader() == 0
+    b(None, GOOD)
+    while b.leader() == 0:
+        b()
+    won = b.race.cycles - 1                    # the clock in which it has won, and in which its time was taken
+    assert b.leader() == 1 and b.race.lane[0].drain and len(b.race.lane[0].valid) == before + behind
+    while not b.race.keeps[1]:
+        b()
+    return b.race.cycles - 1 - won, b.race.now - b.race.head["stamp"] & 0xFFFF
+
+
+@pytest.mark.parametrize("bit", [1, 20, 256])
+def test_how_old_a_time_can_be(bit):
+    """formal/age_props.sv: 340 bits of uo6 and 4 clocks at most, and a takeover comes as near to that as a few clocks."""
+    worst = 0
+    for before, behind in ((1, 0), (1, 13), (8, 8), (14, 2)):
+        clocks, micros = takeover(bit, before, behind)
+        assert clocks <= 340 * bit + 5 and micros <= (340 * bit + 5 + 59) // 60, (before, behind, clocks)
+        worst = max(worst, clocks)
+    assert worst >= 340 * bit - 3 * bit - 40, f"{worst} clocks: the limit is larger than it has to be, or this test does not go there"
+
+
+def talk_with_silences(seed, late):
+    """(true time, when its bytes arrive, frame): up to `late` microseconds later than the chip has sent them, by a clock that is 50 ppm wrong, with silences of up to a minute"""
+    rng, t, out = random.Random(f"silence-{seed}"), rng_start(seed), []
+    for _ in range(200):
+        t += rng.choice((rng.randrange(1, 3000), rng.randrange(60_000, 140_000), rng.randrange(60_000_000)))
+        out.append((t, 777 + round(t * 1.00005) + rng.randrange(2400) + rng.randrange(late + 1), frame(ts=t & 0xFFFF)))
+    return [x for i, x in enumerate(out) if i == 0 or x[1] >= out[i - 1][1]]
+
+
+def rng_start(seed):
+    return random.Random(f"start-{seed}").randrange(1 << 20)
+
+
+def wrong_times(talk, clock=True):
+    p, wrong, first = Parser(), 0, None
+    for t, arrives, data in talk:
+        for piece, when in ((data[:5], arrives - 20), (data[5:], arrives)):
+            for f in p.feed(piece, when if clock else None):
+                first = f.time - t if first is None else first
+                wrong += f.time - t != first
+    return wrong
+
+
+def test_a_host_with_a_clock_is_right_behind_any_silence():
+    assert [wrong_times(talk_with_silences(seed, 27_000)) for seed in range(5)] == [0] * 5
+    assert all(wrong_times(talk_with_silences(seed, 27_000), clock=False) for seed in range(5)), "no silence was long enough"
+    assert any(wrong_times(talk_with_silences(seed, 60_000)) for seed in range(5)), "bytes that are too late do not matter: then the limit says nothing"
+
+
+def test_the_parser_looks_at_the_clock_only_if_it_is_told_to(monkeypatch, capsys):
+    """Two frames with the same TS and 131 ms between them, 2 * 65,536 us."""
+    for args, times in (["--json", "--clock"], [5, 131077]), (["--json"], [5, 5]):
+        pieces, clock = iter((frame(ts=5), frame(ts=5), b"")), iter((1_000_000_000, 1_131_500_000))
+        monkeypatch.setattr(do_parser.time, "monotonic_ns", lambda clock=clock: next(clock))
+        monkeypatch.setattr(do_parser.sys, "stdin", type("In", (), {"buffer": type("Pipe", (io.BytesIO,), {"read1": lambda self, n, pieces=pieces: next(pieces)})()}))
+        assert do_parser.main(args) == 0
+        assert [json.loads(x)["us"] for x in capsys.readouterr().out.splitlines()] == times
+
+
+# ------------------------------------------------------------------ how far thread 1 may fall behind in the bridge
+def refused(most, lag, rng=None):
+    """Objects of `most` bytes without a pause, while the rules lead.  Thread 1 takes a word only when the next byte would find it owing more than `lag`; with `rng` at other times, too, and the objects are shorter.  Bytes without room."""
+    b = emu_model.Bridge()
+    owes = lost = came = 0
+    size = most
+    for _ in range(600):
+        race = dict.fromkeys(("good", "bad", "crc", "trip", "win", "over"), 0) | {"push": None, "lead": 1}
+        there, take = bool(b.visible), False
+        if came == size:
+            race["good"], came, size = 1, 0, rng.randrange(1, most + 1) if rng else most
+        elif not there or owes <= lag:
+            if not (rng and rng.random() < .3):
+                race["push"], came = 0x55, came + 1
+        else:
+            take = True
+        take = take or bool(rng and rng.random() < .1)
+        owes = (race["push"] is not None) if not there else max(owes + (race["push"] is not None) - take, 0)
+        full = b.level == b.DEPTH or b.cut
+        b.step(take, None, race)
+        lost += race["push"] is not None and bool(full)
+    return lost
+
+
+def test_how_far_thread_1_may_fall_behind(monkeypatch):
+    """formal/lag_props.sv: bytes of an object and words that it owes, 15 together.  One more, whichever it is, and a byte is lost."""
+    for most in range(1, 16):
+        for lag in range(16 - most):
+            assert not refused(most, lag) and not refused(most, lag, random.Random(f"lag-{most}-{lag}")), (most, lag)
+    assert all(refused(most, 16 - most) for most in range(1, 17))
+    monkeypatch.setattr(emu_model.Bridge, "level", property(lambda s: len(s.visible) + len(s.good) + len(s.new) + 1))
+    assert any(refused(most, 15 - most) for most in range(1, 16)), "a smaller bridge is not noticed"
+
+
+# ------------------------------------------------------------------ a rule that is half written
+def stopped_loads(data, slot, old):
+    """What is in the slot if the load of these bytes by examples/rules.s stops, for every clock in which it can."""
+    e, queue, seen = Emu(), list(data), []
+    with open(os.path.join(ROOT, "examples", "rules.s"), encoding="utf-8") as f:
+        e.load(0, asm.assemble(f.read()).words[0])
+    e.rules.slots[slot] = list(old)
+    e.start(0)
+    for _ in range(40 * len(data)):
+        if queue and e.host_push(0, queue[0]):
+            queue.pop(0)
+        e.step()
+        if list(e.rules.slots[slot]) not in seen:
+            seen.append(list(e.rules.slots[slot]))
+    return seen
+
+
+def test_a_rule_that_is_replaced_is_never_half_there():
+    """docs/HOST.md, "Replace a rule".  formal/whole_props.sv proves it for the RTL."""
+    old, new = Rule(20, ("data",), 1).words(), Rule(35, ("-", "clock", "data", "frame"), 0x42, "clocked", msb=True)
+    seen = stopped_loads(new.replacing(5), 5, old)
+    assert seen[0] == old and seen[-1] == new.words() and len(seen) == 6
+    assert all(s in (old, new.words()) or s[0] == 0 for s in seen)
+    once = stopped_loads(new.to_bytes(5), 5, old)
+    assert once[-1] == new.words() and any(s[0] and s not in (old, new.words()) for s in once), "written once it is never half there either: then nobody needs the other way"
+
+
+def test_the_command_line_for_a_rule_that_is_replaced(capsys):
+    text = "slot=3 clocks=300 pins=data do=0x10"
+    assert rules.main([text]) == rules.main(["--replace", text]) == 0
+    once, twice = (bytes.fromhex(x.split("bytes ")[1]) for x in capsys.readouterr().out.splitlines())
+    assert len(once) == 9 and once[1:3] != bytes(2) and twice == once[:1] + bytes(2) + once[3:] + once
+
+
 def test_every_race_is_asked_for_its_times(monkeypatch):
     """The same look at the clock is in Race.check of tb/board.py, so every scenario with a race has it, also on the RTL."""
     run_on_model(race_hot(0, 4000))

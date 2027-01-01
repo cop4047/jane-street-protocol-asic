@@ -84,6 +84,16 @@ def test_one_frame_byte_by_byte(tmp_path, capsys):
     assert totals == {"kind": "totals", "frames": len(frames), "bytes": len(wire), "payload": sum(len(f.payload) for f in frames), "lost": sum(f.lost for f in frames)}
 
 
+def test_the_age_of_the_times_has_a_limit(monkeypatch, capsys):
+    """340 bits of 6 clocks, and a few clocks: 35 us.  A demo that believed in less would call the chip wrong."""
+    assert demo_cli.main(["stream", "--json"]) == 0
+    (ages,) = (x for x in lines(capsys) if x["kind"] == "ages")
+    assert ages["limit"] == 35 and 3 <= ages["oldest"] <= 35
+    monkeypatch.setattr(demo_cli, "OLDEST", 20)
+    assert demo_cli.main(["stream", "--json"]) == 1
+    assert [x["ok"] for x in lines(capsys) if x["kind"] == "ages"] == [False]
+
+
 def test_a_frame_that_was_not_on_the_wire_is_an_error():
     frame, said = DataObject(0x11, 1, 0x15, 64, b"abc"), []
     for line in (b"\x00" + frame.to_bytes() + b"\x00", frame.to_bytes()[:-1] + b"\x00"):
@@ -147,7 +157,7 @@ def replay():
     (chip,), (words,) = chips, learned
 
     class Recorded:
-        c, uo6 = chip.begin, chip.uo6
+        c, uo6, race_at = chip.begin, chip.uo6, chip.race_at
 
         def load(self, *a):
             pass
@@ -159,7 +169,7 @@ def replay():
             mp.setattr(demo_cli, "Chip", Recorded)
             mp.setattr(demo_cli, "fill", lambda chip, rules: None)
             mp.setattr(demo_cli, "read_back", lambda chip, slot: slot7(list(words)))
-            mp.setattr(demo_cli, "uart_decode", lambda *a: (list(wire(bytes(decode(*a)[0]))), None))
+            mp.setattr(demo_cli, "uart_decode", lambda *a: (list(wire(bytes((got := decode(*a))[0]))), got[1]))
             with contextlib.redirect_stdout(io.StringIO()) as text:
                 code = demo_cli.main(["stream", "--json"])
         return code, [json.loads(line) for line in text.getvalue().splitlines()]
@@ -215,6 +225,12 @@ def test_a_time_that_goes_back_is_an_error(replay):
 def test_a_wrong_slot_7_is_an_error(change, replay):
     code, said = replay(slot7=change)
     assert code == 1 and wrong(said) == ["learned"]
+
+
+def test_a_time_that_is_too_old_is_an_error(replay):
+    """All of them by 40 us, so none goes back."""
+    code, said = replay(lambda data: b"".join(DataObject(f.do_id, f.slot, f.flags, f.ts - 40 & 0xFFFF, f.payload).to_bytes() for f in Parser().feed(data)))
+    assert code == 1 and wrong(said) == ["ages"]
 
 
 def test_a_wrong_rule_is_an_error(monkeypatch, capsys):

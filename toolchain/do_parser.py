@@ -5,6 +5,7 @@
 
     python3 toolchain/do_parser.py capture.bin          one line per frame
     python3 toolchain/do_parser.py --json < /dev/ttyACM0      8N1, 3 Mbaud unless a program has changed it
+    python3 toolchain/do_parser.py --clock < /dev/ttyACM0     the times are right also behind a silence of more than 65 ms
 
 Feed bytes in pieces of any size.  A damaged frame costs only itself: the search for the next AA 55 goes on behind its first byte, so a frame that began inside
 the damaged one is still found.
@@ -12,6 +13,7 @@ the damaged one is still found.
 import argparse
 import json
 import sys
+import time
 from dataclasses import dataclass
 
 SYNC = b"\xAA\x55"
@@ -37,7 +39,7 @@ class DataObject:
     flags: int
     ts: int                                    # microseconds, 16 bits
     payload: bytes
-    time: int = 0                              # the same without the overflow, if no more than 65 ms are between two frames
+    time: int = 0                              # the same without the overflow: behind a silence of more than 65 ms only if the parser is told when the bytes arrive
 
     won = property(lambda s: bool(s.flags & WON))
     lost_lead = property(lambda s: bool(s.flags & LOST_LEAD))
@@ -64,10 +66,12 @@ class Parser:
     def __init__(self):
         self.buf = bytearray()
         self.skipped = self.damaged = 0        # bytes that belong to no frame; frames with a wrong length or CRC
-        self.last = None
+        self.last = self.heard = None          # time of the last frame, and when it has arrived
 
-    def feed(self, data):
-        """The frames that are complete with these bytes."""
+    def feed(self, data, arrived=None):
+        """The frames that are complete with these bytes.  arrived: when the last of them came, in microseconds of any clock.  TS has 16 bits, so a silence of 65.5 ms or more cannot be seen in it, but a frame is never
+        older than 340 bits of uo6 when its TS is fixed and 560 at its end, 2.4 ms at the slowest baud rate (formal/age_props.sv).  So the clock of the host says how often TS has overflowed, if bytes never arrive
+        more than 30 ms late.  It may drift by as much between two frames: 100 ppm for five minutes."""
         self.buf += data
         out = []
         while True:
@@ -90,7 +94,10 @@ class Parser:
                 continue
             do_id, slot, flags, lo, hi, _ = self.buf[2:HEADER]
             ts = lo | hi << 8
-            self.last = ts if self.last is None else self.last + (ts - self.last & 0xFFFF)
+            step = 0 if self.last is None else ts - self.last & 0xFFFF
+            if None not in (arrived, self.heard):
+                step += max(round((arrived - self.heard - step) / 65536), 0) << 16
+            self.last, self.heard = ts if self.last is None else self.last + step, arrived
             out.append(DataObject(do_id, slot, flags, ts, bytes(self.buf[HEADER:size - 1]), self.last))
             del self.buf[:size]
 
@@ -103,12 +110,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="data objects from the diagnostic UART")
     ap.add_argument("source", nargs="?", default="-", help="file or device, - for stdin")
     ap.add_argument("--json", action="store_true", help="one JSON object per line")
+    ap.add_argument("--clock", action="store_true", help="the bytes come live: count the overflows of TS by the clock of this computer")
     args = ap.parse_args(argv)
     parser = Parser()
     f = sys.stdin.buffer if args.source == "-" else open(args.source, "rb", buffering=0)
     with f:
         while data := (f.read1(4096) if hasattr(f, "read1") else f.read(4096)):
-            for frame in parser.feed(data):
+            for frame in parser.feed(data, time.monotonic_ns() // 1000 if args.clock else None):
                 print(json.dumps(frame.as_dict()) if args.json else frame, flush=True)
     print(f"{parser.skipped} bytes outside of frames, {parser.damaged} damaged frames", file=sys.stderr)
     return 0

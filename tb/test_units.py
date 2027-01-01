@@ -1284,6 +1284,81 @@ async def test_thread_1_keeps_pace_with_thread_0(dut):
 
 
 @cocotb.test()
+async def test_how_far_thread_1_may_fall_behind(dut):
+    """formal/lag_props.sv on the chip: objects without a pause between them, and a thread 1 that stands still for a while, as if it sent a header, and then takes one word for each byte.  A byte is lost only if the bytes of an
+    object and the words that it owed when that byte came are more than 15 together, and both sides of this limit are visited."""
+    ls = await begin(dut)
+    await ls.load(0, asm.assemble(f"{CLOCKED_RULES}\nhalt").words[0])
+    await ls.clock(run=1)
+    while not ls.emu.th[0].halted:
+        await ls.clock()
+    edge = Counter()
+    for size in (1, 5, 8, 13):
+        for lag in (14 - size, 15 - size, 16 - size, 17 - size):
+            await ls.clock(run=0)
+            await ls.load(0, asm.assemble("sput race, RACE_ON | RACE_BRIDGE\nnop\n" + "sput do, 0x11\nsput race, RACE_GOOD\n" * 3 + f"mov per, 80\ntstart\nwait tick\nmov per, 8\nmov x, {size}\ntstart\n"
+                                          f"l: wait tick\nsput do, 0x22\ndjnz x, l\nsput race, RACE_GOOD\nmov x, {size}\njmp l").words[0])
+            await ls.load(1, asm.assemble(f"mov x, 3\na: sget y, bridge\nbbc y, 15, a\ndjnz x, a\nb: sget y, bridge\nbbc y, 15, b\nmov per, {8 * lag + 2}\ntstart\nwait tick\nmov per, 8\ntstart\n"
+                                          "l: sget y, bridge\nwait tick | jmp l").words[0])
+            await ls.clock(run=3)
+            owes, worst, calm = 0, 0, False
+            for _ in range(200 + 8 * (size + lag + 4 * size + 24)):
+                b = ls.emu.race.bridge
+                there, rp, wp, full = bool(b.visible), b.rp, b.wp, b.level == 16
+                await ls.clock()
+                b = ls.emu.race.bridge
+                lost = bool(b.cut)
+                came, gone = lost or b.wp != wp, b.rp != rp
+                calm = ls.emu.race.leads[0] and (calm or not there)
+                if not calm:
+                    continue
+                if came and there:
+                    worst = max(worst, owes)
+                assert not lost or (full and size + worst > 15), f"{size} bytes, {worst} words owed, and a byte had no room"
+                if lost:
+                    break
+                owes = int(came) if not there else max(owes + came - gone, 0)
+            edge[size + worst, lost] += 1
+    dut._log.info(f"{ls.compared} clocks compared, {sorted(edge.items())}")
+    assert edge[15, False] and any(total == 16 and lost for total, lost in edge), "the limit was not visited from both sides"
+
+
+@cocotb.test()
+async def test_a_load_that_stops_in_the_middle(dut):
+    """examples/rules.s replaces rules as docs/HOST.md says, the host stops it in any clock, and begins again with another rule.  The slot is always empty or whole, and the others stay as they are."""
+    rng, ls = random.Random(f"replace-{SHARD}"), await begin(dut)
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "examples", "rules.s"), encoding="utf-8") as f:
+        words, drain = asm.assemble(f.read()).words[0], asm.assemble("l: pull x\njmp l").words[0]
+    await ls.load(0, words)
+    seen, full = Counter(), [[0] * 4 for _ in range(8)]
+    for n in range(50):
+        slot, want = rng.randrange(8), [rng.randrange(1, 1 << 16)] + [rng.getrandbits(16) for _ in range(3)]
+        once = bytes([slot]) + b"".join(w.to_bytes(2, "little") for w in want)
+        queue, before = list(once[:1] + bytes(2) + once[3:] + once), full[slot]
+        assert ls.emu.tx[0].empty
+        await ls.clock(run=1)
+        for _ in range(rng.randrange(4, 120)):
+            free = bool(queue) and not ls.emu.tx[0].full
+            await ls.clock(push=queue.pop(0) if free else None)
+            now = list(ls.emu.rules.slots[slot])
+            assert now in (before, want) or not now[0], f"half a rule: {now}"
+        await ls.clock(run=0)
+        await ls.clock()
+        if not ls.emu.tx[0].empty:             # a stop does not empty the FIFO, and what it has not taken would be the beginning of the next load
+            await ls.load(0, drain)
+            await ls.clock(run=1)
+            while not ls.emu.tx[0].empty:
+                await ls.clock()
+            await ls.clock(run=0)
+            await ls.load(0, words)
+        full[slot] = list(ls.emu.rules.slots[slot])
+        seen["whole" if full[slot] == want else "empty" if not full[slot][0] else "old"] += 1
+        assert [list(s) for s in ls.emu.rules.slots] == full
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert seen["whole"] > 5 and seen["empty"] > 5, "it was never stopped in the middle"
+
+
+@cocotb.test()
 async def test_a_reset_in_the_middle_of_a_race(dut):
     """A reset during a frame leaves nothing behind: the dictionary is empty, the line is at rest."""
     rng = random.Random(f"race-reset-{SHARD}")

@@ -291,6 +291,11 @@ flags of a frame, the count of damaged frames, a frame with an impossible `LEN` 
 lanes that win, lose and wait for the line at any time over several races and the overflow, every scenario with a race compares the clock of the parser with that of the chip, and so does the demo. The controls send a new leader in front of a lane that has lost, make a last frame one microsecond too old, and give a slot that has won the time of its first object.
 Two of these checks were blind at first. The soak stood still as soon as an object had found no room, because its lanes then had nothing left to report. And the control of the proof passed with the wrong order, because it let one lane win in the clock in which the other one lost: then both have the same time, and there is no wrong order.
 
+**Behind a silence** the steps are not enough: TS looks the same 65.5 ms later. With `--clock` the parser asks the clock of the host how often it has overflowed. `test_a_host_with_a_clock_is_right_behind_any_silence` sends nearly 1,000 frames with silences of up to a minute, a clock that is 50 ppm wrong and bytes that are up to 27 ms late, and every time is right; without the clock, or with bytes 60 ms late, some are not.
+The demo looks at the age of every time that it gets, and has to refuse a recording whose times are all 40 µs too old.
+
+**Three limits, from both sides.** On the RTL, `test_how_far_thread_1_may_fall_behind` lets thread 1 stand still for a while: with 15 bytes and owed words together nothing is lost, with 16 a byte is. `test_a_load_that_stops_in_the_middle` stops `rules.s` in any clock and looks for half a rule. Both compare all registers with the model in every clock. The proofs for any size, rule and baud rate are `lag`, `whole` and `age`.
+
 ## AI-assisted verification, and what is new in the architecture
 
 **Who did what.** A person set the goals, owns the result and has to defend it. An AI coding agent (Claude) wrote most of the RTL, the model, the tests and the proofs from task descriptions. A second model from another vendor (Gemini, through the `agy`

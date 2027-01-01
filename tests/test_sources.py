@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -16,6 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tb"))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import board  # noqa: E402
+import layout_hash  # noqa: E402
 import layout_report  # noqa: E402
 import mutate_examples  # noqa: E402
 import mutation_test  # noqa: E402
@@ -170,6 +172,61 @@ def test_the_report_for_the_workflow(tmp_path, capsys):
     for key in layout_report.ZERO:                                      # a failed check is one
         result, line = report("--annotate", **{key: 3})
         assert result == 1 and line.startswith(f"::error title=Layout::FAILED: {key} is 3"), key
+
+
+def gds(time=1, cell_x=5, shape_x=7, inner_x=9, orient=0, label=b"clk", swap=False, units=1e-9, drop=0):
+    """A small GDS file: a library cell with one shape, and a top level with two cells, a shape and a label."""
+    def record(kind, dtype=0, data=b""):
+        return struct.pack(">HBB", 4 + len(data), kind, dtype) + data
+
+    def name(kind, text):
+        return record(kind, 6, text + b"\0" * (len(text) % 2))
+
+    def xy(x):
+        return record(0x10, 3, struct.pack(">2i", x, 0))
+    times = struct.pack(">12h", *[time] * 12)
+    shape = lambda x: record(0x08) + record(0x0D, 2, b"\0\x08") + record(0x0E, 2, b"\0\0") + xy(x) + record(0x11)        # noqa: E731
+    placed = lambda x: record(0x0A) + name(0x12, b"inv") + record(0x1A, 1, struct.pack(">H", orient)) + xy(x) + record(0x11)      # noqa: E731
+    text = record(0x0C) + record(0x0D, 2, b"\0\x08") + record(0x16, 2, b"\0\x19") + xy(0) + name(0x19, label) + record(0x11)
+    top = [placed(cell_x), placed(100), shape(shape_x), text]
+    cells = [record(5, 2, times) + name(6, b"inv") + shape(inner_x) + record(7), record(5, 2, times) + name(6, layout_hash.TOP.encode()) + b"".join(top[::-1] if swap else top) + record(7)]
+    data = record(0, 2, b"\2\x58") + record(1, 2, times) + name(2, b"lib%d" % time) + record(3, 5, struct.pack(">2d", 1e-3, units)) + b"".join(cells[::-1] if swap else cells) + record(4)
+    return data[:len(data) - drop]
+
+
+def spef(date="04:28:30 Friday", cap="0.037"):
+    return f'*SPEF "ieee 1481-1999"\n*DATE "{date}"\n*D_NET *46 {cap}\n*RES\n1 *46:1 *46:2 8.4\n*END\n'.encode()
+
+
+def test_the_fingerprint_of_a_layout(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(layout_hash, "REFERENCE", str(tmp_path / "layout.sha256"))
+
+    def differ(*option, wires=None, **change):
+        (tmp_path / "a.gds").write_bytes(gds(**change))
+        (tmp_path / "a.spef").write_bytes(wires or spef())
+        result = layout_hash.main([*option, str(tmp_path / "a.gds"), str(tmp_path / "a.spef")])
+        lines = capsys.readouterr().out.splitlines()
+        parts = [line.split(":")[0] for line in lines if line.endswith("<-- not the one in scripts/layout.sha256") and not line.startswith("::")]
+        assert result == (0 if option or not parts else f"{len(parts)} of 4 parts differ")
+        return parts, lines[-1]
+    assert differ("--write")[0] == []
+    assert differ()[0] == []
+    assert differ(time=2, swap=True, wires=spef(date="05:00:00 Saturday"))[0] == []                 # another time and another order are the same layout
+    for change, parts in (({"cell_x": 6}, ["places"]), ({"orient": 0x8000}, ["places"]), ({"shape_x": 8}, ["wires"]), ({"label": b"clq"}, ["wires"]), ({"inner_x": 8}, ["cells"]),
+                          ({"wires": spef(cap="0.038")}, ["rc"]), ({"units": 2e-9}, ["cells", "places", "wires"])):
+        assert differ(**change)[0] == parts, change
+    assert differ("--annotate")[1].startswith("::notice title=Places and wires::the same layout as in scripts/layout.sha256%0Acells: 1 with sha256 ")
+    assert differ("--annotate", cell_x=6)[1].startswith("::notice title=Places and wires::another layout than in scripts/layout.sha256: places%0A")
+    for broken in {"drop": 4}, {"drop": 3}, {"drop": 40}:                                           # half a file is an error, not another layout
+        with pytest.raises(ValueError):
+            differ("--annotate", **broken)
+    with pytest.raises(ValueError):
+        differ("--annotate", wires=b"*D_NET *46 0.037\n")
+
+
+def test_the_layout_to_compare_with():
+    known = layout_hash.reference()
+    assert tuple(known) == layout_hash.PARTS and all(re.fullmatch("[0-9a-f]{64}", sha) for sha in known.values()) and len(set(known.values())) == 4
 
 
 def test_the_power_in_the_readme_is_that_of_the_table():

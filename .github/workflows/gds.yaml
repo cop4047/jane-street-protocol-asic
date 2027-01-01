@@ -56,6 +56,10 @@ jobs:
       - name: Compare the layout with README.md
         run: python3 scripts/layout_report.py --annotate build/submission/tt_submission/stats/metrics.csv
 
+      # The same netlist can be placed and wired in another way: the delays and the power in the documents are those of the layout in scripts/layout.sha256.
+      - name: Compare the places and the wires
+        run: python3 scripts/layout_hash.py --annotate build/submission/tt_submission/tt_um_cop4047_proto_emu.gds build/submission/tt_submission/tt_um_cop4047_proto_emu.nom.spef
+
       - name: Simulate the netlist
         shell: bash
         run: |

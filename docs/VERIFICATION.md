@@ -242,7 +242,9 @@ No simulation could have shown the last four rows.
 ## What is not covered
 
 * **No simulation has real delays.** The gate-level tests ran on the netlist behind synthesis and on that of the routed layout, with clock tree, buffers and antenna cells. Both times with unit delays: they show that the tools have kept the function. That it is fast enough says static timing analysis with extracted wires, in the three corners of the PDK and with a derate of 5 %, not a simulation and not a measurement.
-* **18 edges at the SRAM inputs are slower than the timing tables of the macro go**, in the slow corner: up to 0.82 ns, where the tables end at 0.60. LibreLane warns and goes on. The analysis extrapolates the setup time there, and the pin with the least time has 0.70 ns left.
+* **18 edges at the SRAM inputs are slower than the timing tables of the macro go**, in the slow corner: up to 0.82 ns, where the tables end at 0.60. In the typical corner it is 2 of them, `A_ADDR[4]` of both macros of thread 1, with 0.53 ns where the tables end at 0.48, and in the fast one none. LibreLane warns and goes on. The analysis extrapolates the setup time there, and the macro with the least time has 0.70 ns left in the slow corner.
+* **34 outputs drive more inputs than the cell library recommends**, 9 to 23 instead of 8. LibreLane reports it and goes on. It is a rule of thumb for what these outputs have to charge, and that is checked by itself: no output has too much
+  capacitance, and the only edges that are too slow are those at the SRAMs above. The delay of these nets is in the timing analysis.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
 * **Not everything is proven.** `make formal` covers every file of `src/`, for any program and any number of clocks, but of the learner it proves that its numbers are usable, not that they are right, and of the race that it keeps its rules, not that these find the right slot. Which properties there are, and what reviews found missing in them:
   ARCHITECTURE_WHITEPAPER.md, section 4.

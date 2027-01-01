@@ -38,7 +38,7 @@ program, in a device or in that document.
 * Half of the boards run two programs that have nothing to do with each other, one in each thread, for example an SPI controller and an I2C target. Each device then also proves that
   the other thread does not move a single edge of its bus.
 * Pins that belong to no program get random levels and must never be driven.
-* A seed says everything: `python3 fuzz.py 1 1145` repeats board 1145. On the model 1,500 boards take a minute or two, so the wide search happens there, and `make random` plays a part
+* A seed says everything: `python3 tb/fuzz.py 1 1145` repeats board 1145. On the model 1,500 boards take a minute or two, so the wide search happens there, and `make random` plays a part
   of the boards on the RTL in lockstep.
 
 The control: with one random instruction of a board replaced by a `nop`, 100 of 150 single boards fail (`tests/test_fuzz.py` repeats this with 24). The others mostly have an instruction that this
@@ -150,7 +150,7 @@ a race that ends while an object without room is on its way, after which the bri
 
 A fourth round looked at `bridge.s` alone, and what it said about speed was right: the README had given the limits of the receiver for the side that sends as well. Between two words the program needs up to 9 clocks, so a clocked link goes out at 3.75 MHz and not at 5, and Manchester at 3.3 Mbit/s and not at 6. No test had been near these limits. A sweep on the model found them, and three scenarios are exactly there now, with a listener that allows a symbol no deviation at all. With one clock less per symbol all three fail.
 
-**The proofs had to follow.** They came from a branch without the bridge. After the merge six of them failed: the version number of the chip, the new registers, the lane that only sends, and the pins that go by role were all unknown to them. All of that is in the properties now, `thread_bridge` has a proof of its own, and 33 faults with a name check that they notice (`formal/run.py --faults`). The second reviewer was asked for changes that every proof would let pass, and named none. It found two sentences in docs/ISA.md, section 8, that promised more than the RTL does: bit 14 can be set although nothing was lost, and the last clock of a race takes no `RACE_SLOT`.
+**The proofs had to follow.** They came from a branch without the bridge. After the merge six of them failed: the version number of the chip, the new registers, the lane that only sends, and the pins that go by role were all unknown to them. All of that is in the properties now, `thread_bridge` has a proof of its own, and 33 more faults with a name check that they notice (`formal/run.py --faults`). The second reviewer was asked for changes that every proof would let pass, and named none. It found two sentences in docs/ISA.md, section 8, that promised more than the RTL does: bit 14 can be set although nothing was lost, and the last clock of a race takes no `RACE_SLOT`.
 
 ## Random host traffic
 

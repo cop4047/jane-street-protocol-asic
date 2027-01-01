@@ -2,14 +2,20 @@
 
 Tiny Tapeout reads info.yaml, LibreLane src/config.json, the simulator tb/Makefile.  A file that one of them does not know is a chip that was never tested, or never built.
 """
+import importlib.util
 import json
 import os
 import re
 import subprocess
+import sys
 
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tb"))
+import board  # noqa: E402
+import mutate_examples  # noqa: E402
+import mutation_test  # noqa: E402
 
 
 def read(*path):
@@ -129,3 +135,46 @@ def test_the_prices_in_the_documents_are_those_of_the_area_table():
 
 def test_systemverilog_is_read_by_slang():
     assert config()["USE_SLANG"] is True
+
+
+def test_the_programs_have_the_lengths_of_the_table():
+    # docs/FIRMWARE.md: "11 + 12" for both threads, "25 (CPHA 0), 21 (CPHA 1)", "63, the same for both"
+    rows = dict(re.findall(r"^\| `(\w+\.s)` \| [^|]+ \| ([^|]+) \|", read("docs", "FIRMWARE.md"), re.M))
+    assert sorted(rows) == sorted(os.listdir(os.path.join(ROOT, "examples")))
+
+    def lengths(name, **defines):
+        return [n for n in (sum(w != board.ILLEGAL for w in words) for words in board.words_of(name, defines)) if n]
+    shortest, longest = 64, 0
+    for name, said in rows.items():
+        there = lengths(name)
+        if name == "spi_target.s":
+            assert said == f"{there[0]} (CPHA 0), {lengths(name, CPHA=1)[0]} (CPHA 1)"
+        elif "the same for both" in said:
+            assert there == [int(said.split(",")[0])] * 2, name
+        else:
+            assert there == [int(n) for n in said.split(" + ")], name
+        shortest, longest = min(shortest, *there), max(longest, *there)
+    for path in ("README.md", "docs/info.md"):
+        assert f"program of {shortest} to {longest} instructions" in read(*path.split("/")), path
+
+
+def test_the_counts_of_the_tests_are_those_of_the_test_programs():
+    # Counts only: that so many pass is known by running them.  Whoever adds a scenario, a fault or an exception has to run them, and then these documents change, too.
+    def number(path, pattern):
+        found = {int(n.replace(",", "")) for n in re.findall(pattern, read(*path.split("/")))}
+        assert len(found) == 1, (path, pattern, found)
+        return found.pop()
+    scenarios = len(board.test_names())
+    assert number("README.md", r"in lockstep \| \d+ of (\d+) pass") == scenarios
+    assert number("docs/VERIFICATION.md", r"on `proto_core`, (\d+) scenarios") == scenarios
+
+    changes = sum(1 for f in mutation_test.TESTS for _ in mutation_test.mutants(f))
+    other = number("docs/VERIFICATION.md", r"does not compile is counted by itself \((\d+) more")
+    assert number("docs/VERIFICATION.md", r"\| Sum \| ([\d,]+) \|") == number("README.md", r"tests notice \| [\d,]+ of ([\d,]+) \|") == changes - other
+    assert number("docs/VERIFICATION.md", r"The (\d+) without a difference") == number("README.md", r"written reason \| (\d+) of") == len(mutation_test.EQUIVALENT)
+    assert number("docs/VERIFICATION.md", r"The other (\d+), mostly constants") == len(mutate_examples.EQUIVALENT)
+
+    spec = importlib.util.spec_from_file_location("formal_run", os.path.join(ROOT, "formal", "run.py"))      # tb/ has a run.py, too
+    formal_run = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(formal_run)
+    assert number("docs/ARCHITECTURE_WHITEPAPER.md", r"(?:There are|#) (\d+)(?:, of which| known mistakes)") == len(formal_run.FAULTS)

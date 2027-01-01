@@ -15,29 +15,8 @@ link_design $top
 read_sdc $::env(LAYOUT)/sdc/$top.sdc
 read_spef $::env(LAYOUT)/spef/nom/$top.nom.spef
 
-set_power_activity -input -activity 0
-if { [info exists ::env(RECORD)] } {
-    set name [file rootname [file tail $::env(RECORD)]]
-    set f [open $::env(RECORD)]
-    set ns [gets $f]
-    while { [gets $f line] >= 0 } { dict set record [lindex [split $line] 0] [lrange [split $line] 1 2] }
-    close $f
-    set clocks [expr { [lindex [dict get $record clk] 0] / 2 }]
-    foreach net [get_nets *] {
-        set driver [get_pins -quiet -of_objects $net -filter direction==output]
-        lassign [dict get $record [get_name $net]] n share             ;# an error if the record does not have this net: it is from another layout
-        set activity [list -density [expr { $n / $ns }] -duty $share]
-        if { [llength $driver] == 1 } {
-            set_power_activity -pins $driver {*}$activity
-        } elseif { [get_name $net] ne "clk" } {
-            set_power_activity -input_ports [get_ports [get_name $net]] {*}$activity
-        }
-    }
-} else {
-    set name "only the clock"
-    set clocks "-"
-    set_power_activity -global -activity 0                              ;# this one overrides all others
-}
+source [file join [file dirname [info script]] record.tcl]
+lassign [use_record] name clocks
 with_output_to_variable report { report_power -digits 6 }
 set row "| $name | $clocks |"
 foreach group { Sequential Combinational Clock Macro Total } {

@@ -13,6 +13,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import demo_cli  # noqa: E402
 from do_parser import LOST, DataObject, Parser  # noqa: E402
+from rules import Rule  # noqa: E402
 
 
 def lines(capsys):
@@ -46,6 +47,20 @@ def test_the_stream(tmp_path, capsys):
     assert [x["slot"] for x in got if x["kind"] == "device"] == [1, 0, 2, 7]
     told = {x["slot"]: x["bytes"] for x in got if x["kind"] == "false lead"}
     assert told == {s: sum(len(f.payload) for f in frames if f.slot == s) for s in {f.slot for f in frames} - {0, 1, 2, 7}}, "a wrong lead is not told"
+
+
+def test_how_much_room_a_device_leaves():
+    """By hand, with 6 clocks for a bit of uo6.  And the numbers of the proof are those of formal/run.py."""
+    data = ("data", "-", "-", "-")
+    assert demo_cli.BAUD == 6
+    assert demo_cli.room(Rule(30, data), 1) == (49, 26)                                             # 300 clocks
+    assert demo_cli.room(Rule(30, data, bits=7), 1) == (44, 26)                                     # 270
+    assert demo_cli.room(Rule(10, ("data", "clock", "frame", "-"), mode="clocked"), 4) == (25, 26)      # 160
+    assert demo_cli.room(Rule(10, data, code="manchester", sync=0xD5, crc="crc16+ones+inv"), 6) == (25, 26)
+    assert demo_cli.room(Rule(10, data, code="manchester", sync=0xD5, crc="crc16+ones+inv"), 7) == (25, 29)      # 9 bytes with its CRC
+    assert demo_cli.room(Rule(10, data, code="manchester", sync=0x3A, crc="crc8"), 7) == (25, 26)
+    with open(os.path.join(ROOT, "formal", "run.py"), encoding="utf-8") as f:
+        assert f"ENOUGH = {demo_cli.ENOUGH}" in f.read()
 
 
 @pytest.mark.parametrize("seed, slot", [(104, 3), (105, 1)], ids=["of a rule without a device", "of a rule whose device has gone"])

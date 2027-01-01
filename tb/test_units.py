@@ -12,7 +12,9 @@ import cocotb
 
 from lockstep import Lockstep
 import asm
-from emu_model import CRCS, HUNT, Learner
+from board import uart_decode
+from do_parser import Parser
+from emu_model import CRCS, HUNT, Emu, Learner
 from signals import KINDS, Board, leap, slow_line
 
 SHARD = int(os.environ.get("SHARD", "0"))
@@ -1186,6 +1188,96 @@ async def test_bridge_corners(dut):
     missing = [k for k in ("the race ends with an object without room", "silence, with an object without room", "a win", "an object without room begins with the win", "words from before a race without a bridge",
                            "thread 0 reads the level during a race", "thread 1 begins") if not seen[k]]
     assert not missing, f"not exercised: {missing}"
+
+
+CLOCKED_RULES = "\n".join(f"sput race, RACE_SLOT | {s} << 8\nsput rule_d, 300\nsput rule_n, 1\nsput rule_line, 0x8102\nsput rule_frame, 0" for s in range(2))
+
+
+def side_by_side(most, apart, fails):
+    """Lane 1 leads until it has waited `fails` clocks.  Lane 0 has a byte every `apart` clocks, without end, in objects of `most` bytes."""
+    good = "sput do, 0x11\nsput race, RACE_GOOD\n" * 4
+    return (f"sput race, RACE_ON\n" + "nop\n" * 10 + f"{good}mov per, {apart}\nmov x, {most}\ntstart\nl: wait tick\nsput do, y\nadd y, y, 1\ndjnz x, l\nsput race, RACE_GOOD\nmov x, {most}\njmp l",
+            f"sput race, RACE_ON\n{good}mov per, {fails}\ntstart\nwait tick\nsput race, RACE_BAD\nh: jmp h")
+
+
+def told_too_late(line):
+    """Whether a frame of slot 0 behind the first one of its lead says that bytes were lost; the line has one clock per bit."""
+    frames = [f for f in Parser().feed(bytes(uart_decode(line[line.index(1):], 1)[0])) if f.slot == 0]
+    assert len(frames) > 3 and frames[0].won and not any(f.won or f.lost_lead for f in frames[1:])
+    return any(f.lost for f in frames[1:])
+
+
+def on_the_model(programs, clocks):
+    """uo6 in every clock of a race that begins with these programs, without the RTL."""
+    e = Emu()
+    e.load(0, asm.assemble(f"sput baud, 0\n{CLOCKED_RULES}\nhalt").words[0])
+    e.start(0)
+    while not e.th[0].halted:
+        e.step()
+    e.stop(0)
+    e.step()
+    for t in range(2):
+        e.load(t, asm.assemble(programs[t]).words[0])
+    for t in range(2):
+        e.start(t)
+    line = []
+    for _ in range(clocks):
+        e.step()
+        line += [e.uo_out >> 6 & 1] if e.race.on else []
+    return line
+
+
+@cocotb.test()
+async def test_how_close_bytes_may_come(dut):
+    """The numbers of docs/FIRMWARE.md, "How fast `uo6` has to be", by programs: nothing is lost behind the first frame of a lead if bytes keep this distance, whenever the lead begins, and one bit less loses a byte.
+    The moment that hurts is looked for on the model, and then the RTL goes there."""
+    ls = await begin(dut)
+    for most, apart, close in ((1, 26, 25), (8, 26, 25), (13, 103, None)):
+        first = 16 * apart
+        moments = range(first, first + most * apart, 1 if most == 1 else 7)
+        hurts = [k for k in moments if close and told_too_late(on_the_model(side_by_side(most, close, k), k + 40 * close))][:1]
+        assert hurts or not close, f"{most} bytes, {close} bits apart: nothing was lost"
+        for distance, when in [(close, k) for k in hurts] + [(apart, k) for k in hurts + random.Random(f"close-{most}-{SHARD}").sample(moments, 3)]:
+            await ls.clock(run=0)
+            await ls.load(0, asm.assemble(f"sput baud, 0\n{CLOCKED_RULES}\nhalt").words[0])
+            await ls.clock(run=1)
+            while not ls.emu.th[0].halted:
+                await ls.clock()
+            await ls.clock(run=0)
+            for t, src in enumerate(side_by_side(most, distance, when)):
+                await ls.load(t, asm.assemble(src).words[0])
+            await ls.clock(run=3)
+            line = []
+            for _ in range(when + max(40, 5 * most) * distance):
+                await ls.clock()
+                line += [ls.emu.uo_out >> 6 & 1] if ls.emu.race.on else []
+            assert told_too_late(line) == (distance == close), (most, distance, when)
+    dut._log.info(f"{ls.compared} clocks compared")
+
+
+@cocotb.test()
+async def test_thread_1_keeps_pace_with_thread_0(dut):
+    """formal/pace_props.sv on the chip: objects without a pause between them, and a thread 1 that takes one word between any two bytes.  Up to 15 bytes nothing is missing; of 16 bytes something is, unless it takes a word just between two objects."""
+    ls = await begin(dut)
+    await ls.load(0, asm.assemble(f"{CLOCKED_RULES}\nhalt").words[0])
+    await ls.clock(run=1)
+    while not ls.emu.th[0].halted:
+        await ls.clock()
+    missing = {}
+    for size in (1, 2, 14, 15, 16):
+        for phase in range(8):
+            await ls.clock(run=0)
+            await ls.load(0, asm.assemble("sput race, RACE_ON | RACE_BRIDGE\nnop\n" + "sput do, 0x11\nsput race, RACE_GOOD\n" * 3 + f"mov per, 40\ntstart\nwait tick\nmov per, 8\nmov x, {size}\ntstart\n"
+                                          f"l: wait tick\nsput do, 0x22\ndjnz x, l\nsput race, RACE_GOOD\nmov x, {size}\njmp l").words[0])
+            await ls.load(1, asm.assemble("nop\n" * (phase + 1) + "mov per, 8\ntstart\nl: wait tick\nsget y, bridge\nor z, z, y\nbbc y, 8, l\nadd x, x, 1\njmp l").words[0])
+            await ls.clock(run=3)
+            for _ in range(150 + 8 * max(8, 5 * size)):
+                await ls.clock()
+            assert ls.emu.race.leads[0] and ls.emu.th[1].x >= 5, "the objects do not arrive"
+            missing[size, phase] = ls.emu.th[1].z >> 14 & 1
+    dut._log.info(f"{ls.compared} clocks compared, {missing}")
+    assert not any(v for (size, _), v in missing.items() if size < 16)
+    assert any(v for (size, _), v in missing.items() if size == 16), "an object of 16 bytes fills the bridge, and nothing was lost"
 
 
 @cocotb.test()

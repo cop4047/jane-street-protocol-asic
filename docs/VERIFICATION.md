@@ -104,6 +104,9 @@ data has to be admitted by flag 3. Some also limit how many words may be lost be
 * `test_a_reset_in_the_middle_of_a_race` does what its name says. Dictionary, race and frames have their own reset values.
 * 4 % of the random boards are races. A sweep over 60 long ones on the model gave the numbers in docs/FIRMWARE.md: how many words are lost after a change, and how many come out wrong.
 
+* `test_how_close_bytes_may_come` goes to the limit at which the data objects begin to lose bytes: 26 bits of `uo6` from one byte to the next, for objects of up to 8 bytes, and 103 for 13. At that distance only the first frame of a lead may say that something was lost, whenever the lead begins. With 25 bits a later one has to say it, or the test does not go where it hurts; the moment is looked for on the model first.
+  `tests/test_race.py` does the same for all six sizes in the table of docs/FIRMWARE.md, also with random sizes and pauses, and with a model whose ring pushes out its oldest byte at 13 instead of 14, which has to be noticed.
+
 **What the soak has found**, by comparing the RTL with the model:
 
 * A lane without a sign of life for more than 63 edges could still win on the score that it had from before, and lost the lead again at once.
@@ -133,6 +136,7 @@ Manchester with another CRC to a differential UART in the middle of it. Other sc
 * `test_bridge_soak` lets thread 0 say anything about anything and steers to 20 events: no room, a good object with a lost byte, a win with words that wait, other rules while words wait, and so on.
 * `test_bridge_between_two_programs` checks without the model that every hole is announced by the word behind it.
 * `test_bridge_corners` has what the second reviewer asked for, below.
+* `test_thread_1_keeps_pace_with_thread_0` sends objects of 1, 2, 14, 15 and 16 bytes without a pause, and thread 1 takes a word as often as one comes, in each of eight phases. Up to 15 bytes none is missing, and with 16 one is in some phases.
 * CAN has a node that sends, arbitrates, acknowledges and resynchronises; JTAG a TAP and a controller written from the state diagram of the standard; PS/2 a keyboard that stops after any bit, with the clock high or low; the
   relay two neighbours that check the time in a frame against its arrival. They are on the random boards, too.
 

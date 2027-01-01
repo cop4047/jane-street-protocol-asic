@@ -36,6 +36,7 @@ from rules import CODES, MODES, ROLES, Rule  # noqa: E402
 
 LEARN_ARM, SLOT_LEARNED = 1, 7
 BAUD = 6                                       # clocks per bit of uo6: 10 Mbaud.  The payload needs room for 9 bytes more in every frame
+ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}      # bytes of an object, with its CRC: with so many bits of uo6 from one byte to the next none is ever lost behind the first frame of a lead.  Proven: formal/enough_props.sv
 WORDS = ("rule_d", "rule_n", "rule_line", "rule_frame")
 
 
@@ -187,6 +188,14 @@ def show_rules(seed, out):
 
 
 # ================================================================== 3. the race and the data objects
+def room(rule, size):
+    """(bits of uo6 from one byte of this device to the next, at least; how many are always enough for its objects of `size` bytes)"""
+    symbols = (1 if rule.mode == "clocked" or rule.code == "manchester" else 0) + 1          # half a clock period, or half a bit, is one symbol
+    clocks = (rule.bits * symbols if symbols == 2 else rule.bits + 2) * float(rule.clocks)   # a UART has a start and a stop bit
+    whole = size + {"crc8": 1, "crc1": 2}.get((rule.crc or "")[:4], 0)
+    return int(clocks / BAUD) - 1, next(n for most, n in ENOUGH.items() if whole <= most)    # one bit less, 6 clocks: the edges have jitter, and the program sees them a clock earlier or later
+
+
 def tail(got, sent):
     """(how many of the last bytes that were sent have come without a hole, how many others came behind them).  Behind the end a slot can still make a few words of what the next device sends."""
     for n in range(len(sent), 5, -1):          # fewer than six could be chance
@@ -254,7 +263,7 @@ def stream(seed, out, capture=None):
     payload = sum(len(f.payload) for f in frames)
     out(f"{len(frames)} frames, {len(data)} bytes on the line, {payload} of them payload; {sum(f.lost for f in frames)} frames say that bytes were lost\n",
         kind="totals", frames=len(frames), bytes=len(data), payload=payload, lost=sum(f.lost for f in frames))
-    for (slot, rule, _, _), talk in zip(plan, talks):
+    for (slot, rule, _, size), talk in zip(plan, talks):
         sent = bytes(b for o in talk.objects for b in o)
         leads, now = [], None
         for f in frames:
@@ -268,9 +277,11 @@ def stream(seed, out, capture=None):
         n, behind = tail(best[1], sent) if best else (0, 0)
         right = n >= len(sent) / 4 and not any(f.lost for f in best[2] if not f.won)
         ok &= right
+        apart, enough = room(rule, size)
         what = f"{'unknown ' if slot == SLOT_LEARNED else ''}{'clocked link' if rule.mode == 'clocked' else 'Manchester' if rule.code == 'manchester' else 'UART'}, {rate_text(rule)}"
-        out(f"{what:32} slot {slot} leads: the last {n} of {len(sent)} bytes are right, {len(sent) - n} went by while it searched{f', and {behind} came behind the end, made of the next device' if behind else ''}{'' if right else '    WRONG'}",
-            kind="device", slot=slot, sent=len(sent), right=n, behind=behind, ok=right)
+        out(f"{what:32} slot {slot} leads: the last {n} of {len(sent)} bytes are right, {len(sent) - n} went by while it searched{f', and {behind} came behind the end, made of the next device' if behind else ''}{'' if right else '    WRONG'}\n"
+            f"{'':32} a byte every {apart} bits of uo6 or more: {enough} are proven to be enough{'' if apart >= enough else ', so it needs its pauses'}",
+            kind="device", slot=slot, sent=len(sent), right=n, behind=behind, apart=apart, enough=enough, ok=right)
     # Rules that do not belong to any device can lead for a while: two UARTs differ in nothing but their stop bits.  What such a slot has sent is wrong, and that is no secret.  docs/FIRMWARE.md, "Limits"
     # Nor is it if the rule is right for a device that has gone: it has won behind the beginning of the next one
     over = {slot: begin for (slot, *_), begin in zip(plan, [*begins[1:], float("inf")])}

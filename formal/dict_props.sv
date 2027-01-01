@@ -159,6 +159,26 @@ module dict_props (
         `ALWAYS(a_linear, (((one_ ^ two_) >> 1) ^ ((one_[0] ^ two_[0] ^ one_bit ^ two_bit) ? poly : 16'd0)) == (((one_ >> 1) ^ ((one_[0] ^ one_bit) ? poly : 16'd0)) ^ ((two_ >> 1) ^ ((two_[0] ^ two_bit) ? poly : 16'd0))))
         `IF_THEN(a_burst, burst != 16'd0, gap_ != 16'd0)
         `IF_THEN(a_stays, apart != 16'd0, ((apart >> 1) ^ (apart[0] ? poly : 16'd0)) != 16'd0)
+        // And what gets past a CRC.  Behind damage of any kind and length there is a difference, `apart`.  Of all 2^width ways in which the last `width` bits of a frame can be wrong, or right, exactly one makes 0 of it: each bit that
+        // it needs is the lowest one of the register in its turn (a_gets_past), and every other one leaves something (a_no_other).  So bits that have nothing to do with the rule look like a good frame once in 32, 256, 32,768 or
+        // 65,536 times and not more often, if all endings are equally likely; and a burst that is one bit longer than the CRC, whose first bit is wrong, gets past in one of its 2^width forms.
+        for (genvar p = 0; p < 4; p++) begin : g_past
+            localparam int          W = p == 0 ? 5 : p == 1 ? 8 : p == 2 ? 15 : 16;
+            localparam logic [15:0] P = p == 0 ? 16'h0014 : p == 1 ? 16'h00E0 : p == 2 ? 16'h4CD1 : 16'h8408;
+            logic [15:0] need, past_, any_;
+            always_comb begin
+                need  = '0;
+                past_ = apart & 16'((17'd1 << W) - 17'd1);
+                any_  = past_;
+                for (int i = 0; i < W; i++) begin
+                    need[i] = past_[0];
+                    past_   = (past_ >> 1) ^ ((past_[0] ^ need[i]) ? P : 16'd0);
+                    any_    = (any_ >> 1) ^ ((any_[0] ^ burst[i]) ? P : 16'd0);
+                end
+            end
+            `IF_THEN(a_gets_past, frame[11:10] == 2'(p), poly == P && width == 5'(W) && past_ == 16'd0)
+            `IF_THEN(a_no_other, frame[11:10] == 2'(p), (any_ == 16'd0) == (burst == need))
+        end
         `ALWAYS(a_width, ones == 16'((17'd1 << width) - 17'd1) && poly[width - 5'd1] && (poly & ~ones) == 16'd0)        // the highest power of the polynomial is where the CRC ends
         // Two more kinds of damage, for the same difference.  An odd number of wrong bits, wherever they are: with a polynomial that x + 1 divides, a step adds its bit to the parity of the difference (a_odd), so behind an odd
         // number of them it is not 0.  The CRC-5 is the one that does not have that.  Two wrong bits: the first one leaves `poly`, and the second one makes it 0 only where the right bits between them have made a 1 of it

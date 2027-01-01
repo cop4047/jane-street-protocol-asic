@@ -1,5 +1,6 @@
 """Rules, race and data objects: toolchain/rules.py and toolchain/do_parser.py against values written out by hand, and the decisions of the race on the model.
 The protocols on the pins are in tb/board.py; test_examples.py runs those."""
+import copy
 import inspect
 import io
 import json
@@ -22,7 +23,8 @@ from do_parser import DataObject, Parser, crc8
 from emu_model import CrcHunter, Emu, Learner, Race, Rules
 from rules import Rule
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tb"))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tb"))
 from board import race_hot, run_on_model, uart_decode  # noqa: E402
 
 GOOD, PROOF, BAD, ON, OFF, SLOT, AUTO = (1 << i for i in range(7))
@@ -496,6 +498,82 @@ def test_a_leader_whose_objects_find_no_space_keeps_the_lead():
         assert not lane.cut and not lane.idle
         b(edge=True, n=3)
         assert b.leader() == 1 and len(lane.valid) == 16
+
+
+# ------------------------------------------------------------------ how much room on uo6 is enough
+ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}       # bytes of an object: bits of uo6 from one byte to the next, proven by formal/enough_props.sv
+TOO_FAST = {1: 25, 8: 25, 9: 28, 10: 32, 11: 40, 12: 55, 13: 100}      # and with these a byte is lost
+
+
+def steady(most, apart, bit, rng=None):
+    """Lane 1 leads and fails at the worst moment for lane 0: 14 bytes are in its ring, and as many of them as one object can have nobody has called good.  From the first frame of lane 0 on its bytes come `apart` bits from
+    each other, in objects of `most` bytes.  With `rng` the moment, the sizes and the distances are drawn, and nothing is closer than that.  (bytes lost behind the moment in which that frame was fixed, its frames on uo6)"""
+    b = Bench({0: SURE, 1: SURE}, bit=bit)
+    lane, size = b.race.lane[0], most if rng is None else rng.randrange(1, most + 1)
+    for t in (1, 1, 1, 1, 0, 0, 0, 0):
+        b.word(t)
+    while len(lane.valid) + len(lane.new) < b.race.KEEP or len(lane.new) < size:
+        b(push=(0x55, None))
+        if len(lane.valid) + len(lane.new) < b.race.KEEP and len(lane.new) == size:
+            b(GOOD)
+    if most <= 8 and rng is None:              # here all of them are good, and the next byte comes in the clock in which the frame is fixed
+        b(GOOD)
+    b(None, BAD)
+    trial, wait = copy.deepcopy(b), 0
+    while not (trial.race.src == 0 and trial.race.frame and trial.race.keeps[0]):
+        trial()
+        wait += 1
+        assert wait < 1000 * bit
+    b(n=wait - 1)
+    new, lost = len(lane.new), 0
+    due = 0 if not new else 1                  # a report first: a thread writes one register in a clock
+    for at in range(110 * apart * bit):
+        if at >= due and new < (size if new else most):
+            b(push=(at & 0xFF, None))
+            lost += lane.cut or (at > 0 and lane.lost)
+            due, new = at + apart * bit + (rng.choice((0, 0, rng.randrange(40 * bit))) if rng else 0), new + 1
+        elif new and (new >= size) and (rng is None or at + 1 >= due or rng.random() < .1):
+            b(GOOD)
+            new, size = 0, size if rng is None else rng.randrange(1, most + 1)
+        else:
+            b()
+    assert b.leader() == 0
+    line = b.line[b.line.index(1):]
+    return lost, [f for f in Parser().feed(bytes(uart_decode(line, bit)[0])) if f.slot == 0]
+
+
+def only_the_first(frames):
+    return frames[0].won and len(frames) > 3 and not any(f.lost for f in frames[1:])
+
+
+@pytest.mark.parametrize("bit", [1, 3])
+def test_bytes_far_enough_apart_are_never_lost(bit):
+    """docs/FIRMWARE.md, "Limits": only the first frame of a lead says that something was lost, if the bytes keep this distance."""
+    for most, apart in ENOUGH.items():
+        for k, rng in enumerate([None] + [random.Random(f"steady-{most}-{i}") for i in range(3)]):
+            lost, frames = steady(most, apart, bit, rng)
+            assert not lost and only_the_first(frames), (most, apart, k)
+
+
+def test_a_little_closer_and_a_byte_is_lost():
+    """The numbers are not larger than they have to be: 1 bit less is too fast for objects of up to 9 bytes and for 11, and 2 or 3 bits less for the others."""
+    for most, apart in TOO_FAST.items():
+        lost, frames = steady(most, apart, 1)
+        assert lost and not only_the_first(frames), (most, apart)
+
+
+def test_a_ring_that_is_smaller_is_noticed(monkeypatch):
+    monkeypatch.setattr(Race, "KEEP", 13)
+    assert any(steady(most, apart, 1)[0] for most, apart in ENOUGH.items())
+
+
+def test_the_same_numbers_everywhere():
+    """In the proof, here, and in the table that a user reads."""
+    with open(os.path.join(ROOT, "formal", "run.py"), encoding="utf-8") as f:
+        assert f"ENOUGH = {ENOUGH}" in f.read()
+    with open(os.path.join(ROOT, "docs", "FIRMWARE.md"), encoding="utf-8") as f:
+        text = f.read()
+    assert "| up to " + " | ".join(map(str, ENOUGH)) + " |\n" in text and "| " + " | ".join(map(str, ENOUGH.values())) + " |\n" in text
 
 
 def races_of(seed, clocks=100_000, ends=.0001):

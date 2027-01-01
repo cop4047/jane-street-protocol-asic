@@ -40,6 +40,7 @@ CORE = ["proto_sync2.sv", "proto_fifo.sv", "proto_thread.sv", "proto_core.sv"]
 OUTSIDE = {"proto_imem.sv", "proto_host_spi.sv", "proto_rst_sync.sv"}      # not in the core, or replaced; units that J7 and J8 add to it are taken along
 CHIP = "tt_um_cop4047_proto_emu"
 BRIDGE = ["bridge_contract.sv", "bridge_reference.sv", "fifo_props.sv"]
+ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}      # bytes of an object, with its CRC: bits of uo6 from one byte to the next.  docs/FIRMWARE.md has this table; 14 bytes have no such number
 PROOFS = {
     **{f"fifo_{2 ** a}": Proof("proto_fifo", ["proto_fifo.sv"], ["fifo_props.sv"], cover=2 ** (a + 1) + 6, params={"AW": a}, define="FIFO_ALONE") for a in (1, 2, 3, 4)},
     "timer": Proof("proto_thread", ["proto_thread.sv"], ["timer_props.sv"], cover=16),
@@ -53,15 +54,19 @@ PROOFS = {
     "order": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "order_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the times of its frames
     "told": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "told_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # its holes, as the host sees them
     "resync": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "resync_props.sv"], cover=60, define="STREAM_ALONE", search=False),      # a serial port that is not told when a race ends
+    # when nothing is lost: bytes so many bits of uo6 apart, in objects of up to so many bytes
+    **{f"enough_{most}": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "enough_props.sv"], cover=60, define=f"STREAM_ALONE -D ENOUGH_MOST={most} -D ENOUGH_APART={apart}", witness="ENOUGH_SIGNAL", search=False, engine="smtbmc bitwuzla")
+       for most, apart in ENOUGH.items()},
     "race": Proof("proto_race", ["proto_race.sv"], ["race_contract.sv", "race_props.sv"], cover=20, define="RACE_ALONE"),
     "bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
     "taker": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "taker_props.sv"], cover=30, define="BRIDGE_ALONE", engine="smtbmc bitwuzla"),      # the same words, from the far end
+    "pace": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=40, define="BRIDGE_ALONE -D PACE_MOST=15", engine="smtbmc bitwuzla"),      # how fast thread 1 has to be
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
     "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
                    engine="smtbmc bitwuzla"),      # Yices proves it, too, and needs eight times as long
     "agree": Proof("proto_core", CORE, ["any_program.sv", "agree_props.sv"], cover=24, define="IN_AGREE", engine="smtbmc bitwuzla"),      # what would be too much for `joint`, which proves what this one assumes
-    "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8),
+    "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8, engine="smtbmc bitwuzla"),
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["../tb/ihp/RM_IHPSG13_1P_core_behavioral.v", "../tb/ihp/RM_IHPSG13_1P_64x16_c2.v", "imem_props.sv"], cover=8, define="FUNCTIONAL -D SYNTHESIS"),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
@@ -71,6 +76,7 @@ PROOFS = {
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1, 2)},
     **{f"bridge_lazy{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r, "STALL": 3}) for r in (0, 1, 2)},
     # controls: these have to fail, and at this assertion
+    "pace_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=30, define="BRIDGE_ALONE -D PACE_MOST=16 -D PACE_SIGNAL", fails="u_pace.p_room"),      # one byte more is too much
     **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": reg, "STALL": stall}, fails=f"u_contract.{a}")
        for b, reg, stall, a in ((1, 0, 0, "a_host"), (2, 0, 0, "a_push"), (3, 0, 0, "a_held"), (4, 0, 0, "a_progress"), (5, 0, 0, "a_claim"), (6, 0, 0, "a_dst_data"),
                                 (7, 1, 0, "a_progress"), (8, 2, 3, "a_progress"), (9, 2, 0, "a_order"))},
@@ -425,6 +431,12 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "an old end mark stays in the bridge": ("taker", "thread_bridge.sv", "if (take)  last[wp[3:0]]    <= !on && wd[8];", "if (take && !on) last[wp[3:0]] <= wd[8];"),
     "thread 1 gets the CRC": ("taker", "thread_bridge.sv", "if ((lead || win) && !drop) vp <= cp_n;", "if ((lead || win) && !drop) vp <= (on && good && whole) ? wp : cp_n;"),
     "a CRC of 16 bits forgets its first wrong bit": ("dict", "rule_dict.sv", "{16'h8408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in", "{16'h0408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in"),
+    # when nothing is lost, and what gets past a CRC
+    "beside a frame there is room for 15": ("enough_8", "do_stream.sv", "(keeps && held[4])", "(keeps && held >= 5'd15)"),
+    "a leader that waits for the line keeps 13 bytes": ("enough_12", "do_stream.sv", "!keeps && (held >= 5'd14);", "!keeps && (held >= (lead[l] ? 5'd13 : 5'd14));"),
+    "no word leaves the bridge in the clock in which one comes": ("pace", "thread_bridge.sv", "wire         taken = re && valid;", "wire         taken = re && valid && !take;"),
+    "a bridge that is being read has room for 14": ("pace", "thread_bridge.sv", "wire         room  = !level[4];", "wire         room  = (level < (valid ? 5'd14 : 5'd16));"),
+    "two endings get past a CRC-15": ("dict", "rule_dict.sv", "16'h4CD1, 16'h00E0, 16'h0014};      // as in", "16'h0CD1, 16'h00E0, 16'h0014};      // as in"),
     "sck and mosi are exchanged": ("chip", CHIP + ".v", ".sck(in_lvl[5])", ".sck(in_lvl[6])", ".mosi(in_lvl[6])", ".mosi(in_lvl[5])"),
     "miso is on another pin": ("chip", CHIP + ".v", "{miso, uo[6:0]}", "{uo[6], miso, uo[5:0]}"),
     # what a host and a program can rely on

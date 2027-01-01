@@ -64,9 +64,13 @@ Four devices follow each other on the same pins: a UART, a clocked link, Manches
       1187 us  DO 0x12  slot 2  lane 0  single       [12] 07 60 9f 92 d2 3f cb 59 7b ba db 61 won merged
 ...
 UART, 2.146 Mbit/s               slot 1 leads: the last 60 of 60 bytes are right, 0 went by while it searched
+                                 a byte every 45 bits of uo6 or more: 26 are proven to be enough
 clocked link, SCK 3.06 MHz       slot 0 leads: the last 140 of 160 bytes are right, 20 went by while it searched
+                                 a byte every 25 bits of uo6 or more: 26 are proven to be enough, so it needs its pauses
 Manchester, 2.556 Mbit/s         slot 2 leads: the last 174 of 180 bytes are right, 6 went by while it searched
+                                 a byte every 30 bits of uo6 or more: 26 are proven to be enough
 unknown UART, 1.638 Mbit/s       slot 7 leads: the last 832 of 1000 bytes are right, 168 went by while it searched
+                                 a byte every 60 bits of uo6 or more: 26 are proven to be enough
 slot 7 now says 1ee9 77d8 8020 0000: 36.634 clocks per bit, the device has 36.633 (+0.00 %)
 ```
 
@@ -92,7 +96,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 
 **What the demo does not hide**
 
-* The search costs bytes. They are counted in the lines above. Behind the first frame of a lead none are lost for lack of space, and the demo fails if one is.
+* The search costs bytes. They are counted in the lines above. Behind the first frame of a lead none are lost for lack of space, and the demo fails if one is. The second line of each device says how much room it leaves on `uo6`, and how much is proven to be enough for any signal (docs/FIRMWARE.md, "How fast `uo6` has to be"). Where it leaves less, that nothing is lost is an observation and no proof.
 * A wrong rule can lead for a while. Two UARTs differ in nothing but their stop bits. The demo lists such leads ("false lead") if they happen. One in front of the unknown UART is expensive: every slot is tried once more before the learner is asked, and with 24 seeds 309 to 607 of its 1,000 bytes went by, and 159 to 269 without such a lead. `--seed 104` shows one, `--seed 105` one of a rule whose device has gone.
 * The signals that the learner measures have no pauses inside the data other than whole bits. Pauses that are not whole bits make the measured rate up to 5 % wrong, and it takes longer or does not settle: docs/ARCHITECTURE_WHITEPAPER.md, section 5.4, 5.
 * All limits of the programs, with reasons: docs/FIRMWARE.md.
@@ -126,8 +130,8 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
 | Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | twelve kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| What do the three units promise, in short? | `python3 formal/run.py order receiver told resync taker dict` | the far ends: what a host reads on `uo6`, in the order of time, where something is missing, and that its serial port finds back into step; what thread 1 collects from the bridge; what a rule means to a receiver and a sender, and which damage its CRC always finds |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 279 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| What do the three units promise, in short? | `python3 formal/run.py order receiver told resync enough_8 taker pace pace_16 dict` | the far ends: what a host reads on `uo6`, in the order of time, where something is missing, that its serial port finds back into step, and how far apart bytes have to come so that none is lost; what thread 1 collects from the bridge, and how fast it has to be; what a rule means to a receiver and a sender, which damage its CRC always finds and how much gets past it |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 284 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time; hours. `-k left-out` and the like select a kind |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |

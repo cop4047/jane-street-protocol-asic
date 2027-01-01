@@ -17,6 +17,12 @@
 `ifdef IN_JOINT                             // the same; it has two covers of its own
 `define NO_REACH
 `endif
+`ifdef ENOUGH_MOST                          // bytes that are far apart cannot reach the covers of stream_props.sv, which `stream` has; enough_props.sv has its own
+`define NO_REACH
+`endif
+`ifdef PACE_MOST                            // the same with those of thread_bridge_props.sv and `bridge`
+`define NO_REACH
+`endif
 `ifdef NO_REACH
 `define REACH(NAME, B)
 `else

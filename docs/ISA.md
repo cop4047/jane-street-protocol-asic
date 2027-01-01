@@ -443,6 +443,7 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
 * Each lane collects its bytes in a ring of 16 while it does not lead. What it received before it won is sent, up to 14 bytes. Bytes that a report has called bad are never sent.
 * An object may have 14 bytes, with its CRC. If there are 14 in the ring already, a new one pushes out the oldest. From the SLOT byte of a frame to its end nothing is pushed out: then there is room for 16, and what does not fit is lost, together with the rest of
   its object. Bit 3 tells of both.
+* If the bytes of a lane come at least 26 bits of `uo6` apart, in objects of up to 8 bytes with their CRC, only the first frame of a lead can have bit 3. docs/FIRMWARE.md has the numbers for larger ones.
 * A frame has 9 bytes besides its payload. Its contents are fixed when SLOT begins; objects that arrive later go together into the next one.
 * If the race ends, a frame that is being sent breaks off. The parser finds the next one. A serial port is in step again after ten bits of rest behind the beginning of the next race, wherever it was; a first frame that comes earlier can be lost. Nothing in the chip sees to this rest.
 * Outside of a race `uo6` is an output of the programs: 0 after a reset, and `rules.s`, `race.s` and `bridge.s` do not set it. A serial port takes that for a break, or for bytes without a stop bit. A host ignores them, or a program says `hi uo6` before.
@@ -472,6 +473,7 @@ A FIFO of 16 words from thread 0 to thread 1. With it one thread receives a prot
 
 * What thread 0 receives (`do`) also goes into the bridge. **An object crosses as a whole or not at all**: a good report takes its CRC of 8 or 16 bits off and marks its last byte, a bad one takes the object back. What was found good waits until the slot leads. Until then a single bad report throws all of it away, and so does the end of the slot's try.
 * An object that has no room is lost as a whole, so it can have up to 16 bytes, with its CRC. The word behind anything that did not cross has bit 14. So has the first word behind a bad report, a lost lead, a change of the receiver's slot and the end of the race, also if no byte was waiting then: the signal may have had one that nobody could receive.
+* If thread 1 takes one word between any two bytes that thread 0 receives, objects of up to 15 bytes with their CRC can follow each other without a pause, and none is ever without room, from the first moment of a lead on in which thread 1 had nothing left to take.
 * After a win thread 1 sees all the good objects that are still in the bridge. The leader's later ones are seen in the clock after their report.
 * When the signal changes its protocol, thread 0 loses the lead and hunts through the even slots. What thread 1 has not taken yet stays, if it was sent under rules that led.
 * Thread 1 is never restarted. Its reports, `do` and `RACE_AUTO` do nothing. It can write `RACE_SLOT | n << 8` at any time, also in the clock of `RACE_ON`, but not in that of `RACE_OFF`, to send by another slot, odd or even: `t_cfg` and the others follow in the next clock. A program should do so between two objects.

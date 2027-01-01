@@ -43,7 +43,7 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | an unknown clocked link is taken at the rising edge of its clock | At the wrong edge the words are just as whole, so nothing here can tell. Say so in a rule if it is known |
 | | frames of up to 14 bytes arrive whole, or 13 and 12 besides a CRC-8 or CRC-16. Of longer ones a part arrives, and flag 3 is set; from some 25 bytes on they cost the lead | Size of the buffers; the watchdog |
 | | a CRC is checked for Manchester only | A rule for something else should not have one: it counts as proof in the race |
-| | the payload has to leave some room on `uo6`: 9 bytes are added to each frame | Else bytes are lost, and flag 3 says so |
+| | the bytes need room on `uo6`, where 9 bytes are added to each frame: the table below | Else bytes are lost, and flag 3 says so |
 | | UART rules should be in one lane, all even or all odd slots, and rules with a clock or a CRC in the other one | A stop bit is weak evidence: the rules of another rate can look right for long. Two rules of one lane never run against each other |
 | | with other rules it needs up to 256 edges per slot that it has to try | On the random boards half of the UARTs lost 6 words or fewer after a change, 1 of 20 more than 60 (at most 91), the other kinds at most 19 frames. For two known UARTs in different lanes it was 0 or 1 byte |
 | | after a change, some words of the new signal can still come out under the old rules, up to 11 from a UART on the random boards | Until a bad one finds less than 8 points. A CRC does not let them through; clocked rules only look for whole words |
@@ -84,6 +84,15 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | Ethernet transmitter | the host has 0.8 µs per byte and the 8 bytes of the FIFO | Else the frame is broken and flag LATE is set |
 | USB receiver | bit rate up to 3 % off; edges 6 clocks (100 ns) off with 1.5 %; EOP from 30 clocks (0.5 µs); 4 of the 8 bits of SYNC may be missing | It samples in the middle, counted from the last edge |
 | | ready 16 bits of idle line after its start, or after the next EOP | Before that it cannot know whether a row of ones is data |
+
+**How fast `uo6` has to be.** From one byte of the signal to the next there have to be this many bit times of `uo6`. Then only the first frame of a lead can say that bytes were lost (flag 3), for what came before it, and behind it nothing is:
+
+| Bytes of an object, with its CRC | up to 8 | 9 | 10 | 11 | 12 | 13 |
+|---|---:|---:|---:|---:|---:|---:|
+| Bits of `uo6` from one byte to the next | 26 | 29 | 34 | 41 | 57 | 103 |
+
+A UART makes an object of every byte, and each takes at least 10 of its bits. So `uo6` needs 2.6 times its rate, and a little more: the distance is the one between two `sput do` of the receiver, which follow the edges of the signal and move with them by a clock or two. With 3 Mbaud on `uo6` that is enough for a UART of 1.1 Mbaud without pauses. It is proven for any signal that keeps the distance (`enough_8` to `enough_13`, docs/ARCHITECTURE_WHITEPAPER.md, section 4.3), and signals that are 1 to 3 bits closer do lose a byte.
+Objects of 14 bytes have no such number: they fit, but one that waits beside them can be too much. A signal that is faster only for a while, or that has pauses between its objects, can do with less.
 
 Both threads of `usb_ls.s` only build and check packets. Which packet follows which, addresses, retries and the 1 ms frames are the business of the host, and so is the turnaround time: a USB device has to answer
 within a few bit times, for which the packet has to be in the FIFO in time, or the program has to be extended. Ethernet and USB also need their analogue parts outside the chip: a line driver,

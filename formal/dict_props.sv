@@ -29,6 +29,21 @@ module dict_props (
             places++;
         end
     endfunction
+    function automatic int turns(input logic [15:0] p, from, input logic b);  // so many equal bits, each of them b, take the register from `from` to `from` again
+        logic [15:0] c;
+        c = (from >> 1) ^ ((from[0] ^ b) ? p : 16'd0);
+        turns = 1;
+        while (c != from && turns < 65536) begin
+            c = (c >> 1) ^ ((c[0] ^ b) ? p : 16'd0);
+            turns++;
+        end
+    endfunction
+    // Bits that are too many or too few at an end of a frame, g_ends below: they depend on the tables of docs/ISA.md alone, so they are counted once, while the proof is built.
+    for (genvar p = 0; p < 4; p++) begin : g_turns
+        localparam logic [15:0] P = p == 0 ? 16'h0014 : p == 1 ? 16'h00E0 : p == 2 ? 16'h4CD1 : 16'h8408, O = p == 0 ? 16'h001F : p == 1 ? 16'h00FF : p == 2 ? 16'h7FFF : 16'hFFFF;
+        localparam logic [15:0] L = p == 0 ? 16'h0006 : p == 1 ? 16'h00CF : p == 2 ? 16'h300B : 16'hF0B8;
+        localparam int ONES_0 = turns(P, O, 1'b0), ONES_1 = turns(P, O, 1'b1), LEFT_0 = turns(P, L, 1'b0), LEFT_1 = turns(P, L, 1'b1), NONE_1 = turns(P, 16'd0, 1'b1);
+    end
 
     logic [4:0]  pick, who;                  // slot and word
     any_value #(.WIDTH(5)) u_pick (.Y(pick));
@@ -193,6 +208,19 @@ module dict_props (
             localparam logic [15:0] P    = p == 0 ? 16'h0014 : p == 1 ? 16'h00E0 : p == 2 ? 16'h4CD1 : 16'h8408;
             localparam int          SAME = places(P);
             `IF_THEN(a_two, frame[11:10] == 2'(p), poly == P && SAME == BITS)
+        end
+        // The damage that is left out above: the receiver begins too early or too late, or ends so, and the bits that it has too many or too few are all equal, as on a line that rests or hangs.  In front of the message they take the
+        // register away from its first value, and because the step is linear, what follows cannot make up for it.  Behind a good frame they take it away from `left`.  So nobody notices so many of them, and only then, as bring the register
+        // back to where it was.  From 0 a bit 0 leads to 0, at once: a rule whose CRC begins with zeros never notices zeros in front (a_front), and one whose CRC is sent as it is never notices zeros behind it (a_behind).  In all other cases
+        // it takes at least 31, 127, 127 or 32,767 bits (CRC-5, 8, 15, 16), and for ones 31, 254, 254 or 65,534.
+        wire  [15:0] begins = (crc && frame[9]) ? ones : 16'd0, ends = (crc && frame[8]) ? left : 16'd0;        // r_init and r_left: a_init, a_left
+        `IF_THEN(a_front, crc, (((begins >> 1) ^ (begins[0] ? poly : 16'd0)) == begins) == !frame[9])
+        `IF_THEN(a_behind, crc, (((ends >> 1) ^ (ends[0] ? poly : 16'd0)) == ends) == !frame[8])
+        for (genvar p = 0; p < 4; p++) begin : g_ends
+            localparam int          ZEROS = p == 0 ? 31 : p == 3 ? 32767 : 127, MARKS = p == 0 ? 31 : p == 3 ? 65534 : 254;
+            localparam logic [15:0] P = p == 0 ? 16'h0014 : p == 1 ? 16'h00E0 : p == 2 ? 16'h4CD1 : 16'h8408;
+            `IF_THEN(a_ends, crc && frame[11:10] == 2'(p), poly == P && ones == g_turns[p].O && left == g_turns[p].L && g_turns[p].ONES_0 == ZEROS && g_turns[p].LEFT_0 == ZEROS
+                                                           && g_turns[p].ONES_1 == MARKS && g_turns[p].LEFT_1 == MARKS && g_turns[p].NONE_1 == MARKS)
         end
         `IF_THEN(a_none, a[l] > 4'd13, q[l] == 16'd0)
     end

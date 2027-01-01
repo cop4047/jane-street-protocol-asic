@@ -6,13 +6,14 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import demo_cli  # noqa: E402
-from do_parser import LOST, LOST_LEAD, MERGED, DataObject, Parser  # noqa: E402
+from do_parser import LOST, LOST_LEAD, MERGED, WON, DataObject, Parser  # noqa: E402
 from rules import Rule  # noqa: E402
 
 
@@ -32,8 +33,17 @@ def test_the_dictionary(capsys):
     assert demo_cli.main(["rules", "--json"]) == 0
     got = lines(capsys)
     assert [x["slot"] for x in got if x["kind"] == "rule"] == list(range(8)) and got[7]["words"] == [0, 0x7700, 0, 0]
-    assert [x["kind"] for x in got[8:]] == ["replaced", "result"]
-    assert list(got[8]["seen"]) == ["old", "empty", "new"] and sum(got[8]["seen"].values()) == got[8]["reads"] > 20
+    assert [x["kind"] for x in got[8:]] == ["ends", "ends", "replaced", "result"]
+    assert [(x["slot"], x["unseen"]) for x in got[8:10]] == [(2, []), (4, ["00 in front", "00 behind"])]
+    assert list(got[10]["seen"]) == ["old", "empty", "new"] and sum(got[10]["seen"].values()) == got[10]["reads"] > 20
+
+
+def test_a_crc_that_begins_with_another_value_is_an_error(monkeypatch, capsys):
+    """The chip has a CRC in slot 4 that begins with ones, and the rule says zeros."""
+    read_back = demo_cli.read_back
+    monkeypatch.setattr(demo_cli, "read_back", lambda chip, slot: [w | (i == 3 and slot == 4) << 9 for i, w in enumerate(read_back(chip, slot))])
+    assert demo_cli.main(["rules", "--json"]) == 1
+    assert [x["kind"] for x in lines(capsys) if not x["ok"]] == ["rule", "ends", "result"]
 
 
 def test_half_a_rule_is_an_error(monkeypatch, capsys):
@@ -41,7 +51,7 @@ def test_half_a_rule_is_an_error(monkeypatch, capsys):
     monkeypatch.setattr(Rule, "replacing", Rule.to_bytes)
     assert demo_cli.main(["rules", "--json"]) == 1
     got = lines(capsys)
-    assert [x["kind"] for x in got if not x["ok"]] == ["replaced", "result"] and "half a rule" in got[8]["seen"]
+    assert [x["kind"] for x in got if not x["ok"]] == ["replaced", "result"] and "half a rule" in got[10]["seen"]
 
 
 def test_a_lane_that_waits_for_too_long_is_an_error(replay):
@@ -250,15 +260,27 @@ def test_a_time_that_is_too_old_is_an_error(replay):
     assert code == 1 and wrong(said) == ["ages"]
 
 
-@pytest.mark.parametrize("which, flag", ((lambda f: not f.payload, LOST_LEAD), (lambda f: len(f.payload) == 1 and not f.merged, MERGED)), ids=["an empty frame that is not the last", "two objects in one byte"])
-def test_a_frame_without_a_reason_is_an_error(which, flag, replay):
+@pytest.mark.parametrize("which, flag, named", ((lambda f: not f.payload, LOST_LEAD, ["bare", "leads"]), (lambda f: len(f.payload) == 1 and not f.merged, MERGED, ["bare"])), ids=["an empty frame that is not the last", "two objects in one byte"])
+def test_a_frame_without_a_reason_is_an_error(which, flag, named, replay):
+    """Without its mark the last frame of a lead is an empty frame without a reason, and the lead has no end."""
     def other(data):
         frames = Parser().feed(data)
         k = next(i for i, f in enumerate(frames) if which(f))
         frames[k] = DataObject(frames[k].do_id, frames[k].slot, frames[k].flags ^ flag, frames[k].ts, frames[k].payload)
         return b"".join(f.to_bytes() for f in frames)
     code, said = replay(other)
-    assert code == 1 and wrong(said) == ["bare"]
+    assert code == 1 and wrong(said) == named
+
+
+@pytest.mark.parametrize("which, flag", ((lambda f: f.won, WON), (lambda f: f.lost_lead, LOST_LEAD), (lambda f: not f.won and not f.lost_lead, WON)), ids=["no beginning", "no end", "a second beginning"])
+def test_leads_that_mix_are_an_error(which, flag, replay):
+    def other(data):
+        frames = Parser().feed(data)
+        k = [i for i, f in enumerate(frames) if which(f)][1]
+        frames[k] = replace(frames[k], flags=frames[k].flags ^ flag)
+        return b"".join(f.to_bytes() for f in frames)
+    code, said = replay(other)
+    assert code == 1 and "leads" in wrong(said)
 
 
 def test_a_wrong_rule_is_an_error(monkeypatch, capsys):

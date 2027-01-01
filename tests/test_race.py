@@ -25,7 +25,7 @@ from rules import Rule
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tb"))
-from board import race_hot, run_on_model, uart_decode  # noqa: E402
+from board import out_of_turn, race_hot, run_on_model, uart_decode  # noqa: E402
 
 GOOD, PROOF, BAD, ON, OFF, SLOT, AUTO = (1 << i for i in range(7))
 
@@ -216,6 +216,24 @@ def test_what_is_left_in_the_crc_register(name, width, poly, ones, inverted):
     for b in bits:                             # the register of a thread: shifts right
         crc = crc >> 1 ^ (e.read(0, isa.SIGS["r_poly"]) if (crc ^ b) & 1 else 0)
     assert crc == e.read(0, isa.SIGS["r_left"])
+
+
+@pytest.mark.parametrize("name, zeros, marks", [("crc5", 31, 31), ("crc8", 127, 254), ("crc15", 127, 254), ("crc16", 32767, 65534)])
+def test_bits_too_many_at_an_end(name, zeros, marks):
+    """How many equal bits too many, in front of a frame or behind it, nobody notices: from what a receiver reads from the rule.  The table of docs/FIRMWARE.md, and a_ends in formal/dict_props.sv.  On the RTL: test_bits_too_many_at_the_ends_of_a_frame."""
+    for ones in range(2):
+        for inverted in range(2):
+            e = Rules()
+            e.slots[0] = Rule(30, crc=name + "+ones" * ones + "+inv" * inverted).words()
+            poly, *ends = (e.read(0, isa.SIGS[r]) for r in ("r_poly", "r_init", "r_left"))
+            for begin, never in zip(ends, (not ones, not inverted)):
+                for bit, period in enumerate((1 if never else zeros, marks)):
+                    crc, n = emu_model.crc_step(begin, poly, bit), 1
+                    while crc != begin:
+                        crc, n = emu_model.crc_step(crc, poly, bit), n + 1
+                    assert n == period, (ones, inverted, begin, bit)
+    with open(os.path.join(ROOT, "docs", "FIRMWARE.md"), encoding="utf-8") as f:
+        assert f"| CRC-{name[3:]} | {zeros:,} | {marks:,} |" in f.read()
 
 
 def test_the_pins_have_the_names_of_their_roles():
@@ -658,6 +676,33 @@ def test_a_time_that_goes_back_is_noticed(old, new, monkeypatch):
     assert any(goes_back(times_of(seed)[0]) for seed in range(4))
 
 
+def test_the_frames_of_two_leads_never_mix():
+    """A host opens something with bit 0 and closes it with bit 1.  For the RTL: formal/leads_props.sv."""
+    results = [times_of(seed) for seed in range(4)]
+    races = [r for rs, *_ in results for r in rs]
+    assert [out_of_turn(r) for r in races] == [None] * len(races)
+    assert sum(a.lost_lead and b.won and a.lane != b.lane for r in races for a, b in zip(r, r[1:])) > 20 and any(f.won and f.lost_lead for r in races for f in r), "too little has happened"
+
+
+@pytest.mark.parametrize("old, new", [
+    ("pick = other if self.lane[other].drain else self.leader", "pick = other if self.lane[other].drain and not (leads[self.leader] and self.lane[self.leader].want) else self.leader"),
+    ("n.want = n.first = n.lost = n.merged = n.errs = 0", "n.want = n.lost = n.merged = n.errs = 0"),
+    ("n.ts, n.miss = now, 0", "n.ts, n.miss, n.first = now, 0, 0"),
+    ('drained[self.src] = bool(self.head["flags"] & 2)', "drained[self.src] = bool(self.lane[self.src].drain)")],
+    ids=["a new leader goes first", "every frame is a first one", "no frame is a first one", "a lane is done with the frame in which it has lost"])
+def test_leads_that_mix_are_noticed(old, new, monkeypatch):
+    monkeypatch.setattr(Race, "step", in_the_step(old, new))
+    assert any(out_of_turn(r) for seed in range(4) for r in times_of(seed)[0])
+
+
+def test_each_field_of_a_lead_by_hand():
+    first, later, last = DataObject(1, 2, 1, 0, b"a"), DataObject(1, 2, 0, 0, b"b"), DataObject(1, 2, 2, 0, b"")
+    assert out_of_turn([first, later, later, last, first, last]) is None and out_of_turn([replace(first, flags=3), first]) is None and out_of_turn([]) is None
+    assert out_of_turn([later]) is later and out_of_turn([first, last, later]) is later and out_of_turn([first, first]) is first
+    for other in (replace(later, do_id=3), replace(later, slot=4), replace(later, flags=4), replace(later, flags=0x40)):
+        assert out_of_turn([first, later, other]) is other
+
+
 def port(line, bit):
     """The bytes that a serial port finds on a line that nobody explains to it: after a falling edge it samples the middle of each bit, and drops a byte without a stop bit."""
     got, t = [], 1
@@ -823,6 +868,35 @@ def test_how_far_thread_1_may_fall_behind(monkeypatch):
     assert all(refused(most, 16 - most) for most in range(1, 17))
     monkeypatch.setattr(emu_model.Bridge, "level", property(lambda s: len(s.visible) + len(s.good) + len(s.new) + 1))
     assert any(refused(most, 15 - most) for most in range(1, 16)), "a smaller bridge is not noticed"
+
+
+def first_objects(size, crc, wins, steady=False):
+    """A race with a bridge that begins with objects of `size` bytes, `crc` of them their CRC, of which `wins` win.  Whether a byte of the first ones had no room; steady: of any, if they go on without a pause and thread 1 takes a word
+    for each byte."""
+    b, good, lost = emu_model.Bridge(), 0, False
+    for n in range(40 if steady else wins):
+        for _ in range(size):
+            lead = good >= wins
+            b.step(False, None, dict.fromkeys(("good", "bad", "trip", "over"), 0) | {"push": 0x55, "crc": crc, "lead": lead, "win": 0})
+            lost |= bool(b.cut)
+            b.step(steady and lead, None, dict.fromkeys(("good", "bad", "trip", "over"), 0) | {"push": None, "crc": crc, "lead": lead, "win": 0})
+        good += 1
+        b.step(False, None, dict.fromkeys(("bad", "trip", "over"), 0) | {"push": None, "good": 1, "crc": crc, "lead": good > wins, "win": 0})
+        b.step(False, None, dict.fromkeys(("good", "bad", "trip", "over"), 0) | {"push": None, "crc": crc, "lead": good > wins, "win": good == wins})
+    return lost
+
+
+WAITS = (("CRC-16", 2, 2, 9, 9), ("CRC-8", 1, 2, 8, 8), ("clocked, without a CRC", 0, 2, 8, 7), ("a UART without a CRC", 0, 8, 2, 1))
+
+
+def test_what_waits_for_the_win():
+    """formal/early_props.sv: until the rules lead, all of the objects that win have to fit into the bridge.  The table of docs/FIRMWARE.md; on the RTL: test_what_waits_for_the_win."""
+    with open(os.path.join(ROOT, "docs", "FIRMWARE.md"), encoding="utf-8") as f:
+        text = f.read()
+    for name, crc, wins, most, steady in WAITS:
+        assert [first_objects(size, crc, wins) for size in range(crc + 1, 17)] == [size > most for size in range(crc + 1, 17)], name
+        assert [first_objects(size, crc, wins, True) for size in range(crc + 1, steady + 1)] == [False] * (steady - crc) and first_objects(steady + 1, crc, wins, True), name
+        assert f"| {name} | {wins} | {most} | {steady} |" in text
 
 
 # ------------------------------------------------------------------ a rule that is half written

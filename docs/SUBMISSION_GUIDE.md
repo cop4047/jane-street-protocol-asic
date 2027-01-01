@@ -51,10 +51,12 @@ The first line is what the device does, the second one what `examples/learn.s` h
 slot 2  DO 0x12  08aa 12bd 8820 1fd5  single       manchester 2.556 Mbit/s    8 bits lsb  crc16+ones+inv  ui2=data
 ...
 slot 7  DO 0x77  0000 7700 0000 0000  empty: the learner puts its verdict here
+slot 2  crc16+ones+inv: a byte 00 or ff too many at an end of a frame is always noticed; as the proof says
+slot 4  crc8: a byte 00 or ff too many at an end of a frame is not noticed if it is 00 in front or 00 behind; as the proof says
 Then slot 5 gets another rate while thread 1 reads it 76 times: 17 x old, 2 x empty, 57 x new; half a rule never, that is proven
 ```
 
-`toolchain/rules.py` makes the bytes of a rule, `examples/rules.s` puts them into the slot, and a second program reads the four words back. For a slot that is in use there is `rules.py --replace`: wherever the load stops, nobody sees half a rule (`whole`, and `reread` for a program that reads it word by word; docs/HOST.md, "Replace a rule"). The last line shows it: thread 0 takes the new rule from the host while thread 1 reads the slot.
+`toolchain/rules.py` makes the bytes of a rule, `examples/rules.s` puts them into the slot, and a second program reads the four words back. The lines about a CRC are advice for whoever writes a rule: one that begins with zeros cannot see a `00` too many, and that is true of every such CRC (docs/FIRMWARE.md, "Which CRC a rule should have"). For a slot that is in use there is `rules.py --replace`: wherever the load stops, nobody sees half a rule (`whole`, and `reread` for a program that reads it word by word; docs/HOST.md, "Replace a rule"). The last line shows it: thread 0 takes the new rule from the host while thread 1 reads the slot.
 
 ### 3. The race and the data objects
 
@@ -90,11 +92,12 @@ One of these frames on the wire, 17 bytes, each with a start and a stop bit:
 Their times never go back: from 64 to 8466 us, the longest step 997 us
 When SLOT begins, TS is 3 to 14 us old; never more than 35 at this speed, that is proven
 3 frames have no payload, and each one says why: 3 x the last one of a lead, 0 x all lost; there is no other reason, that is proven
+4 leads, one behind the other: each begins with bit 0, 3 have ended with bit 1, and the last one goes on; frames of two leads never mix, that is proven
 3 times a lane has lost the lead, and its last frame was out after 9 us at most; never more than 31 at this speed, or 54 if the other lane waited already, that is proven
 566 frames, 6302 bytes on the line, 1208 of them payload; 0 frames say that bytes were lost
 ```
 
-The demo calculates this CRC itself, not with the parser, and fails if it differs. It also fails if a time goes back: `TS` has 16 bits, a host adds up the steps, and one microsecond back would be 65 ms ahead. That it never does is proven, too (`order`), and so is how old a time can be when it leaves (`age`). With that a host with a clock of its own is right behind a silence of any length as well: `do_parser.py --clock`.
+The demo calculates this CRC itself, not with the parser, and fails if it differs. It also fails if a time goes back: `TS` has 16 bits, a host adds up the steps, and one microsecond back would be 65 ms ahead. That it never does is proven, too (`order`), as is that a host can open something with bit 0 and close it with bit 1 (`leads`), and so is how old a time can be when it leaves (`age`). With that a host with a clock of its own is right behind a silence of any length as well: `do_parser.py --clock`.
 
 A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8`, 8N1. The payload is 0 to 16 bytes, so a reader should refuse a larger `LEN` at once. Once a slot leads, a good byte waits at most 700 bits for its place on this line, 0.23 ms at 3 Mbaud, or a frame says that bytes were lost: that is proven, docs/ARCHITECTURE_WHITEPAPER.md, section 4.3.
 
@@ -134,8 +137,8 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
 | Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | thirteen kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, rules that are replaced while a program reads them, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| What do the three units promise, in short? | `python3 formal/run.py order age held receiver told resync enough_8 taker pace pace_16 lag lag_16 dict whole whole_once whole_lost reread reread_four reread_slow agree` | the far ends: what a host reads on `uo6`, in the order of time and how old, where something is missing, that its serial port finds back into step, and how far apart bytes have to come so that none is lost; what thread 1 collects from the bridge, how fast it has to be and how far it may fall behind; that nobody sees half a rule, neither the race nor a program that reads it word by word; how long a lane that has lost the lead waits, and when a frame may be empty; what a rule means to a receiver and a sender, which damage its CRC always finds and how much gets past it |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 304 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| What do the three units promise, in short? | `python3 formal/run.py order age held receiver told leads resync enough_8 taker pace pace_16 lag lag_16 early early_17 dict whole whole_once whole_lost reread reread_four reread_slow agree` | the far ends: what a host reads on `uo6`, in the order of time and how old, where something is missing, that its serial port finds back into step, and how far apart bytes have to come so that none is lost; what thread 1 collects from the bridge, how fast it has to be and how far it may fall behind; that nobody sees half a rule, neither the race nor a program that reads it word by word; how long a lane that has lost the lead waits, when a frame may be empty, and that the frames of two leads never mix; how large the first objects of a device may be if none is to be missing behind the bridge; what a rule means to a receiver and a sender, which damage its CRC always finds and how much gets past it |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 313 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time; hours. `-k left-out` and the like select a kind |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |

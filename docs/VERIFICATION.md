@@ -338,6 +338,10 @@ model and goes there on the RTL. `test_words_of_a_program_in_front_of_a_race` ha
 **And three behind them.** `test_a_frame_without_a_payload` pushes the good bytes of a leader out one after the other, before its first frame is fixed, and then takes the lead from it: both kinds of empty frames, and no others. Every race of `tb/board.py` looks at each frame for this now, also on the RTL, and two broken models are its controls. `test_a_verdict_while_its_slot_is_read` lets thread 1 read slot 7 slowly while
 the learner fills it. `test_words_of_a_program_in_front_of_a_race` goes on behind a mark that is missing, also if the first object of the race is bad. The proofs are `told`, `agree` and `taker`.
 
+**The beginning and the end of things.** `test_what_waits_for_the_win` begins a race with a bridge and sends at once: what fits before the rules lead arrives whole, and one byte more per object costs at least one of them, which is told. Then the same without a pause, in eight phases between the two threads; this test corrected a limit that had been written down too small.
+`test_bits_too_many_at_the_ends_of_a_frame` lets a program check frames by each of the 16 CRCs, with equal bits too many or too few in front and behind, and goes to 31, 127 and 254 of them and one less; the periods of the CRC-16 are counted in `tests/test_race.py`. And each race of `tb/board.py` looks at the order of its frames now (`out_of_turn`), on the RTL as well:
+no frame stands in the middle of another lead. Six broken models are its controls, two of them behind a hostile line. One of these had to be replaced, because it stopped the lane, so that the attack failed for another reason than the one it was there for. The proofs are `early`, `dict` and `leads`.
+
 ## AI-assisted verification, and what is new in the architecture
 
 **Who did what.** A person set the goals, owns the result and has to defend it. An AI coding agent (Claude) wrote most of the RTL, the model, the tests and the proofs from task descriptions. A second model from another vendor (Gemini, through the `agy`

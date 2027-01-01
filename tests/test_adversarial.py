@@ -649,6 +649,19 @@ def squeezed(race):
         n.merged = n.want
 
 
+def reopens(race):
+    """A leader says again that it has won, whenever it has a bad report."""
+    for t, n in enumerate(race.lane):
+        if race.leads[t] and n.errs:
+            n.first = 1
+
+
+def unannounced(race):
+    """A slot wins, and no frame says so."""
+    for n in race.lane:
+        n.first = 0
+
+
 def nothing_to_say(job):
     change, seed = job
     with pytest.MonkeyPatch.context() as m:
@@ -657,13 +670,15 @@ def nothing_to_say(job):
         return why(adv.draw("hostile_race", seed))
 
 
-def test_every_frame_has_a_reason():
-    """The controls of `has_a_reason` in tb/board.py: a frame without a payload is the last one of its lane or tells of a loss, and one with two objects has two bytes."""
-    jobs = [(change, seed) for change in (None, chatty, squeezed) for seed in range(6)]
+def test_every_frame_has_a_reason_and_a_place():
+    """The controls of `has_a_reason` and `out_of_turn` in tb/board.py: a frame without a payload is the last one of its lane or tells of a loss, and one with two objects has two bytes; and a host that opens something with bit 0 and closes
+    it with bit 1 never has two open."""
+    controls = {chatty: "a frame without a reason", squeezed: "a frame without a reason", reopens: "in the middle of another lead", unannounced: "in the middle of another lead"}
+    jobs = [(change, seed) for change in (None, *controls) for seed in range(6)]
     results = dict(zip(jobs, parallel(nothing_to_say, jobs)))
     assert not [r for (change, _), r in results.items() if change is None and r], "it has to pass as it is, or a failure means nothing"
-    for change in (chatty, squeezed):
-        assert any("a frame without a reason" in results[change, seed] for seed in range(6)), change.__name__
+    for change, text in controls.items():
+        assert any(text in results[change, seed] for seed in range(6)), change.__name__
 
 
 def test_nobody_reads_half_a_rule():

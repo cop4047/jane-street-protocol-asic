@@ -32,6 +32,12 @@
 `ifdef TOLD_ALONE                           // and told_props.sv
 `define NO_REACH
 `endif
+`ifdef LEADS_ALONE                          // and leads_props.sv
+`define NO_REACH
+`endif
+`ifdef EARLY_ROOM                           // and early_props.sv
+`define NO_REACH
+`endif
 `ifdef LAG_SUM                              // and here
 `define NO_REACH
 `endif

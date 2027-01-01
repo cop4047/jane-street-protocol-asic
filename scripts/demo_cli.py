@@ -14,7 +14,7 @@
 What runs here are the programs of examples/ on model/emu_model.py, the reference that the RTL is compared with in every clock (docs/VERIFICATION.md).  It is not the RTL, and not a chip.
 The devices are those of the testbench, tb/board.py.  They stay inside the limits of docs/FIRMWARE.md; above all, the signals that the learner has to measure have no pauses inside a byte or
 between two that are not whole bits.  With such pauses the rate can be up to 5 % wrong, and it takes longer or never settles.  Every answer is compared with what the devices have really sent; the exit code is 1 if a check fails:
-a wrong verdict, a rule that is not read back as it was written, half a rule while one is replaced, a time or a wait beyond what is proven, an empty frame without a reason, bytes lost for lack of space behind the first frame of a lead, or a device of which not even the last quarter arrives whole.  Rules that lead by mistake for a while are listed, and are no failure.
+a wrong verdict, a rule that is not read back as it was written, half a rule while one is replaced, a time or a wait beyond what is proven, an empty frame without a reason, frames of two leads that mix, bytes lost for lack of space behind the first frame of a lead, or a device of which not even the last quarter arrives whole.  Rules that lead by mistake for a while are listed, and are no failure.
 """
 import argparse
 import json
@@ -29,9 +29,10 @@ for _d in ("tb", "model", "toolchain"):
     sys.path.insert(0, os.path.join(ROOT, _d))
 
 import asm  # noqa: E402
-from board import CLK, Talk, uart_decode, words_of  # noqa: E402
+from board import CLK, Talk, out_of_turn, uart_decode, words_of  # noqa: E402
 from do_parser import Parser  # noqa: E402
-from emu_model import Emu  # noqa: E402
+from emu_model import Emu, Rules, crc_step  # noqa: E402
+import isa  # noqa: E402
 from rules import CODES, MODES, ROLES, Rule  # noqa: E402
 
 LEARN_ARM, SLOT_LEARNED = 1, 7
@@ -199,7 +200,27 @@ def show_rules(seed, out):
         what = f"{rule.mode:12} {rule.code:10} {rate_text(rule):15} {rule.bits} bits {'msb' if rule.msb else 'lsb'}  {rule.crc or 'no crc':15} {roles_text(rule.pins)}" if rule else "empty: the learner puts its verdict here"
         out(f"slot {slot}  DO {got[1] >> 8:#04x}  {' '.join(f'{w:04x}' for w in got)}  {what}{'' if right else '    WRONG'}",
             kind="rule", slot=slot, do=got[1] >> 8, words=got, ok=right)
+    for slot, rule in sorted(rules.items()):
+        if rule and rule.crc:
+            ok &= ends(slot, rule, read_back(chip, slot), out)
     return replace_while_read(chip, 5, rules[5], out) and ok
+
+
+def ends(slot, rule, words, out):
+    """What the CRC of a rule is worth at the ends of a frame, tried with what a receiver reads from its slot: a byte 00 or ff too many, in front and behind."""
+    e = Rules()
+    e.slots[slot] = words
+    poly, begin, left = (e.read(slot, isa.SIGS[r]) for r in ("r_poly", "r_init", "r_left"))
+
+    def over(crc, data):
+        for bit in (b >> i & 1 for b in data for i in range(8)):
+            crc = crc_step(crc, poly, bit)
+        return crc
+    unseen = [f"{extra:02x} {where}" for where, start in (("in front", begin), ("behind", left)) for extra in (0x00, 0xFF) if over(start, [extra]) == start]
+    right = unseen == [f"00 {where}" for where, safe in (("in front", "+ones" in rule.crc), ("behind", "+inv" in rule.crc)) if not safe]
+    out(f"slot {slot}  {rule.crc}: a byte 00 or ff too many at an end of a frame is {'not noticed if it is ' + ' or '.join(unseen) if unseen else 'always noticed'}; as the proof says" + ("" if right else "    WRONG"),
+        kind="ends", slot=slot, crc=rule.crc, unseen=unseen, ok=right)
+    return right
 
 
 READER = """
@@ -325,6 +346,12 @@ def stream(seed, out, capture=None):
     ok &= right
     out(f"{len(bare)} frames have no payload, and each one says why: {sum(f.lost_lead for f in bare)} x the last one of a lead, {sum(f.lost and not f.lost_lead for f in bare)} x all lost; there is no other reason, that is proven" + ("" if right else "    WRONG"),
         kind="bare", count=len(bare), ok=right)
+    # What a host can do with bits 0 and 1: open something for each lead and close it again.  Two lanes share the line, and still the frames of two leads never mix
+    stray, begun, ended = out_of_turn(frames), sum(f.won for f in frames), sum(f.lost_lead for f in frames)
+    right = stray is None and begun - ended in (0, 1)
+    ok &= right
+    out(f"{begun} leads, one behind the other: each begins with bit 0, {ended} have ended with bit 1{', and the last one goes on' if begun > ended else ''}; frames of two leads never mix, that is proven" + ("" if right else "    WRONG"),
+        kind="leads", begun=begun, ended=ended, ok=right)
     # What it costs that nothing good is thrown away: a lane that has lost tries no other rule before its last frame is out
     longest = {both: max((n for n, b in chip.waits if b == both), default=0) for both in HELD}
     right = bool(chip.waits) and all(n <= HELD[both] * BAUD + 4 for both, n in longest.items())

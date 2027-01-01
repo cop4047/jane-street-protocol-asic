@@ -12,7 +12,7 @@ import cocotb
 
 from lockstep import Lockstep
 import asm
-from board import uart_decode
+from board import out_of_turn, uart_decode
 from do_parser import Parser
 from emu_model import CRCS, FRAME, HUNT, Emu, Learner
 from signals import KINDS, Board, leap, slow_line
@@ -1455,14 +1455,111 @@ async def test_how_long_a_lane_that_has_lost_waits(dut):
             clocks, _, fill, late = max(x for x in found if x[1] == both)
             await start_again(ls, (rules, "halt"), 20)
             await start_again(ls, lost_twice(fill, late, bit), 0)
-            was, held, done = [False] * 2, [[0, False], [0, False]], []
+            was, held, done, line = [False] * 2, [[0, False], [0, False]], [], []
             for _ in range(600 * bit + 200):
                 await ls.clock()
                 done += held_clocks(ls.emu.race, was, held)
+                line.append(int(dut.uo_out.value) >> 6 & 1)
+            frames = Parser().feed(bytes(uart_decode(line[line.index(1):], bit)[0]))
+            assert out_of_turn(frames) is None and len({f.lane for f in frames}) == 2, (bit, [str(f) for f in frames])      # formal/leads_props.sv: here one lane has won while the other one still sends
             assert all(c <= (540 if b else 310) * bit + 4 for _, c, b in done), (bit, done)
             worst[bit, limit] = max(c for _, c, b in done if b == both)
     dut._log.info(f"{ls.compared} clocks compared, {worst}")
     assert all(clocks > limit * bit - 4 * bit - 60 for (bit, limit), clocks in worst.items()), f"{worst}: the limit is larger than it has to be, or this test does not go there"
+
+
+CRC_RULES = {"crc16": 0x1F00, "crc8": 0x1400, "clocked": 0, "plain": 0}
+
+
+def one_rule(kind, slot=0):
+    return f"sput race, RACE_SLOT | {slot} << 8\nsput rule_d, 300\nsput rule_n, 1\nsput rule_line, {0x8102 if kind == 'clocked' else 0x8002}\nsput rule_frame, {CRC_RULES[kind]}"
+
+
+@cocotb.test()
+async def test_what_waits_for_the_win(dut):
+    """formal/early_props.sv on the chip: objects that begin with the race, when nobody leads yet.  Two of them win if they have a CRC or the rules are clocked, eight if not, and until then all of them have to fit into the bridge.
+    Up to 8 bytes do, with a CRC-8 or without one, 9 with a CRC-16, and 2 of a plain rule.  With one byte more those that do not fit any more are lost as a whole, and thread 1 is told.
+    If more of them follow without a pause, and thread 1 takes a word as often as a byte comes, what has waited has to leave one word free."""
+    ls, seen = await begin(dut), Counter()
+    for kind, crc, wins, most, steady in (("crc16", 2, 2, 9, 9), ("crc8", 1, 2, 8, 8), ("clocked", 0, 2, 8, 7), ("plain", 0, 8, 2, 1)):
+        await start_again(ls, (f"{one_rule(kind)}\nhalt", "halt"), 15)
+        for size in (most - 1, most, most + 1):                  # as fast as a program can say it, and then silence
+            report = "RACE_PROOF" if crc else "RACE_GOOD"
+            send = f"sput race, RACE_ON | RACE_BRIDGE\nmov z, {wins}\no: mov x, {size}\nl: sput do, y\nadd y, y, 1\ndjnz x, l\nsput race, {report}\ndjnz z, o\n"
+            send += f"mov x, 60\nw: djnz x, w\nsput do, 0xE0\n{'sput do, 0xE1' + chr(10) if crc else ''}{'sput do, 0xE2' + chr(10) if crc == 2 else ''}sput race, {report}\nh: jmp h"
+            await start_again(ls, (send, "l: sget y, bridge\nbbc y, 15, l\npush y\npush y.h\njmp l"), 0)
+            got, early = [], 0
+            for _ in range(wins * (3 * size + 4) + 260):
+                rx = ls.emu.rx[1]
+                if not rx.empty:
+                    got.append(rx.q[0])
+                await ls.clock(thr=1, pop=not rx.empty)
+                early += bool(got) and not any(ls.emu.race.leads)
+            words, objects, now = list(zip(got[::2], got[1::2])), [], []
+            for byte, high in words:
+                now.append((byte, high >> 6 & 1))
+                if high & 1:
+                    objects.append(now)
+                    now = []
+            fits = size <= most
+            want = [[size * n + i & 0xFF for i in range(size - crc)] for n in range(wins if fits else (16 - size) // (size - crc) + 1)] + [[0xE0]]
+            assert not early and not now and [[b for b, _ in o] for o in objects] == want, (kind, size, objects)
+            assert [h for o in objects for _, h in o] == [0] * (len(words) - 1) + [int(not fits)], "what is missing is told, in front of the next object"
+            seen[kind, "fits" if fits else "is lost"] += 1
+        # a byte every eight clocks without a pause, and a thread 1 that takes a word as often, in each phase
+        for size, whole in ((steady, True), (steady + 1, False)):
+            send = f"sput race, RACE_ON | RACE_BRIDGE\nmov per, 8\nmov x, {size}\ntstart\nl: wait tick\nsput do, y\nadd y, y, 1\ndjnz x, l\nsput race, {report}\nmov x, {size}\njmp l"
+            lost = []
+            for phase in range(8):
+                await start_again(ls, (send, "nop\n" * (phase + 1) + "mov per, 8\ntstart\nl: sget y, bridge\nwait tick | jmp l"), 0)
+                cut = False
+                for _ in range(8 * size * (wins + 12)):
+                    await ls.clock()
+                    cut |= bool(ls.emu.race.bridge.cut)
+                assert ls.emu.race.leads[0]
+                lost.append(cut)
+            assert not any(lost) if whole else any(lost), (kind, size, lost)
+            seen[kind, "goes on" if whole else "is too fast"] += 1
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert len(seen) == 16
+
+
+@cocotb.test()
+async def test_bits_too_many_at_the_ends_of_a_frame(dut):
+    """The last part of formal/dict_props.sv on the chip: a program checks frames by the rule of its slot, for each of the 16 CRCs, and the frames have bits too many or too few in front or behind, all of them equal.
+    Nobody notices zeros in front if the CRC begins with zeros, or behind if it is not inverted; otherwise the register has to come back to where it was, after 31 bits or 127, and 254 for ones.  CRC-16 does so after 32,767: tests/test_race.py."""
+    rng, ls, seen = random.Random(f"ends-{SHARD}"), await begin(dut), Counter()
+    program = "sget cfg, r_cfg\nsget polyl, r_poly\nf: sget crcl, r_init\nb: wait rise ui2 | in\nbpl ui1, b\nsget y, r_left\nxor y, y, crcl\npush y\npush y.h\njmp f"
+    for h in range(SHARD % 2, 16, 2) if SHARD else range(16):
+        (width, poly), ones, inverted = CRC[h >> 2], h >> 1 & 1, h & 1
+        await start_again(ls, (f"{one_rule('plain')}\nsput rule_frame, {0x1000 | h << 8}\nhalt", "halt"), 15)
+        await start_again(ls, (program, "halt"), 8)
+        period = {0: {5: 31}.get(width, 127), 1: {5: 31}.get(width, 254)}
+        for behind in range(2):
+            for bit in range(2):
+                comes_back = 1 if not bit and not (inverted if behind else ones) else period[bit]      # from 0 a zero leads to 0
+                there_and_back = width == 5 or (width < 16 and ((h >> 1) % 2 == behind if not bit else ones and inverted and not behind))        # the long ones, of the 8 and 15 bits not each at both ends
+                for k in (-8, -1, 0, 1, 8, *((period[bit] - 1, period[bit]) if there_and_back else ())):
+                    message = [rng.getrandbits(1) for _ in range(12)]
+                    if k < 0 and not behind:
+                        message = [bit] * -k + message
+                    frame = with_crc(message, width, poly, ones, inverted)
+                    if k < 0 and behind:                         # a frame that ends with such bits: one is looked for
+                        while frame[k:] != [bit] * -k:
+                            frame = with_crc([rng.getrandbits(1) for _ in range(20)], width, poly, ones, inverted)
+                    frame = (frame[:k] if behind else frame[-k:]) if k < 0 else frame + [bit] * k if behind else [bit] * k + frame
+                    await send(ls, frame)
+                    got = []
+                    for _ in range(14):
+                        rx = ls.emu.rx[0]
+                        if not rx.empty:
+                            got.append(rx.q[0])
+                        await ls.clock(thr=0, pop=not rx.empty)
+                    passes = got == [0, 0]
+                    assert len(got) == 2 and passes == (k % comes_back == 0), (h, "behind" if behind else "in front", bit, k, got)
+                    seen["whole" if not k else "passes" if passes else "is noticed"] += 1
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert min(seen.values()) > 10 and len(seen) == 3
 
 
 @cocotb.test()

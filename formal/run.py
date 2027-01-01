@@ -55,6 +55,7 @@ PROOFS = {
     "age": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "age_props.sv"], cover=92, define="STREAM_ALONE -D AGE_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # and how old they can be
     "told": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "told_props.sv"], cover=122, define="STREAM_ALONE -D TOLD_ALONE", witness="WITNESS", search=False),      # its holes, as the host sees them
     "held": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "held_props.sv"], cover=122, define="STREAM_ALONE -D HELD_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # how long a lane that has lost waits
+    "leads": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "leads_props.sv"], cover=150, define="STREAM_ALONE -D LEADS_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # the frames of two leads never mix
     "resync": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "resync_props.sv"], cover=60, define="STREAM_ALONE", search=False),      # a serial port that is not told when a race ends
     # when nothing is lost: bytes so many bits of uo6 apart, in objects of up to so many bytes
     **{f"enough_{most}": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "enough_props.sv"], cover=60, define=f"STREAM_ALONE -D ENOUGH_MOST={most} -D ENOUGH_APART={apart}", witness="ENOUGH_SIGNAL", search=False, engine="smtbmc bitwuzla")
@@ -64,6 +65,7 @@ PROOFS = {
     "taker": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "taker_props.sv"], cover=30, define="BRIDGE_ALONE", engine="smtbmc bitwuzla"),      # the same words, from the far end
     "pace": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=40, define="BRIDGE_ALONE -D PACE_MOST=15", engine="smtbmc bitwuzla"),      # how fast thread 1 has to be
     "lag": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "lag_props.sv"], cover=40, define="BRIDGE_ALONE -D LAG_SUM=15", engine="smtbmc bitwuzla"),      # how far it may fall behind
+    "early": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "early_props.sv"], cover=44, define="BRIDGE_ALONE -D EARLY_ROOM=16", engine="smtbmc bitwuzla"),      # what waits for the win
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
     "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
@@ -83,6 +85,7 @@ PROOFS = {
     # controls: these have to fail, and at this assertion
     "pace_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=30, define="BRIDGE_ALONE -D PACE_MOST=16 -D PACE_SIGNAL", fails="u_pace.p_room"),      # one byte more is too much
     "lag_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "lag_props.sv"], cover=26, define="BRIDGE_ALONE -D LAG_SUM=16", fails="u_lag.l_room", engine="smtbmc bitwuzla"),
+    "early_17": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "early_props.sv"], cover=26, define="BRIDGE_ALONE -D EARLY_ROOM=17 -D EARLY_SIGNAL", fails="u_early.e_room", engine="smtbmc bitwuzla"),
     "whole_once": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_ONCE", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # the rule is written once, from word 0 on
     "whole_lost": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_LOST", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # thread 0 writes into another slot in the same clock
     "reread_four": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=14, define="REREAD_FOUR", fails="u_reread.r_four", engine="smtbmc bitwuzla"),      # four words, and a pause between two of them
@@ -477,6 +480,16 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "thread 1 goes on when its slot gets a verdict": ("agree", "proto_race.sv", "|| drain[l] || (install && l == 1));", "|| drain[l]);"),
     "a verdict arrives when thread 1 has started again": ("agree", "rule_dict.sv", "            if (install) begin", "            late <= install;\n            if (late) begin", "    logic [511:0] mem; ", "    logic late = 1'b0;\n    logic [511:0] mem; "),
     "thread 0 takes an odd slot": ("agree", "proto_race.sv", "else if (out[l] || drained[l])    slot[l] <= {nxt[l], 1'(l)};", "else if (out[l] || drained[l])    slot[l] <= {nxt[l], 1'(l) ^ (&nxt[l])};"),
+    # the leads of two lanes, what waits for a win, and how soon it comes
+    "a new leader does not wait for the last frame of the old one": ("leads", "do_stream.sv", "assign pick = drain[!leader] ? !leader : leader;", "assign pick = (drain[!leader] && !(lead[leader] && want[leader])) ? !leader : leader;"),
+    "a bad report makes a lane forget that it has won": ("leads", "do_stream.sv", "first[l]  <= win[l] || (first[l] && !begins);", "first[l]  <= win[l] || (first[l] && !begins && !bad[l]);"),
+    "a first frame without a payload does not count": ("leads", "do_stream.sv", "first[l]  <= win[l] || (first[l] && !begins);", "first[l]  <= win[l] || (first[l] && !(begins && ready[l] != 5'd0));"),
+    "a lane is done with the frame in which it has lost the lead": ("leads", "do_stream.sv", "assign drained = {done && flags[1] && src, done && flags[1] && !src};", "assign drained = {done && drain[1] && src, done && drain[0] && !src};"),
+    "before the lead the bridge has room for 15": ("early", "thread_bridge.sv", "wire         room  = !level[4];", "wire         room  = !level[4] && !(on && !lead && (&level[3:0]));"),
+    "what has waited is seen with the next report": ("early", "thread_bridge.sv", "if ((lead || win) && !drop) vp <= cp_n;", "if (((lead && good) || (win && good)) && !drop) vp <= cp_n;"),
+    "a CRC is worth three points": ("joint", "proto_race.sv", "score[l] + (sure ? 4'd4 : 4'd1);", "score[l] + (sure ? 4'd3 : 4'd1);"),
+    "the sender has points, too": ("joint", "proto_race.sv", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2] && !sends;", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2];"),
+    "a good word is no sign of life": ("joint", "proto_race.sv", "wire   alive    = works[l] || bad[l]", "wire   alive    = (works[l] && lead[l]) || bad[l]"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }
 

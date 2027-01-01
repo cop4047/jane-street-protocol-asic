@@ -94,6 +94,29 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 A UART makes an object of every byte, and each takes at least 10 of its bits. So `uo6` needs 2.6 times its rate, and a little more: the distance is the one between two `sput do` of the receiver, which follow the edges of the signal and move with them by a clock or two. With 3 Mbaud on `uo6` that is enough for a UART of 1.1 Mbaud without pauses. It is proven for any signal that keeps the distance (`enough_8` to `enough_13`, docs/ARCHITECTURE_WHITEPAPER.md, section 4.3), and signals that are 1 to 3 bits closer do lose a byte.
 Objects of 14 bytes have no such number: they fit, but one that waits beside them can be too much. A signal that is faster only for a while, or that has pauses between its objects, can do with less.
 
+**What the search costs behind a bridge.** Until the rules of thread 0 lead, every good object waits in the 16 words of the bridge. So the first objects of a device arrive whole only if all of those that win fit, without their CRC, and the CRC of the last one:
+
+| Rules of the device | Objects that win | Bytes of an object, with its CRC | The same, if more objects follow without a pause |
+|---|---:|---:|---:|
+| CRC-16 | 2 | 9 | 9 |
+| CRC-8 | 2 | 8 | 8 |
+| clocked, without a CRC | 2 | 8 | 7 |
+| a UART without a CRC | 8 | 2 | 1 |
+
+Of larger ones those that do not fit any more are lost as a whole, and the word behind them says so. For the last column thread 1 has to take one word between any two bytes, from the win on, and what has waited has to leave one word free. It is proven for an empty bridge and for reports that are all good (`early`, docs/ARCHITECTURE_WHITEPAPER.md, section 4.4), and one byte more is too much. It counts from the first object that `race.s`
+receives by the right slot: what went by while it tried other slots is lost in any case. `bridge.s` sends frames of its own around the bytes and does not always take a word for each one; the third column holds for it, the last one does not have to.
+
+**Which CRC a rule should have,** if the protocol leaves a choice: one that begins with ones and is sent inverted (`+ones+inv`). A receiver that begins too early or ends too late sees bits too many, and on a line that rests or hangs they are all equal. So many of them, in front of a frame or behind it, nobody notices, nor as many that are missing; any smaller number is always noticed:
+
+| CRC | zeros | ones |
+|---|---:|---:|
+| CRC-5 | 31 | 31 |
+| CRC-8 | 127 | 254 |
+| CRC-15 | 127 | 254 |
+| CRC-16 | 32,767 | 65,534 |
+
+**Without `+ones` a single zero too many in front is not noticed, nor is any number of them, and without `+inv` the same is true behind the frame.** A byte `00` can then be added or lost there, and the CRC fits. That is a property of every such CRC and not of this chip (proven for the numbers that a receiver gets from the dictionary: `dict`). `python3 scripts/demo_cli.py rules` tries it for its rules.
+
 Both threads of `usb_ls.s` only build and check packets. Which packet follows which, addresses, retries and the 1 ms frames are the business of the host, and so is the turnaround time: a USB device has to answer
 within a few bit times, for which the packet has to be in the FIFO in time, or the program has to be extended. Ethernet and USB also need their analogue parts outside the chip: a line driver,
 transformer and comparator, or the resistors of a USB port.

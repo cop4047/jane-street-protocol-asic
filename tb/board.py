@@ -1601,6 +1601,18 @@ def has_a_reason(frame):
     return frame.lost or len(frame.payload) >= (2 if frame.merged else 0 if frame.lost_lead else 1)
 
 
+def out_of_turn(frames):
+    """The first of these frames that does not belong where it is, or None.  docs/ISA.md, section 7: a lead is a frame with bit 0, others of the same lane, slot, DO_ID and mode without it, and one with bit 1; and only then the next lead
+    begins.  Bits 0 and 1 can be in one frame.  Only for the frames of one race, from its beginning on.  Proven: formal/leads_props.sv."""
+    now = None
+    for f in frames:
+        who = f.lane, f.slot, f.do_id, f.mode
+        if f.won != (now is None) or now not in (None, who):
+            return f
+        now = None if f.lost_lead else who
+    return None
+
+
 class Race(Scenario):
     """examples/race.s: one device after the other on ui0 to ui3, each with another protocol, and what comes out of uo6.
 
@@ -1661,6 +1673,7 @@ class Race(Scenario):
         out = parser.feed(bytes(got))
         assert not parser.skipped and not parser.damaged and not parser.buf, "something on uo6 is no frame"
         assert all(map(has_a_reason, out)), f"a frame without a reason: {next(f for f in out if not has_a_reason(f))}"
+        assert out_of_turn(out) is None, f"a frame in the middle of another lead: {out_of_turn(out)}"
         return out
 
     @staticmethod

@@ -179,8 +179,8 @@ def run(file, text):
             f.write(text)
         for test in TESTS[file]:
             try:
-                r = subprocess.run([sys.executable, "run.py", *test], cwd=TB, env=dict(os.environ, RTL_DIR=src), stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True, errors="replace", timeout=TIMEOUT_S)
+                r = subprocess.run([sys.executable, "run.py", *test], cwd=TB, env=dict(os.environ, RTL_DIR=src), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   stdin=subprocess.DEVNULL, text=True, errors="replace", timeout=TIMEOUT_S)          # at a $stop vvp asks what to do, and would wait for an answer
             except subprocess.TimeoutExpired:
                 return "undecided", f"{' '.join(test)}: no result in {TIMEOUT_S} s"
             if re.search(r"passed, FAILED: \[", r.stdout):

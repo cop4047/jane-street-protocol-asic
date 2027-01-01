@@ -15,11 +15,12 @@ IDLE = 1 << CS_N
 
 
 class Host:
-    """Bit-bangs SPI mode 0.  `half_ps` is half an SCK period; it need not have anything to do with the core clock."""
+    """Bit-bangs SPI mode 0.  `half_ps` is half an SCK period; it need not have anything to do with the core clock, whose period is `clk_ps`."""
 
-    def __init__(self, dut, half_ps):
+    def __init__(self, dut, half_ps, clk_ps):
         self.dut = dut
         self.half = half_ps
+        self.fastest_answer = 3 * clk_ps  # docs/HOST.md: to the chip up to clk / 4, from the chip up to clk / 6
         self.lead, self.gap = 4 * half_ps, 8 * half_ps          # CS# low before the first SCK, and high between transactions
         self.pins = IDLE                  # what the host drives on ui[7:5]
         self.user = 0                     # what the test drives on ui[4:0]
@@ -59,6 +60,8 @@ class Host:
 
     async def command(self, op, thread=0, data=()):
         """One transaction.  Returns the byte that came back with the command and those that came back with the data."""
+        # Faster, the first bit of each answer is sampled before the answer is there.  It is a 0 then, which looks right most of the time.
+        assert op not in (STATUS, RPROG, POP, ID) or self.half >= self.fastest_answer, "answers are promised up to clk / 6 only"
         await self.select()
         first = await self.bits(op << 4 | thread)
         rest = [await self.bits(b) for b in data]

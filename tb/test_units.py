@@ -10,7 +10,7 @@ import cocotb
 
 from lockstep import Lockstep
 import asm
-from emu_model import CRCS, HUNT, Learner
+from emu_model import CRCS, FRAME, HUNT, Learner
 from signals import KINDS, Board, leap, slow_line
 
 SHARD = int(os.environ.get("SHARD", "0"))
@@ -481,6 +481,8 @@ class Watch:
         self.seen["on"] += r.on and not on
         self.seen["off" + (" during a frame" if sending else "") + ("" if all(run) else ", a thread was stopped")] += on and not r.on
         self.seen["learner armed"] += arm
+        self.seen["refused: a clock without a frame"] += asked and not learned and learner.ok and learner.mode == 1 and learner.code == 0 and FRAME not in learner.role
+        self.seen["learned: a pair"] += learned and learner.mode in (2, 3)
         self.seen["a verdict is refused"] += asked and r.on and not r.learning and not r.locked and not learned
         self.seen["learned: " + ("clocked" if learner.mode == 1 else "not clocked") + (", second try" if not r.flip else "")] += learned
         return kill, arm, learned
@@ -562,7 +564,8 @@ async def test_race_corners(dut):
     watch = Watch(ls.emu.race)
     want = [f"lane {t}: a bad word instead of the win" for t in range(2)] + ["lane 1 wins with 15 against 15, by its proof", "both good, lane 0 wins with 15",
                                                                              *(f"a verdict while lane {t} waits" for t in range(2)), "a verdict is refused",
-                                                                             *(f"lane {t} says after 64 edges that lost bytes were good" for t in range(2)), "learned: not clocked"]
+                                                                             *(f"lane {t} says after 64 edges that lost bytes were good" for t in range(2)), "learned: not clocked",
+                                                                             "learned: a pair", "refused: a clock without a frame"]
 
     async def rules(valid, slots, plain=False, more=""):
         """Fills the dictionary, and says which slots the lanes have before the race."""
@@ -602,7 +605,7 @@ async def test_race_corners(dut):
         for c in range(260):
             await ls.clock(ui=(c // 5 & 1) * rng.randrange(16))
     # The learner answers while the last frame of a lane is still on the line, or nobody can use the answer.  Last: a leader for whose bytes there is no space.
-    for lane, kind in [(0, "uart"), (1, "uart"), (None, "usb"), (1, "usb"), (None, "uart"), (0, "no space"), (1, "no space")]:
+    for lane, kind in [(0, "uart"), (1, "uart"), (None, "usb"), (1, "usb"), (None, "uart"), (0, "no space"), (1, "no space"), (None, "i2c"), (None, "rs485")]:
         await rules((), (0, 1))
         await ls.load(0, asm.assemble("sput baud, 24\nhalt").words[0])
         await ls.clock(run=3)
@@ -619,7 +622,7 @@ async def test_race_corners(dut):
             assert ls.emu.race.leads[lane], "it has only lost some bytes"
             continue
         queue = [] if lane is None else [1, 0x81] * 13 + [0x84] * 2
-        wave = Board(kind, 6 if kind == "usb" else 4.4, rng.random(), .3).waveform()
+        wave = Board(kind, {"usb": 6, "i2c": 8}.get(kind, 4.4), rng.random(), .3).waveform()
         for level in (wave * 3)[:7500]:
             h = {"thr": lane, "push": queue.pop(0)} if queue and not ls.emu.tx[lane].full else {}
             await ls.clock(ui=level | rng.getrandbits(4) << 4, **h)

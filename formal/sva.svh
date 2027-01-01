@@ -26,6 +26,9 @@
 `ifdef AGE_ALONE                            // `stream` has the covers of stream_props.sv; age_props.sv has its own
 `define NO_REACH
 `endif
+`ifdef HELD_ALONE                           // and held_props.sv
+`define NO_REACH
+`endif
 `ifdef LAG_SUM                              // and here
 `define NO_REACH
 `endif

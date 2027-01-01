@@ -405,7 +405,7 @@ the receiver and `examples/rules.s` fills the dictionary.
 | `rule_line` | bits per word, 0 means 16 | 11:10 line code, 9:8 redundancy mode, both as in `learn` | role of each pin, as in `roles` |
 | `rule_frame` | 15 data inverted, 14 clock inverted, 13 highest bit first, 12 there is a CRC | 11:8 which one, as in `hunt` | sync header, for Manchester |
 
-`python3 toolchain/rules.py "slot=0 rate=115200 pins=data do=0x10"` calculates them. Reset clears the dictionary; stopping the threads does not. If both threads write a word in the same clock, thread 0 wins.
+`python3 toolchain/rules.py "slot=0 rate=115200 pins=data do=0x10"` calculates them. Reset clears the dictionary; stopping the threads does not. If both threads write a word in the same clock, thread 0 wins. A program that reads a rule while the other thread replaces it: docs/HOST.md, "Replace a rule".
 
 **During a race the pins have the names of their roles**, for each thread those of its own slot: `ui0` is the first data pin, `ui1` the clock, `ui2` the frame signal, `ui3` the other data pin, with the inversions of the rule
 on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More pins of a role than that are joined by OR, and an edge of any of them counts; `rules.py` refuses them. So one program serves every pin assignment.
@@ -418,7 +418,7 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
 * Score, 0 to 15: a good report is worth 1, or 4 if the CRC fits or the rules are clocked. It counts only if there are bytes, and `RACE_PROOF` only if there are more than those of the CRC, one for CRC-8 and two for CRC-16, which are taken off (one less if the end of the object was lost). A good report without that changes nothing: a lane that only finds empty frames keeps its slot. A bad report takes everything from a lane that does not lead, and 8 from the leader.
 * A lane wins with 8 points or more and 4 more than the other one; with 15 if only its rules are clocked or have a CRC; and, while nobody leads, with 15 in any case (lane 0 first). The race goes on behind the leader.
 * The leader loses the lead with a bad report at less than 8 points, after **64 edges** on `ui[3:0]` without a byte or a report that counts (here a good one also does if its bytes were lost for lack of space), or when the other lane wins. A line at rest is no reason. Its thread waits until its last frame is out and then
-  gets the next slot.
+  gets the next slot. That takes at most 310 bits of `uo6` and 4 clocks, 0.10 ms at 3 Mbaud, or 540 bits if the other lane was waiting already when this one lost.
 * The other lane gets its next slot after 4 bad reports, or after 256 edges without a sign of life (64 with clocked rules). It cannot win after 63 silent ones. Edges in the same clock count as one.
 * Behind 14 bytes without a report, or behind one that found no space, more of them are no sign of life, and both patiences are 256 edges. So a frame may be some 25 bytes long, and one that never ends does not keep a lane.
 * With `RACE_AUTO`: when nobody leads and both lanes have tried all of their slots, the learner measures. Its verdict becomes **slot 7**, whose DO_ID stays, and lane 1 takes it at once. If all slots have failed once more, it measures again, and the data of every

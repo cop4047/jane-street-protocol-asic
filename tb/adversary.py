@@ -17,6 +17,8 @@ specification allows, and says what still has to be true.
                     clock.  Whatever leads, uo6 has to stay readable and the dictionary has to stay as it is.  Then the host writes sound rules, without a reset, and the next race has to find them
     hostile_stop    the host stops one thread or both of a race with the bridge at any clock, most often when it hurts: an object is half received, words wait, a frame is on uo6, the slot has just won.  Then
                     both start again, without a reset.  Nothing of the life before may come out, neither on uo6 nor on the other side, and everything has to work as the first time
+    hostile_load    the host replaces rules with examples/rules.s again and again, stops in the middle of a load and begins another one, while thread 1 reads the same slots word by word.  It must never get a rule
+                    that the host has not sent, and never an older one behind a newer one
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
 
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
@@ -1423,6 +1425,151 @@ def hostile_stop(rng, seed, wide):
     return HostileStop(rules, [(slot, dict(objects=objects, gap=(60, 90), jitter=.3))], to, stops, seed)
 
 
+# The slots from 0 on, one after the other: the number of the slot and its four words, low byte first.
+QUICK = """
+        .equ MASK 0x7FF
+        .thread 1
+        mov x, RACE_SLOT
+next:   sput race, x
+        sget y, rule_d
+        sget z, rule_n
+        sget isr, rule_line
+        sget osr, rule_frame
+        push x.h
+        push y
+        push y.h
+        push z
+        push z.h
+        push isr
+        push isr.h
+        push osr
+        push osr.h
+        add x, x, 0x100
+        and x, x, MASK
+        jmp next
+"""
+# The same, but it waits for the host behind every word, and reads rule_d once more at the end
+PATIENT = """
+        .equ MASK 0x7FF
+        .thread 1
+        mov x, RACE_SLOT
+next:   sput race, x
+        push x.h
+""" + "".join(f"        sget y, {word}\n        push y\n        push y.h\n" for word in ("rule_d", "rule_n", "rule_line", "rule_frame", "rule_d")) + """
+        add x, x, 0x100
+        and x, x, MASK
+        jmp next
+"""
+
+
+class HostileLoad(Scenario):
+    limit = 2_000_000
+    believes = staticmethod(lambda words: words[0] != 0 and words[0] == words[-1 if len(words) == 5 else 0])         # when a reader takes the words for a rule: docs/HOST.md, "Replace a rule"
+
+    def __init__(self, loads, slots, patient, deaf, seed, push_rate=1.0, pop_rate=1.0, source=None):
+        """loads: [(slot, four words, so many of its bytes are sent before the host gives up, clocks until the stop, clocks until the next start)].  deaf: clocks in which the host reads nothing, now and then."""
+        super().__init__([("rules.s", None)], seed, push_rate, pop_rate)
+        self.words[1] = asm.assemble(source or (PATIENT if patient else QUICK), defines={"MASK": slots * 0x100 - 1}).words[1]
+        self.loads, self.slots, self.size, self.deaf = deque(loads), slots, 11 if patient else 9, deaf
+        self.history = [[] for _ in range(slots)]          # the rules that can be seen in each slot, in this order
+        self.last, self.left, self.plan, self.listens, self.quiet = {}, deque(), None, 0, None
+        self.settle, self.seen = 300, Counter()
+
+    @staticmethod
+    def bytes_of(slot, words):
+        """As Rule.replacing, for words that no toolchain would make."""
+        once = bytes([slot]) + b"".join(w.to_bytes(2, "little") for w in words)
+        return once[:1] + bytes(2) + once[3:] + once
+
+    def wires(self, uo, uio, oe):
+        return 0xFF, 0xFF
+
+    def next_load(self):
+        slot, words, sent, wait, rest = self.loads.popleft()
+        data = self.bytes_of(slot, words)
+        sent = min(sent, len(data))
+        self.left, self.now = deque(data[:sent]), (slot, words, len(data))
+        self.sent, self.plan = 0, [wait, rest] if sent < len(data) else None
+        self.last[slot] = words if sent == len(data) else None
+
+    def host(self, e):
+        if not self.left and self.plan is None and self.loads:
+            self.next_load()
+        if self.left and not e.tx[0].full and self.rng.random() < self.push_rate:
+            self.sent += 1
+            slot, words, size = self.now
+            if self.sent == size - 6:                      # the second time that rule_d is there: from now on it can be seen
+                self.history[slot].append(words)
+            return {"thr": 0, "push": self.left.popleft()}
+        if not self.left and self.plan and e.tx[0].empty:  # it gives up: thread 0 is stopped, and starts again with the next load
+            if self.plan[0] == 0:
+                self.plan[0] = -1
+                self.seen["stops"] += 1
+                return {"run": 2}
+            if self.plan[0] > 0:
+                self.plan[0] -= 1
+            elif self.plan[1]:
+                self.plan[1] -= 1
+            else:
+                self.plan = None
+                return {"run": 3}
+        if self.listens == 0 and self.rng.random() < .002:
+            self.listens = self.rng.randrange(1, self.deaf)
+        if self.listens:
+            self.listens -= 1
+        elif not e.rx[1].empty and self.rng.random() < self.pop_rate:
+            self.from_chip[1].append(e.rx[1].q[0])
+            return {"thr": 1, "pop": True}
+        return {}
+
+    def done(self):
+        if self.loads or self.left or self.plan is not None:
+            return False
+        if self.quiet is None:                             # rules.s has all of it in 300 clocks, and what the reader has in its hands then is old
+            self.settle -= 1
+            if not self.settle:
+                self.quiet = len(self.from_chip[1]) + 2 * self.size
+            return False
+        return len(self.from_chip[1]) >= self.quiet + (self.slots + 1) * self.size
+
+    def check(self, e):
+        got = self.from_chip[1]
+        reads = [(got[i], [got[i + k] | got[i + k + 1] << 8 for k in range(1, self.size, 2)]) for i in range(0, len(got) - self.size + 1, self.size)]
+        assert [slot for slot, _ in reads] == [i % self.slots for i in range(len(reads))], "the reader has lost its place"
+        newest, final = [0] * self.slots, {}
+        for n, (slot, words) in enumerate(reads):
+            whole = any(words[:4] == h for h in self.history[slot])
+            if not self.believes(words):
+                self.seen["empty" if words[0] == 0 else "refused"] += 1
+                self.seen["torn and refused"] += words[0] != 0 and not whole
+                final[slot] = None
+                continue
+            assert whole, f"read {n}, slot {slot}: {words[:4]} was never sent"
+            k = max(i for i, h in enumerate(self.history[slot]) if words[:4] == h)
+            assert k >= newest[slot], f"read {n}, slot {slot}: an old rule behind a new one"
+            self.seen["another rule"] += k > newest[slot]
+            self.seen["rules"] += 1
+            newest[slot], final[slot] = k, words[:4]
+        for slot, words in self.last.items():
+            assert words is None or final[slot] == words, f"slot {slot}: {final[slot]} at the end, and the last load was {words}"
+
+
+def hostile_load(rng, seed, wide):
+    slots, patient, loads, used = rng.choice((2, 2, 4, 8)), rng.random() < .5, [], set()
+    before = {}
+    for _ in range(rng.randrange(60, 200 if wide else 90)):
+        slot = rng.randrange(slots)
+        while (rate := rng.randrange(1, 1 << 16)) in used:
+            pass
+        used.add(rate)                                     # a patient reader needs rules that differ in rule_d: docs/HOST.md
+        if slot in before and not patient and rng.random() < .5:
+            rate = before[slot][0]
+        words = before[slot] = [rate] + [rng.getrandbits(16) for _ in range(3)]
+        gives_up = rng.random() < .3
+        loads.append((slot, words, rng.randrange(1, 18) if gives_up else 18, rng.choice((0, 1, 2, rng.randrange(40))), rng.choice((0, 1, rng.randrange(60)))))
+    return HostileLoad(loads, slots, patient, rng.choice((2, 50, 400)), seed, rng.choice((1.0, .5, .05)), rng.choice((1.0, .5, .1)))
+
+
 def stalled_host(rng, seed, wide):
     n = rng.randrange(6, 9)
     first = rng.randrange(n - 5)
@@ -1451,7 +1598,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target, hostile_stop)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target, hostile_stop, hostile_load)}
 
 
 def draw(kind, seed, wide=False):

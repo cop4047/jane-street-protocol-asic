@@ -56,6 +56,7 @@ Then from the first write on the slot is empty or has the whole new rule, wherev
 
 * **A stop does not empty the FIFO.** Bytes that `rules.s` has not taken would be the first ones of the next load, and everything behind them would be in the wrong place. Before a stop, wait until the FIFO to the thread is empty and a few clocks more; or let a program pull the rest, or reset the chip.
 * A program in thread 1 that writes rules itself loses a word if thread 0 writes one in the same clock, also into another slot, and is not told. Let only one thread write.
+* A program can read a slot while the other thread replaces it in this way. `sget` of `rule_d`, `rule_n`, `rule_line` and `rule_frame` in four clocks one after the other gives one rule, the old or the new one, if `rule_d` is not 0. With anything between them, read `rule_d` once more: if it is the same, the four belong together, but only if the new rule has another `rule_d` than the old one (proven: `reread`). This is not for slot 7 while a race with `RACE_AUTO` is on.
 
 ### Speed
 

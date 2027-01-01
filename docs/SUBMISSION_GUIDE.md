@@ -24,7 +24,7 @@ Python 3 is enough, without a package.
 ```
 python3 scripts/demo_cli.py                    # all three parts, at the same time in three processes
 python3 scripts/demo_cli.py learn              # the learner alone
-python3 scripts/demo_cli.py rules              # the dictionary: written by a program, read back by another
+python3 scripts/demo_cli.py rules              # the dictionary: written by a program, read back by another, and replaced while it is read
 python3 scripts/demo_cli.py stream --capture uo6.bin
 python3 toolchain/do_parser.py uo6.bin         # the same bytes, read by the parser that a host would use
 python3 scripts/demo_cli.py --seed 7 --json    # other pins, rates and data, for a script
@@ -51,9 +51,10 @@ The first line is what the device does, the second one what `examples/learn.s` h
 slot 2  DO 0x12  08aa 12bd 8820 1fd5  single       manchester 2.556 Mbit/s    8 bits lsb  crc16+ones+inv  ui2=data
 ...
 slot 7  DO 0x77  0000 7700 0000 0000  empty: the learner puts its verdict here
+Then slot 5 gets another rate while thread 1 reads it 76 times: 17 x old, 2 x empty, 57 x new; half a rule never, that is proven
 ```
 
-`toolchain/rules.py` makes the bytes of a rule, `examples/rules.s` puts them into the slot, and a second program reads the four words back. For a slot that is in use there is `rules.py --replace`: wherever the load stops, nobody sees half a rule (`whole`; docs/HOST.md, "Replace a rule").
+`toolchain/rules.py` makes the bytes of a rule, `examples/rules.s` puts them into the slot, and a second program reads the four words back. For a slot that is in use there is `rules.py --replace`: wherever the load stops, nobody sees half a rule (`whole`, and `reread` for a program that reads it word by word; docs/HOST.md, "Replace a rule"). The last line shows it: thread 0 takes the new rule from the host while thread 1 reads the slot.
 
 ### 3. The race and the data objects
 
@@ -88,6 +89,7 @@ One of these frames on the wire, 17 bytes, each with a start and a stop bit:
     CRC-8    aa                                              0x07 over DO_ID to payload; calculated here: aa
 Their times never go back: from 64 to 8466 us, the longest step 997 us
 When SLOT begins, TS is 3 to 14 us old; never more than 35 at this speed, that is proven
+3 times a lane has lost the lead, and its last frame was out after 9 us at most; never more than 31 at this speed, or 54 if the other lane waited already, that is proven
 566 frames, 6302 bytes on the line, 1208 of them payload; 0 frames say that bytes were lost
 ```
 
@@ -109,7 +111,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | Public repository, open source | [cop4047/jane-street-protocol-asic](https://github.com/cop4047/jane-street-protocol-asic) opened without a login on January 1, 2027 | **open**: no `LICENSE` file |
 | RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
-| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed eleven times in a row, the last time for `fd016e4`, below |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed twelve times in a row, the last time for `39345ad`, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
 | Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
 | Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
@@ -129,10 +131,10 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 |---|---|---|
 | Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone |
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
-| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | twelve kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, and a dictionary full of rules that nobody has checked |
+| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | thirteen kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, rules that are replaced while a program reads them, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| What do the three units promise, in short? | `python3 formal/run.py order age receiver told resync enough_8 taker pace pace_16 lag lag_16 dict whole whole_once whole_lost` | the far ends: what a host reads on `uo6`, in the order of time and how old, where something is missing, that its serial port finds back into step, and how far apart bytes have to come so that none is lost; what thread 1 collects from the bridge, how fast it has to be and how far it may fall behind; that nobody sees half a rule; what a rule means to a receiver and a sender, which damage its CRC always finds and how much gets past it |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 290 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| What do the three units promise, in short? | `python3 formal/run.py order age held receiver told resync enough_8 taker pace pace_16 lag lag_16 dict whole whole_once whole_lost reread reread_four reread_slow` | the far ends: what a host reads on `uo6`, in the order of time and how old, where something is missing, that its serial port finds back into step, and how far apart bytes have to come so that none is lost; what thread 1 collects from the bridge, how fast it has to be and how far it may fall behind; that nobody sees half a rule, neither the race nor a program that reads it word by word; how long a lane that has lost the lead waits; what a rule means to a receiver and a sender, which damage its CRC always finds and how much gets past it |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 296 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time; hours. `-k left-out` and the like select a kind |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
@@ -158,7 +160,7 @@ Until the race begins, and again when it has ended, `uo6` is low: it is an outpu
 
 The first two are done and have to pass again after every change in `src/`:
 
-1. **GDS.** README.md, "Layout", names eleven runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `fd016e4`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
+1. **GDS.** README.md, "Layout", names twelve runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `39345ad`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
 2. **Precheck.** The same runs, 6 to 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
 3. **`docs/info.md`.** The data sheet is there. The template checks it in `docs.yaml` (`tt_tool.py --check-docs`), which is missing here.

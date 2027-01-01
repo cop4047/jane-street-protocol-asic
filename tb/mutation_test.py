@@ -36,9 +36,9 @@ def units(*names):
 
 LEARNER, HUNTER = units("corner_values", "a_busier_pin_at_the_same_time", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
 DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once", "a_program_reads_the_whole_verdict")
-RACE = units("what_counts_as_a_command", "every_role_has_its_own_edges", "the_last_edge_of_a_silent_lane", "the_learner_at_the_wrong_moment", "race_soak", "race_corners", "a_reset_in_the_middle_of_a_race", "how_close_bytes_may_come", "a_load_that_stops_in_the_middle")
+RACE = units("what_counts_as_a_command", "every_role_has_its_own_edges", "the_last_edge_of_a_silent_lane", "the_learner_at_the_wrong_moment", "race_soak", "race_corners", "a_reset_in_the_middle_of_a_race", "how_close_bytes_may_come", "a_load_that_stops_in_the_middle", "a_rule_that_is_read_while_it_is_replaced", "how_long_a_lane_that_has_lost_waits")
 TALKS = [("protocols", f"test_race_{t}", "1") for t in ("faults_1", "unknown_2", "hot_1")]
-BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak", "thread_1_keeps_pace_with_thread_0", "how_far_thread_1_may_fall_behind") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
+BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak", "thread_1_keeps_pace_with_thread_0", "how_far_thread_1_may_fall_behind", "words_of_a_program_in_front_of_a_race") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
 PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
 TESTS = {
     "proto_thread.sv": CORE + HUNTER,          # the bits that it gives to the hunter

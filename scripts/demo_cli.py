@@ -14,7 +14,7 @@
 What runs here are the programs of examples/ on model/emu_model.py, the reference that the RTL is compared with in every clock (docs/VERIFICATION.md).  It is not the RTL, and not a chip.
 The devices are those of the testbench, tb/board.py.  They stay inside the limits of docs/FIRMWARE.md; above all, the signals that the learner has to measure have no pauses inside a byte or
 between two that are not whole bits.  With such pauses the rate can be up to 5 % wrong, and it takes longer or never settles.  Every answer is compared with what the devices have really sent; the exit code is 1 if a check fails:
-a wrong verdict, a rule that is not read back as it was written, bytes lost for lack of space behind the first frame of a lead, or a device of which not even the last quarter arrives whole.  Rules that lead by mistake for a while are listed, and are no failure.
+a wrong verdict, a rule that is not read back as it was written, half a rule while one is replaced, a time or a wait beyond what is proven, bytes lost for lack of space behind the first frame of a lead, or a device of which not even the last quarter arrives whole.  Rules that lead by mistake for a while are listed, and are no failure.
 """
 import argparse
 import json
@@ -36,6 +36,7 @@ from rules import CODES, MODES, ROLES, Rule  # noqa: E402
 
 LEARN_ARM, SLOT_LEARNED = 1, 7
 OLDEST = 340                                   # bits of uo6: so old is the time in a frame at most when it is fixed.  Proven: formal/age_props.sv
+HELD = {False: 310, True: 540}                 # and so long a lane that has lost the lead waits at most until its last frame is out; True: the other one waited already.  Proven: formal/held_props.sv
 BAUD = 6                                       # clocks per bit of uo6: 10 Mbaud.  The payload needs room for 9 bytes more in every frame
 ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}      # bytes of an object, with its CRC: with so many bits of uo6 from one byte to the next none is ever lost behind the first frame of a lead.  Proven: formal/enough_props.sv
 WORDS = ("rule_d", "rule_n", "rule_line", "rule_frame")
@@ -47,6 +48,7 @@ class Chip:
     def __init__(self):
         self.e, self.c = Emu(), 0
         self.levels, self.events, self.uo6, self.race_at = [1] * 4, deque(), [], 0
+        self.waits, self.waiting = [], {}      # [(clocks, whether the other lane waited already)] of the lanes that have lost the lead
         self.to_chip, self.from_chip = [deque(), deque()], [[], []]
 
     def load(self, name, defines=None):
@@ -77,6 +79,17 @@ class Chip:
                 self.uo6.append(self.e.uo_out >> 6 & 1)
             self.e.step(0xF0 | sum(v << i for i, v in enumerate(self.levels)), 0xFF)
             self.c += 1
+            held = [lane.drain for lane in self.e.race.lane]
+            if self.waiting or any(held):
+                self.watch(held)
+
+    def watch(self, held):
+        already = list(self.waiting)
+        for t in range(2):
+            if held[t]:
+                self.waiting.setdefault(t, [0, 1 - t in already])[0] += 1
+            elif t in self.waiting:
+                self.waits.append(tuple(self.waiting.pop(t)))
 
     def until(self, what, limit):
         """Whether it has happened within so many clocks."""
@@ -186,7 +199,41 @@ def show_rules(seed, out):
         what = f"{rule.mode:12} {rule.code:10} {rate_text(rule):15} {rule.bits} bits {'msb' if rule.msb else 'lsb'}  {rule.crc or 'no crc':15} {roles_text(rule.pins)}" if rule else "empty: the learner puts its verdict here"
         out(f"slot {slot}  DO {got[1] >> 8:#04x}  {' '.join(f'{w:04x}' for w in got)}  {what}{'' if right else '    WRONG'}",
             kind="rule", slot=slot, do=got[1] >> 8, words=got, ok=right)
-    return ok
+    return replace_while_read(chip, 5, rules[5], out) and ok
+
+
+READER = """
+        .thread 1
+        sput race, RACE_SLOT | SLOT << 8
+next:   sget y, rule_d                  ; four words in four clocks: a writer, who goes the same way, never overtakes
+        sget z, rule_n
+        sget isr, rule_line
+        sget osr, rule_frame
+""" + "".join(f"        push {r}\n        push {r}.h\n" for r in ("y", "z", "isr", "osr")) + "        jmp next\n"
+
+
+def replace_while_read(chip, slot, old, out):
+    """Thread 0 takes a new rule from the host, as docs/HOST.md says, while thread 1 reads the same slot again and again.  It may find the old rule, an empty slot and the new rule, in this order, and nothing else."""
+    new = Rule(float(old.clocks) * 1.5, old.pins, old.do_id, bits=8)
+    for t in range(2):
+        chip.e.stop(t)
+    chip.step(2)
+    chip.e.load(0, words_of("rules.s", {"BIT": BAUD})[0])
+    chip.e.load(1, asm.assemble(READER.replace("SLOT <<", f"{slot} <<")).words[1])
+    chip.from_chip[1].clear()
+    for t in range(2):
+        chip.e.start(t)
+    chip.step(200)
+    chip.to_chip[0].extend(new.replacing(slot))
+    chip.step(800)
+    b = chip.from_chip[1]
+    reads = [[b[i + k] | b[i + k + 1] << 8 for k in range(0, 8, 2)] for i in range(0, len(b) - 7, 8)]
+    seen = ["old" if r == old.words() else "new" if r == new.words() else "empty" if r[0] == 0 else "half a rule" for r in reads]
+    order = [s for i, s in enumerate(seen) if i == 0 or s != seen[i - 1]]
+    right = order == ["old", "empty", "new"]
+    out(f"Then slot {slot} gets another rate while thread 1 reads it {len(reads)} times: {', '.join(f'{seen.count(s)} x {s}' for s in dict.fromkeys(seen))}{'; half a rule never, that is proven' if right else '    WRONG'}",
+        kind="replaced", slot=slot, reads=len(reads), seen={s: seen.count(s) for s in dict.fromkeys(seen)}, ok=right)
+    return right
 
 
 # ================================================================== 3. the race and the data objects
@@ -272,6 +319,12 @@ def stream(seed, out, capture=None):
         right = max(ages) <= limit
         ok &= right
         out(f"When SLOT begins, TS is {min(ages)} to {max(ages)} us old; never more than {limit} at this speed, that is proven" + ("" if right else "    WRONG"), kind="ages", oldest=max(ages), limit=limit, ok=right)
+    # What it costs that nothing good is thrown away: a lane that has lost tries no other rule before its last frame is out
+    longest = {both: max((n for n, b in chip.waits if b == both), default=0) for both in HELD}
+    right = bool(chip.waits) and all(n <= HELD[both] * BAUD + 4 for both, n in longest.items())
+    ok &= right
+    out(f"{len(chip.waits)} times a lane has lost the lead, and its last frame was out after {max(longest.values()) / 60:.0f} us at most; never more than {HELD[False] * BAUD / 60:.0f} at this speed, or {HELD[True] * BAUD / 60:.0f} if the other lane waited already, that is proven"
+        + ("" if right else "    WRONG"), kind="waits", count=len(chip.waits), clocks=longest[False], clocks_both=longest[True], ok=right)
     payload = sum(len(f.payload) for f in frames)
     out(f"{len(frames)} frames, {len(data)} bytes on the line, {payload} of them payload; {sum(f.lost for f in frames)} frames say that bytes were lost\n",
         kind="totals", frames=len(frames), bytes=len(data), payload=payload, lost=sum(f.lost for f in frames))

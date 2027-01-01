@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import random
 import sys
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
 import pytest
@@ -595,6 +596,54 @@ def test_nothing_outlives_a_stop():
     assert sum(judged >= 5 for _, judged, _ in sound) >= len(STOP_SEEDS) * 3 / 4, "nothing was sent behind the last start"
     assert all(any(met[k] for *_, met in sound) for k in adv.HostileStop.MOMENTS), [met for *_, met in sound]
     missed = [name for name in BROKEN_STOP if not any(results[name, s][0].startswith("AssertionError") for s in STOP_SEEDS[:6])]
+    assert not missed, "not noticed"
+
+
+# ------------------------------------------------------------------ rules that are replaced while a program reads them
+def once(m):
+    """The easy way: the rule is written once, from word 0 on."""
+    bytes_of = adv.HostileLoad.bytes_of
+    m.setattr(adv.HostileLoad, "bytes_of", staticmethod(lambda slot, words: bytes_of(slot, words)[9:]))
+
+
+def no_zero(m):
+    """A dictionary that does not take a 0."""
+    class Words(list):
+        def __setitem__(self, i, v):
+            if v:
+                super().__setitem__(i, v)
+    init = emu_model.Rules.__init__
+
+    def more(self):
+        init(self)
+        self.slots = [Words(s) for s in self.slots]
+    m.setattr(emu_model.Rules, "__init__", more)
+
+
+BROKEN_LOAD = {
+    "a rule is written once": once,
+    "a slow reader believes four words": lambda m: m.setattr(adv.HostileLoad, "believes", staticmethod(lambda words: words[0] != 0)),
+    "a word of 0 is not written": no_zero,
+}
+
+
+def load_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_LOAD[name](m)
+        s = adv.draw("hostile_load", seed)
+        return why(s), s.seen
+
+
+def test_nobody_reads_half_a_rule():
+    """The controls of `hostile_load`.  It has to meet a stop in the middle, an empty slot, and a slow reader that has words of two rules and knows it."""
+    jobs = [(name, seed) for name in ("", *BROKEN_LOAD) for seed in range(8)]
+    results = dict(zip(jobs, parallel(load_fails, jobs)))
+    assert not [reason for (name, _), (reason, _) in results.items() if not name and reason], "it has to pass as it is, or a failure means nothing"
+    seen = sum((s for (name, _), (_, s) in results.items() if not name), Counter())
+    assert all(seen[k] >= 10 for k in ("stops", "empty", "torn and refused", "another rule")), seen
+    missed = [name for name in BROKEN_LOAD if not any(results[name, s][0].startswith("AssertionError") for s in range(8))]
     assert not missed, "not noticed"
 
 

@@ -31,7 +31,23 @@ def test_the_learner(seed, capsys):
 def test_the_dictionary(capsys):
     assert demo_cli.main(["rules", "--json"]) == 0
     got = lines(capsys)
-    assert [x["slot"] for x in got[:-1]] == list(range(8)) and got[7]["words"] == [0, 0x7700, 0, 0]
+    assert [x["slot"] for x in got if x["kind"] == "rule"] == list(range(8)) and got[7]["words"] == [0, 0x7700, 0, 0]
+    assert [x["kind"] for x in got[8:]] == ["replaced", "result"]
+    assert list(got[8]["seen"]) == ["old", "empty", "new"] and sum(got[8]["seen"].values()) == got[8]["reads"] > 20
+
+
+def test_half_a_rule_is_an_error(monkeypatch, capsys):
+    """The host writes the new rule only once."""
+    monkeypatch.setattr(Rule, "replacing", Rule.to_bytes)
+    assert demo_cli.main(["rules", "--json"]) == 1
+    got = lines(capsys)
+    assert [x["kind"] for x in got if not x["ok"]] == ["replaced", "result"] and "half a rule" in got[8]["seen"]
+
+
+def test_a_lane_that_waits_for_too_long_is_an_error(replay):
+    for waits in ([(1864, False), (3244, True)], [(1865, False)], [(1, False), (3245, True)], []):
+        code, said = replay(waits=waits)
+        assert (code, wrong(said)) == ((0, []) if len(waits) == 2 and waits[0][0] == 1864 else (1, ["waits"])), waits
 
 
 def test_the_stream(tmp_path, capsys):
@@ -157,14 +173,15 @@ def replay():
     (chip,), (words,) = chips, learned
 
     class Recorded:
-        c, uo6, race_at = chip.begin, chip.uo6, chip.race_at
+        c, uo6, race_at, waits = chip.begin, chip.uo6, chip.race_at, chip.waits
 
         def load(self, *a):
             pass
         attach = step = load
 
-    def again(wire=lambda data: data, slot7=lambda words: words):
+    def again(wire=lambda data: data, slot7=lambda words: words, waits=None):
         with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Recorded, "waits", chip.waits if waits is None else waits)
             decode = demo_cli.uart_decode
             mp.setattr(demo_cli, "Chip", Recorded)
             mp.setattr(demo_cli, "fill", lambda chip, rules: None)

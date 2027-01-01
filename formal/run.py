@@ -54,6 +54,7 @@ PROOFS = {
     "order": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "order_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the times of its frames
     "age": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "age_props.sv"], cover=92, define="STREAM_ALONE -D AGE_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # and how old they can be
     "told": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "told_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # its holes, as the host sees them
+    "held": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "held_props.sv"], cover=122, define="STREAM_ALONE -D HELD_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # how long a lane that has lost waits
     "resync": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "resync_props.sv"], cover=60, define="STREAM_ALONE", search=False),      # a serial port that is not told when a race ends
     # when nothing is lost: bytes so many bits of uo6 apart, in objects of up to so many bytes
     **{f"enough_{most}": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "enough_props.sv"], cover=60, define=f"STREAM_ALONE -D ENOUGH_MOST={most} -D ENOUGH_APART={apart}", witness="ENOUGH_SIGNAL", search=False, engine="smtbmc bitwuzla")
@@ -70,6 +71,7 @@ PROOFS = {
     "agree": Proof("proto_core", CORE, ["any_program.sv", "agree_props.sv"], cover=24, define="IN_AGREE", engine="smtbmc bitwuzla"),      # what would be too much for `joint`, which proves what this one assumes
     "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8, engine="smtbmc bitwuzla"),
     "whole": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # nobody sees half a rule
+    "reread": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # nor does a program that reads it word by word
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["../tb/ihp/RM_IHPSG13_1P_core_behavioral.v", "../tb/ihp/RM_IHPSG13_1P_64x16_c2.v", "imem_props.sv"], cover=8, define="FUNCTIONAL -D SYNTHESIS"),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
@@ -83,6 +85,8 @@ PROOFS = {
     "lag_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "lag_props.sv"], cover=26, define="BRIDGE_ALONE -D LAG_SUM=16", fails="u_lag.l_room", engine="smtbmc bitwuzla"),
     "whole_once": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_ONCE", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # the rule is written once, from word 0 on
     "whole_lost": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_LOST", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # thread 0 writes into another slot in the same clock
+    "reread_four": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=14, define="REREAD_FOUR", fails="u_reread.r_four", engine="smtbmc bitwuzla"),      # four words, and a pause between two of them
+    "reread_slow": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=16, define="REREAD_SLOW", fails="u_reread.r_again", engine="smtbmc bitwuzla"),      # word 0 is the same in both rules
     **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": reg, "STALL": stall}, fails=f"u_contract.{a}")
        for b, reg, stall, a in ((1, 0, 0, "a_host"), (2, 0, 0, "a_push"), (3, 0, 0, "a_held"), (4, 0, 0, "a_progress"), (5, 0, 0, "a_claim"), (6, 0, 0, "a_dst_data"),
                                 (7, 1, 0, "a_progress"), (8, 2, 3, "a_progress"), (9, 2, 0, "a_order"))},
@@ -456,6 +460,14 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "the time of an object is that of the first one since the win": ("age", "do_stream.sv", "(works[l] && (!want[l] || begins))) ts[l] <= now;", "(works[l] && !want[l])) ts[l] <= now;"),
     "a frame begins only with a new microsecond": ("age", "do_stream.sv", "assign go   = on && !busy && (", "assign go   = on && !busy && (pre == 6'd0) && ("),
     "a CRC-15 lets an odd number of wrong bits pass": ("dict", "rule_dict.sv", "{16'h8408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in", "{16'h8408, 16'h4CC1, 16'h00E0, 16'h0014};      // as in"),
+    # how long a lane that has lost waits, a rule that is read word by word, and a program's words in front of a race
+    "a last frame waits for the next microsecond": ("held", "do_stream.sv", "assign go   = on && !busy && (", "assign go   = on && !busy && (!drain[pick] || pre == 6'd0) && ("),
+    "a lane that has not led keeps 16 bytes": ("held", "do_stream.sv", "!keeps && (held >= 5'd14);", "!keeps && (held >= (lead[l] ? 5'd14 : 5'd16));"),
+    "the lane that lost first is sent last": ("held", "do_stream.sv", "assign pick = drain[!leader] ? !leader : leader;", "assign pick = drain[leader] ? leader : !leader;"),
+    "sget reads the word behind the one that it asks for": ("reread", "rule_dict.sv", "q[l] = r[{a[l][1:0], 4'd0} +: 16];", "q[l] = r[{a[l][1:0] + 2'(we[1 - l]), 4'd0} +: 16];"),
+    "a write is late by a clock for the other thread": ("reread", "rule_dict.sv", "        else begin\n            if (|we) mem[{w_at, 4'd0} +: 16] <= w_d;", "        else begin\n            if (|we && w_at[1:0] != 2'd0) mem[{w_at, 4'd0} +: 16] <= w_d;\n            late <= {we[0] || we[1], w_at, w_d};\n            if (late[21] && late[17:16] == 2'd0) mem[{late[20:16], 4'd0} +: 16] <= late[15:0];",
+                                                        "    logic [511:0] mem; ", "    logic [21:0] late = '0;\n    logic [511:0] mem; "),
+    "a race forgets the end of a program's object": ("taker", "thread_bridge.sv", "            if (whole) last[end_n[3:0]] <= 1'b1;", "            if (whole) last[end_n[3:0]] <= 1'b1;\n            if (whole && vp != rp) last[vp[3:0] - 4'd1] <= 1'b0;"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }
 

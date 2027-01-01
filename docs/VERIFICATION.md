@@ -16,7 +16,7 @@ and the RTL on purpose.
 | `make timing LAYOUT=dir` | the netlist of a finished layout with the delays of its wires and cells, in three corners | the same tests; and each setup, hold and recovery time and pulse width, at every flip-flop and SRAM |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
-| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, also for the side that sends, a host that stops and starts again at bad moments, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
+| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, also for the side that sends, a host that stops and starts again at bad moments, rules that are replaced while a program reads them, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
 | `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects, the bridge; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
@@ -295,6 +295,9 @@ Two of these checks were blind at first. The soak stood still as soon as an obje
 The demo looks at the age of every time that it gets, and has to refuse a recording whose times are all 40 µs too old.
 
 **Three limits, from both sides.** On the RTL, `test_how_far_thread_1_may_fall_behind` lets thread 1 stand still for a while: with 15 bytes and owed words together nothing is lost, with 16 a byte is. `test_a_load_that_stops_in_the_middle` stops `rules.s` in any clock and looks for half a rule. Both compare all registers with the model in every clock. The proofs for any size, rule and baud rate are `lag`, `whole` and `age`.
+
+**Three more.** `test_a_rule_that_is_read_while_it_is_replaced` lets one thread write a word in every clock and the other one read, at every distance: four reads in a row are always one rule, slower ones are sometimes not, and then `rule_d` tells, unless both rules have the same rate. All of this has to happen, or the test fails. `test_how_long_a_lane_that_has_lost_waits` looks for the worst moment on the
+model and goes there on the RTL. `test_words_of_a_program_in_front_of_a_race` has the two sides of the mark on the last word. The proofs are `reread`, `held` and `taker`. The attack `hostile_load` does the first of them with `rules.s`, a host that gives up in the middle, and a reader that is as slow as the host lets it be; its controls are a rule that is written once, a slow reader that believes four words, and a dictionary that ignores a 0.
 
 ## AI-assisted verification, and what is new in the architecture
 

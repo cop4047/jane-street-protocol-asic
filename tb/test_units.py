@@ -1358,6 +1358,143 @@ async def test_a_load_that_stops_in_the_middle(dut):
     assert seen["whole"] > 5 and seen["empty"] > 5, "it was never stopped in the middle"
 
 
+async def start_again(ls, programs, clocks):
+    """Both threads are stopped, get these programs and start in one clock."""
+    await ls.clock(run=0)
+    for t, src in enumerate(programs):
+        for a, w in enumerate(asm.assemble(src).words[0]):
+            await ls.clock(thr=t, prog=(a, w))
+    await ls.clock(run=3)
+    for _ in range(clocks):
+        await ls.clock()
+
+
+@cocotb.test()
+async def test_a_rule_that_is_read_while_it_is_replaced(dut):
+    """formal/reread_props.sv on the chip, with a writer that has a word in every clock.  Four reads one after the other are always one rule.  With pauses between them they can be words of two, and a fifth one, of rule_d, tells,
+    unless both rules have the same rate."""
+    rng, ls, seen = random.Random(f"reread-{SHARD}"), await begin(dut), Counter()
+    words, slot = ("rule_d", "rule_n", "rule_line", "rule_frame"), rng.randrange(8)
+    there = [0] * 4
+    for same_rate in range(2):
+        for gap in (0, 1, 2, 4):
+            for writer in range(2):
+                for phase in range(0, 14 + 4 * gap, 1 if gap < 2 else 2):
+                    old = list(there)
+                    new = [old[0] if same_rate and old[0] else rng.randrange(1, 1 << 16)] + [rng.getrandbits(16) for _ in range(3)]
+                    begin_ = f"sput race, RACE_SLOT | {slot} << 8\n"
+                    wait = 8 + 4 * gap
+                    load = begin_ + "nop\n" * wait + "".join(f"sput {w}, {v}\n" for w, v in zip(words * 2, [0, *new[1:], *new])) + "halt"
+                    read = begin_ + "nop\n" * (phase + wait - 4 * gap - 4) + ("nop\n" * gap).join(f"sget {r}, {w}\n" for r, w in zip(("x", "y", "z", "isr", "osr"), (*words, "rule_d"))) + "halt"
+                    await start_again(ls, (read, load) if writer else (load, read), 40 + 8 * gap)
+                    th, there = ls.emu.th[1 - writer], list(ls.emu.rules.slots[slot])
+                    assert th.halted and there == new
+                    got = [th.x, th.y, th.z, th.isr]
+                    whole, again = got in (old, new), th.osr == th.x != 0
+                    if th.x and not gap:
+                        assert whole, f"four reads in four clocks: {got}, and the rules are {old} and {new}"
+                    if again and old[0] != new[0]:
+                        assert whole, f"{got}, and rule_d was the same twice; the rules are {old} and {new}"
+                    seen["old"] += got == old and bool(old[0])
+                    seen["new"] += got == new
+                    seen["empty"] += not th.x
+                    seen["the writer is right behind"] += got == old and not th.osr and not gap
+                    seen["two rules, and rule_d tells"] += bool(th.x) and not whole and not again
+                    seen["two rules of the same rate"] += not whole and again
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert len(seen) == 6 and all(seen.values()), f"not exercised: {[k for k, v in seen.items() if not v]}"
+
+
+def lost_twice(fill, late, bit):
+    """Thread 0 leads with an object of `fill` bytes in the frame that is fixed just before it loses, and the rest of 16 bytes behind it.  Thread 1 has 14 good bytes, takes over `late` clocks after its start, and loses at once."""
+    good = "sput race, RACE_GOOD\n"
+    return (f"sput race, RACE_ON\nsput do, 1\n{good}sput do, 2\n{good}mov x, {fill - 2}\na: sput do, x\ndjnz x, a\n{good}mov per, {32 * bit + 6}\ntstart\nwait tick\n"
+            + (f"mov x, {16 - fill}\nb: sput do, x\ndjnz x, b\n{good}" if fill < 16 else "") + "sput race, RACE_BAD\nh: jmp h",
+            f"sput race, RACE_ON\nmov x, 6\na: sput do, x\ndjnz x, a\n{good}mov x, 7\nb: sput do, x\ndjnz x, b\n{good}mov per, {late}\ntstart\nwait tick\nsput do, 5\n{good}nop\nsput race, RACE_BAD\nnop\nsput race, RACE_BAD\nh: jmp h")
+
+
+def held_clocks(race, was, held):
+    """Called once in each clock.  [(lane, clocks, whether the other one waited already when it began)] of the waits that are over."""
+    done = []
+    for t, lane in enumerate(race.lane):
+        if lane.drain:
+            if not was[t]:
+                held[t] = [0, bool(race.lane[1 - t].drain)]
+            held[t][0] += 1
+        elif was[t]:
+            done.append((t, *held[t]))
+    was[:] = [bool(lane.drain) for lane in race.lane]
+    return done
+
+
+@cocotb.test()
+async def test_how_long_a_lane_that_has_lost_waits(dut):
+    """formal/held_props.sv on the chip: 310 bits of uo6 and 4 clocks, or 540 and 4 if the other lane waits already.  The worst moment is looked for on the model, and the RTL goes there."""
+    ls, worst = await begin(dut), {}
+    for bit in (1, 3, 20):
+        rules = CLOCKED_RULES + f"\nsput baud, {bit - 1}\nhalt"
+
+        def on_model(fill, late):
+            e, was, held, done = Emu(), [False] * 2, [[0, False], [0, False]], []
+            e.load(0, asm.assemble(rules).words[0])
+            e.start(0)
+            for _ in range(20):
+                e.step()
+            e.stop(0)
+            e.step()
+            for t, src in enumerate(lost_twice(fill, late, bit)):
+                e.load(t, asm.assemble(src).words[0])
+            for t in range(2):
+                e.start(t)
+            for _ in range(600 * bit + 200):
+                e.step()
+                done += held_clocks(e.race, was, held)
+            return done
+        found = [(clocks, both, fill, late) for fill in (8, 14) for late in range(32 * bit, 32 * bit + 60, 4 if bit < 20 else 12) for _, clocks, both in on_model(fill, late)]
+        for both, limit in ((False, 310), (True, 540)):
+            clocks, _, fill, late = max(x for x in found if x[1] == both)
+            await start_again(ls, (rules, "halt"), 20)
+            await start_again(ls, lost_twice(fill, late, bit), 0)
+            was, held, done = [False] * 2, [[0, False], [0, False]], []
+            for _ in range(600 * bit + 200):
+                await ls.clock()
+                done += held_clocks(ls.emu.race, was, held)
+            assert all(c <= (540 if b else 310) * bit + 4 for _, c, b in done), (bit, done)
+            worst[bit, limit] = max(c for _, c, b in done if b == both)
+    dut._log.info(f"{ls.compared} clocks compared, {worst}")
+    assert all(clocks > limit * bit - 4 * bit - 60 for (bit, limit), clocks in worst.items()), f"{worst}: the limit is larger than it has to be, or this test does not go there"
+
+
+@cocotb.test()
+async def test_words_of_a_program_in_front_of_a_race(dut):
+    """formal/taker_props.sv on the chip: what a program has put into the bridge is still there when the race begins.  If its last word has the mark, thread 1 finds the beginning of each object of the race, and if not, it does not."""
+    ls, seen = await begin(dut), Counter()
+    await start_again(ls, (f"{CLOCKED_RULES}\nhalt", "halt"), 20)
+    for marked in range(2):
+        for own in (1, 2, 5):
+            for wait in (1, 7, 30, 60):
+                sends = "".join(f"sput bridge, {0x10 + i}{' | BRIDGE_LAST' if marked and i == own - 1 else ''}\n" for i in range(own))
+                race = "sput race, RACE_ON | RACE_BRIDGE\n" + "".join("".join(f"sput do, {16 * n + i}\n" for i in range(3)) + "sput race, RACE_GOOD\n" for n in range(4, 7)) + "h: jmp h"
+                await start_again(ls, (sends + race, f"mov x, {wait}\nw: djnz x, w\nl: sget y, bridge\nbbc y, 15, l\npush y\npush y.h\njmp l"), 0)
+                got = []
+                for _ in range(150 + 4 * wait):
+                    rx = ls.emu.rx[1]
+                    if not rx.empty:
+                        got.append(rx.q[0])
+                    await ls.clock(thr=1, pop=not rx.empty)
+                objects, now = [], []
+                for byte, high in zip(got[::2], got[1::2]):
+                    assert high & 0x40 == 0, "nothing is missing"
+                    now.append(byte)
+                    if high & 1:
+                        objects.append(now)
+                        now = []
+                raced, mine = [[16 * n + i for i in range(3)] for n in range(4, 7)], [0x10 + i for i in range(own)]
+                assert not now and objects == ([mine, *raced] if marked else [mine + raced[0], *raced[1:]]), (marked, own, wait, objects)
+                seen[marked] += 1
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+
+
 @cocotb.test()
 async def test_a_reset_in_the_middle_of_a_race(dut):
     """A reset during a frame leaves nothing behind: the dictionary is empty, the line is at rest."""

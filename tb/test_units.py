@@ -1467,14 +1467,15 @@ async def test_how_long_a_lane_that_has_lost_waits(dut):
 
 @cocotb.test()
 async def test_words_of_a_program_in_front_of_a_race(dut):
-    """formal/taker_props.sv on the chip: what a program has put into the bridge is still there when the race begins.  If its last word has the mark, thread 1 finds the beginning of each object of the race, and if not, it does not."""
+    """formal/taker_props.sv on the chip: what a program has put into the bridge is still there when the race begins.  If its last word has the mark, thread 1 finds the beginning of each object of the race.
+    If not, it takes the first one that crosses for the rest of the program's, and no other."""
     ls, seen = await begin(dut), Counter()
     await start_again(ls, (f"{CLOCKED_RULES}\nhalt", "halt"), 20)
-    for marked in range(2):
+    for marked, spoilt in ((0, 0), (1, 0), (0, 1), (1, 1)):          # spoilt: the first object of the race is bad, and the rules do not lead yet
         for own in (1, 2, 5):
             for wait in (1, 7, 30, 60):
                 sends = "".join(f"sput bridge, {0x10 + i}{' | BRIDGE_LAST' if marked and i == own - 1 else ''}\n" for i in range(own))
-                race = "sput race, RACE_ON | RACE_BRIDGE\n" + "".join("".join(f"sput do, {16 * n + i}\n" for i in range(3)) + "sput race, RACE_GOOD\n" for n in range(4, 7)) + "h: jmp h"
+                race = "sput race, RACE_ON | RACE_BRIDGE\n" + "".join("".join(f"sput do, {16 * n + i}\n" for i in range(3)) + f"sput race, {'RACE_BAD' if spoilt and n == 4 else 'RACE_GOOD'}\n" for n in range(4, 7 + spoilt)) + "h: jmp h"
                 await start_again(ls, (sends + race, f"mov x, {wait}\nw: djnz x, w\nl: sget y, bridge\nbbc y, 15, l\npush y\npush y.h\njmp l"), 0)
                 got = []
                 for _ in range(150 + 4 * wait):
@@ -1482,17 +1483,76 @@ async def test_words_of_a_program_in_front_of_a_race(dut):
                     if not rx.empty:
                         got.append(rx.q[0])
                     await ls.clock(thr=1, pop=not rx.empty)
-                objects, now = [], []
+                objects, now, missing = [], [], []
                 for byte, high in zip(got[::2], got[1::2]):
-                    assert high & 0x40 == 0, "nothing is missing"
+                    if high & 0x40:
+                        missing.append(byte)
                     now.append(byte)
                     if high & 1:
                         objects.append(now)
                         now = []
-                raced, mine = [[16 * n + i for i in range(3)] for n in range(4, 7)], [0x10 + i for i in range(own)]
+                raced, mine = [[16 * n + i for i in range(3)] for n in range(4 + spoilt, 7 + spoilt)], [0x10 + i for i in range(own)]
+                assert missing == [raced[0][0]] * spoilt, "the word behind a bad object says that something is missing, and no other"
                 assert not now and objects == ([mine, *raced] if marked else [mine + raced[0], *raced[1:]]), (marked, own, wait, objects)
-                seen[marked] += 1
+                seen[marked, spoilt] += 1
     dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+
+
+@cocotb.test()
+async def test_a_frame_without_a_payload(dut):
+    """formal/told_props.sv on the chip.  Two good bytes win the race.  Then more come that nobody has judged when the contents of the first frame are fixed, and push them out one after the other.  Behind it the lane loses the lead."""
+    ls, seen = await begin(dut), Counter()
+    for bit in (3, 4):
+        for more in range(18):
+            await start_again(ls, (f"{CLOCKED_RULES}\nsput baud, {bit - 1}\nhalt", "halt"), 20)
+            push = f"mov x, {more}\na: sput do, x\ndjnz x, a\n" if more else ""
+            lose = f"mov per, {60 * bit}\ntstart\nwait tick\nsput race, RACE_BAD\nsput race, RACE_BAD\n"
+            await start_again(ls, (f"sput race, RACE_ON\nsput do, 0xA1\nsput race, RACE_GOOD\nsput do, 0xA2\nsput race, RACE_GOOD\n{push}{lose}h: jmp h", "sput race, RACE_ON\nh: jmp h"), 0)
+            line = []
+            for _ in range(330 * bit):
+                await ls.clock()
+                line.append(int(dut.uo_out.value) >> 6 & 1)
+            first, last, *_ = Parser().feed(bytes(uart_decode(line[line.index(1):], bit)[0]))
+            # (and behind these the thread has started again, and may have won again)
+            left = [0xA1, 0xA2][max(more - 12, 0):]                # a ring keeps 14 while no frame of its lane is fixed
+            assert list(first.payload) == left and first.won and not first.lost_lead and first.lost == (more > 12) and first.merged, (bit, more, first)
+            assert not last.payload and last.lost_lead and last.errors and not last.won and not last.lost and not last.merged, (bit, more, last)
+            seen[f"{len(left)} bytes are left"] += 1
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert len(seen) == 3
+
+
+@cocotb.test()
+async def test_a_verdict_while_its_slot_is_read(dut):
+    """formal/agree_props.sv on the chip: thread 1 reads slot 7 word by word during a race, with pauses, and the learner fills it meanwhile.  Whenever it has four words, they are those of the slot."""
+    ls, seen, rng = await begin(dut), Counter(), random.Random(f"verdict-{SHARD}")
+    wrong = "\n".join(f"sput race, RACE_SLOT | {s} << 8\nsput rule_d, 300\nsput rule_n, 0x{s}01\nsput rule_line, 0x8002\nsput rule_frame, 0x8000" for s in (0, 7))
+    for gap in (5, 20, 31):
+        pause = f"mov per, {gap}\ntstart\nwait tick\n"
+        read = pause.join(f"sget {r}, {w}\n" for r, w in zip(("x", "y", "z", "isr"), ("rule_d", "rule_n", "rule_line", "rule_frame")))
+        source = f"sput race, RACE_ON | RACE_AUTO\nl: {read}"
+        before, after = len(asm.assemble("sput race, RACE_ON | RACE_AUTO\nl: sget x, rule_d").words[0]), len(asm.assemble(source).words[0])
+        await start_again(ls, (f"{wrong}\nhalt", "halt"), 30)
+        await start_again(ls, ("sput race, RACE_ON | RACE_AUTO\nh: jmp h", f"{source}jmp l"), 0)
+        rules, race = ls.emu.rules, ls.emu.race
+        enough = seen["a verdict in the middle"] + 2
+        wave = Board("uart", KINDS["uart"][1] + 1, rng.randrange(1000), .3).waveform()
+        for level in wave * 20:
+            if seen["a verdict in the middle"] >= enough and seen["read, and it is a verdict"] >= enough:
+                break
+            slot, at = list(rules.slots[7]), ls.emu.th[1].pc
+            await ls.clock(ui=level)
+            th = ls.emu.th[1]                                  # a thread that starts again is another object
+            if rules.slots[7] != slot:
+                seen["a verdict"] += 1
+                seen["a verdict in the middle"] += before <= at < after
+                assert th.pc == 0 and not (th.x or th.y or th.z or th.isr), "thread 1 starts again, with nothing in its registers"
+            if th.pc == after and race.lane[1].slot == 7:
+                assert [th.x, th.y, th.z, th.isr] == rules.slots[7], (gap, rules.slots[7])
+                seen["read"] += 1
+                seen["read, and it is a verdict"] += rules.slots[7][0] != 300
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert all(seen[k] >= 3 for k in ("a verdict in the middle", "read", "read, and it is a verdict")), f"not exercised: {dict(seen)}"
 
 
 @cocotb.test()

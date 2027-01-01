@@ -446,6 +446,7 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
   its object. Bit 3 tells of both.
 * If the bytes of a lane come at least 26 bits of `uo6` apart, in objects of up to 8 bytes with their CRC, only the first frame of a lead can have bit 3. docs/FIRMWARE.md has the numbers for larger ones.
 * A frame has 9 bytes besides its payload. Its contents are fixed when SLOT begins; objects that arrive later go together into the next one.
+* A frame without a payload has bit 1 or bit 3, and one with bit 4 has at least two bytes or bit 3. Any other one was damaged on its way, also if its CRC fits.
 * If the race ends, a frame that is being sent breaks off. The parser finds the next one. A serial port is in step again after ten bits of rest behind the beginning of the next race, wherever it was; a first frame that comes earlier can be lost. Nothing in the chip sees to this rest.
 * Outside of a race `uo6` is an output of the programs: 0 after a reset, and `rules.s`, `race.s` and `bridge.s` do not set it. A serial port takes that for a break, or for bytes without a stop bit. A host ignores them, or a program says `hi uo6` before.
 
@@ -467,6 +468,7 @@ A FIFO of 16 words from thread 0 to thread 1. With it one thread receives a prot
 
 * Thread 1 can take a word in the clock after thread 0 has written it. Stopping either thread empties the bridge, a clock later.
 * A word that finds the bridge full is lost, also if one is taken in the same clock. The next one that has room has bit 14 set. So a program that checks bit 14 never takes two halves for a whole. Look at the level first if a word must not be lost.
+* A program that writes into the bridge and then begins a race with it has to mark its last word with bit 8. If it does not, thread 1 takes the first object that crosses for the rest of the program's. The objects behind it are right.
 
 ### A race with a bridge
 

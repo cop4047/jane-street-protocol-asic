@@ -14,7 +14,7 @@
 What runs here are the programs of examples/ on model/emu_model.py, the reference that the RTL is compared with in every clock (docs/VERIFICATION.md).  It is not the RTL, and not a chip.
 The devices are those of the testbench, tb/board.py.  They stay inside the limits of docs/FIRMWARE.md; above all, the signals that the learner has to measure have no pauses inside a byte or
 between two that are not whole bits.  With such pauses the rate can be up to 5 % wrong, and it takes longer or never settles.  Every answer is compared with what the devices have really sent; the exit code is 1 if a check fails:
-a wrong verdict, a rule that is not read back as it was written, half a rule while one is replaced, a time or a wait beyond what is proven, bytes lost for lack of space behind the first frame of a lead, or a device of which not even the last quarter arrives whole.  Rules that lead by mistake for a while are listed, and are no failure.
+a wrong verdict, a rule that is not read back as it was written, half a rule while one is replaced, a time or a wait beyond what is proven, an empty frame without a reason, bytes lost for lack of space behind the first frame of a lead, or a device of which not even the last quarter arrives whole.  Rules that lead by mistake for a while are listed, and are no failure.
 """
 import argparse
 import json
@@ -319,6 +319,12 @@ def stream(seed, out, capture=None):
         right = max(ages) <= limit
         ok &= right
         out(f"When SLOT begins, TS is {min(ages)} to {max(ages)} us old; never more than {limit} at this speed, that is proven" + ("" if right else "    WRONG"), kind="ages", oldest=max(ages), limit=limit, ok=right)
+    # A frame without a payload is no accident: it is the last one of its lane, or it says that bytes were lost
+    bare = [f for f in frames if not f.payload]
+    right = all(f.lost_lead or f.lost for f in bare) and all(len(f.payload) > 1 or f.lost for f in frames if f.merged)
+    ok &= right
+    out(f"{len(bare)} frames have no payload, and each one says why: {sum(f.lost_lead for f in bare)} x the last one of a lead, {sum(f.lost and not f.lost_lead for f in bare)} x all lost; there is no other reason, that is proven" + ("" if right else "    WRONG"),
+        kind="bare", count=len(bare), ok=right)
     # What it costs that nothing good is thrown away: a lane that has lost tries no other rule before its last frame is out
     longest = {both: max((n for n, b in chip.waits if b == both), default=0) for both in HELD}
     right = bool(chip.waits) and all(n <= HELD[both] * BAUD + 4 for both, n in longest.items())

@@ -17,7 +17,12 @@ module agree_props (
     input wire [511:0] rules,
     input wire         credible,             // of the learner
     input wire [7:0]   unit_n,
-    input wire [15:0]  unit_d
+    input wire [15:0]  unit_d,
+    input wire [1:0]       drain, drained,
+    input wire [1:0]       kill,             // the thread starts again, with all registers cleared: core_env.sv
+    input wire [1:0][2:0]  slot,
+    input wire [1:0][3:0]  dict_a,
+    input wire [1:0][15:0] rule_q
 );
     wire [4:0] b_fresh = b_wp - b_cp, s_fresh = s_wp - s_cp, s_valid = s_cp - s_rp;          // bytes that no report has judged; those that one has called good
     wire [4:0] b_held = b_wp - b_rp, s_held = s_wp - s_rp;
@@ -29,6 +34,7 @@ module agree_props (
     wire       same = race_on && solo && !b_cut && !s_cut && !front;
     `KNOWN(k_bridge, b_fresh <= b_held && b_held <= 5'd16)
     `KNOWN(k_ring, s_fresh <= s_held && s_held <= 5'd16)
+    `KNOWN(k_drained, (drained & ~drain) == 2'b00)                   // race_contract.sv: s_drained
     `KNOWN(k_bytes, !same || b_fresh == s_fresh)
 `ifdef IN_AGREE
     logic started = 1'b0;
@@ -57,6 +63,32 @@ module agree_props (
     `IF_THEN(a_it_ticks, filled, learned[23:16] != 8'd0 && {8'd0, learned[23:16]} <= learned[15:0])
     `IF_THEN(a_it_is_plain, filled, learned[47:42] == {4'd8, 2'd0} && !learned[60] && !learned[62] && learned[61] == (kind == 2'd1) && !(kind == 2'd1 && learned[63]))      // words of 8 bits, no line code, no CRC; a clocked one has its highest bit first, and neither its clock nor its data are inverted
     `IF_THEN(a_it_is_framed, filled && kind == 2'd1, learned[33:32] == 2'd3 || learned[35:34] == 2'd3 || learned[37:36] == 2'd3 || learned[39:38] == 2'd3)      // and has a frame signal
+    // A program reads the rule of its slot during a race, word by word and as slowly as it likes: reread_props.sv is about the time outside of one.  The words that it has are those of the slot, all of them, also of slot 7.  For the learner fills
+    // that one in a single clock and thread 1 starts again in the same one, so nobody has words of two verdicts; and thread 0 never has an odd slot.  A sender can choose another slot while it reads, and then the words belong to two.
+    logic        any_who, who, reads;
+    any_value u_who (.Y(any_who));
+    any_value u_reads (.Y(reads));
+    always_ff @(posedge clk) if (!started) who <= any_who;
+    logic [2:0]  m, from;                    // so many words are read, of this slot
+    logic [63:0] got;
+    wire         sees = race_on && reads && dict_a[who] == {2'b00, m[1:0]} && (m == 3'd0 || slot[who] == from);
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)                     {m, from, got} <= '0;
+        else if (!race_on || kill[who]) m <= 3'd0;
+        else if (sees && m == 3'd3)     m <= 3'd0;
+        else if (sees) begin
+            m <= m + 3'd1;
+            if (m == 3'd0) from <= slot[who];
+            got[{m[1:0], 4'd0} +: 16] <= rule_q[who];
+        end
+    `IF_THEN(a_one_rule, sees && m == 3'd3, {rule_q[who], got[47:0]} == rules[{from, 6'd0} +: 64])
+    `IF_THEN(a_its_slot, race_on && m != 3'd0 && !(solo && who), slot[who] == from)                      // a receiver keeps its slot until it starts again
+    `IF_THEN(a_even, race_on, !slot[0][0])
+    for (genvar i = 0; i < 3; i++) begin : g_read
+        `IF_THEN(a_read, race_on && m > 3'(i), got[16*i +: 16] == rules[{from, 2'(i), 4'd0} +: 16])
+    end
+    `IF_THEN(a_reader, started, m <= 3'd3 && (m == 3'd0 || who || !from[0]))
+    `REACH(c_read, sees && m == 3'd3 && from == 3'd7 && got[15:0] == 16'hA5A5 && !$past(reads))
     `REACH(c_written, !locked && started && rules != rules_were && race_on)
     `REACH(c_same, same && b_fresh == 5'd2 && b_mem[0][7:0] == 8'hA5)
 `endif
@@ -64,6 +96,7 @@ endmodule
 
 bind proto_core agree_props u_agree (.clk, .rst_n, .race_on, .solo, .install, .lead(lead[0]), .b_cut(u_bridge.cut), .s_cut(u_stream.cut[0]), .s_shed(u_stream.g_ring[0].shed),
     .b_wp(u_bridge.wp), .b_cp(u_bridge.cp), .b_vp(u_bridge.vp), .b_rp(u_bridge.rp), .s_wp(u_stream.g_ring[0].wp), .s_cp(u_stream.g_ring[0].cp), .s_rp(u_stream.g_ring[0].rp),
-    .b_mem(u_bridge.mem), .s_mem(u_stream.g_ring[0].mem), .rules(u_dict.mem), .credible(u_learner.result[8]), .unit_n(u_learner.unit_n), .unit_d(u_learner.unit_d));
+    .b_mem(u_bridge.mem), .s_mem(u_stream.g_ring[0].mem), .rules(u_dict.mem), .credible(u_learner.result[8]), .unit_n(u_learner.unit_n), .unit_d(u_learner.unit_d),
+    .drain, .drained, .kill, .slot, .dict_a, .rule_q);
 
 `default_nettype wire

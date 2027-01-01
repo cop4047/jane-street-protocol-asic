@@ -331,6 +331,9 @@ The demo looks at the age of every time that it gets, and has to refuse a record
 **Three more.** `test_a_rule_that_is_read_while_it_is_replaced` lets one thread write a word in every clock and the other one read, at every distance: four reads in a row are always one rule, slower ones are sometimes not, and then `rule_d` tells, unless both rules have the same rate. All of this has to happen, or the test fails. `test_how_long_a_lane_that_has_lost_waits` looks for the worst moment on the
 model and goes there on the RTL. `test_words_of_a_program_in_front_of_a_race` has the two sides of the mark on the last word. The proofs are `reread`, `held` and `taker`. The attack `hostile_load` does the first of them with `rules.s`, a host that gives up in the middle, and a reader that is as slow as the host lets it be; its controls are a rule that is written once, a slow reader that believes four words, and a dictionary that ignores a 0.
 
+**And three behind them.** `test_a_frame_without_a_payload` pushes the good bytes of a leader out one after the other, before its first frame is fixed, and then takes the lead from it: both kinds of empty frames, and no others. Every race of `tb/board.py` looks at each frame for this now, also on the RTL, and two broken models are its controls. `test_a_verdict_while_its_slot_is_read` lets thread 1 read slot 7 slowly while
+the learner fills it. `test_words_of_a_program_in_front_of_a_race` goes on behind a mark that is missing, also if the first object of the race is bad. The proofs are `told`, `agree` and `taker`.
+
 ## AI-assisted verification, and what is new in the architecture
 
 **Who did what.** A person set the goals, owns the result and has to defend it. An AI coding agent (Claude) wrote most of the RTL, the model, the tests and the proofs from task descriptions. A second model from another vendor (Gemini, through the `agy`

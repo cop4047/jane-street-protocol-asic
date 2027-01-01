@@ -1596,6 +1596,11 @@ class Talk:
         self.t += 30 * self.unit
 
 
+def has_a_reason(frame):
+    """docs/ISA.md, section 7: a frame without a payload is the last one of its lane or says that bytes were lost, and one with more than one object has two bytes or says so.  Proven: formal/told_props.sv."""
+    return frame.lost or len(frame.payload) >= (2 if frame.merged else 0 if frame.lost_lead else 1)
+
+
 class Race(Scenario):
     """examples/race.s: one device after the other on ui0 to ui3, each with another protocol, and what comes out of uo6.
 
@@ -1655,6 +1660,7 @@ class Race(Scenario):
         parser = Parser()
         out = parser.feed(bytes(got))
         assert not parser.skipped and not parser.damaged and not parser.buf, "something on uo6 is no frame"
+        assert all(map(has_a_reason, out)), f"a frame without a reason: {next(f for f in out if not has_a_reason(f))}"
         return out
 
     @staticmethod

@@ -12,7 +12,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import demo_cli  # noqa: E402
-from do_parser import LOST, DataObject, Parser  # noqa: E402
+from do_parser import LOST, LOST_LEAD, MERGED, DataObject, Parser  # noqa: E402
 from rules import Rule  # noqa: E402
 
 
@@ -248,6 +248,17 @@ def test_a_time_that_is_too_old_is_an_error(replay):
     """All of them by 40 us, so none goes back."""
     code, said = replay(lambda data: b"".join(DataObject(f.do_id, f.slot, f.flags, f.ts - 40 & 0xFFFF, f.payload).to_bytes() for f in Parser().feed(data)))
     assert code == 1 and wrong(said) == ["ages"]
+
+
+@pytest.mark.parametrize("which, flag", ((lambda f: not f.payload, LOST_LEAD), (lambda f: len(f.payload) == 1 and not f.merged, MERGED)), ids=["an empty frame that is not the last", "two objects in one byte"])
+def test_a_frame_without_a_reason_is_an_error(which, flag, replay):
+    def other(data):
+        frames = Parser().feed(data)
+        k = next(i for i, f in enumerate(frames) if which(f))
+        frames[k] = DataObject(frames[k].do_id, frames[k].slot, frames[k].flags ^ flag, frames[k].ts, frames[k].payload)
+        return b"".join(f.to_bytes() for f in frames)
+    code, said = replay(other)
+    assert code == 1 and wrong(said) == ["bare"]
 
 
 def test_a_wrong_rule_is_an_error(monkeypatch, capsys):

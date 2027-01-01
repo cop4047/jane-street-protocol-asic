@@ -38,7 +38,7 @@ from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 
-from board import CLK, ILLEGAL, Bridge, I2cTarget, Listener, Race, Scenario, SpiTarget, Talk, Uart, bridge_rules, in_order, run_on_model, uart_decode, uart_wave, words_of
+from board import CLK, ILLEGAL, Bridge, I2cTarget, Listener, Race, Scenario, SpiTarget, Talk, Uart, bridge_rules, has_a_reason, in_order, run_on_model, uart_decode, uart_wave, words_of
 from do_parser import Parser
 from fuzz import race as draw_race
 from rules import Rule
@@ -1208,6 +1208,7 @@ class HostileRules(Race):
         parser = Parser()
         self.junk_frames = parser.feed(bytes(got))
         assert not parser.skipped and not parser.damaged, "something on uo6 is no frame"
+        assert all(map(has_a_reason, self.junk_frames)), "a frame without a payload, and without a reason"
         leads = None
         filled = [any(self.junk[s][0] for s in range(lane, 8, 2)) for lane in range(2)]
         for f in self.junk_frames:

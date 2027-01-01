@@ -29,6 +29,9 @@
 `ifdef HELD_ALONE                           // and held_props.sv
 `define NO_REACH
 `endif
+`ifdef TOLD_ALONE                           // and told_props.sv
+`define NO_REACH
+`endif
 `ifdef LAG_SUM                              // and here
 `define NO_REACH
 `endif

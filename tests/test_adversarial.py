@@ -636,6 +636,36 @@ def load_fails(job):
         return why(s), s.seen
 
 
+def chatty(race):
+    """A leader that sends a frame for a bad report, too, although it has nothing to say."""
+    for t, n in enumerate(race.lane):
+        if race.leads[t] and n.errs:
+            n.want = 1
+
+
+def squeezed(race):
+    """Every frame says that it has more than one object."""
+    for n in race.lane:
+        n.merged = n.want
+
+
+def nothing_to_say(job):
+    change, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if change:
+            after_step(change)(m)
+        return why(adv.draw("hostile_race", seed))
+
+
+def test_every_frame_has_a_reason():
+    """The controls of `has_a_reason` in tb/board.py: a frame without a payload is the last one of its lane or tells of a loss, and one with two objects has two bytes."""
+    jobs = [(change, seed) for change in (None, chatty, squeezed) for seed in range(6)]
+    results = dict(zip(jobs, parallel(nothing_to_say, jobs)))
+    assert not [r for (change, _), r in results.items() if change is None and r], "it has to pass as it is, or a failure means nothing"
+    for change in (chatty, squeezed):
+        assert any("a frame without a reason" in results[change, seed] for seed in range(6)), change.__name__
+
+
 def test_nobody_reads_half_a_rule():
     """The controls of `hostile_load`.  It has to meet a stop in the middle, an empty slot, and a slow reader that has words of two rules and knows it."""
     jobs = [(name, seed) for name in ("", *BROKEN_LOAD) for seed in range(8)]

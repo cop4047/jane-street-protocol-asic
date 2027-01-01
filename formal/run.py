@@ -53,7 +53,7 @@ PROOFS = {
     "receiver": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "receiver_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the same line, from its other end
     "order": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "order_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the times of its frames
     "age": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "age_props.sv"], cover=92, define="STREAM_ALONE -D AGE_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # and how old they can be
-    "told": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "told_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # its holes, as the host sees them
+    "told": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "told_props.sv"], cover=122, define="STREAM_ALONE -D TOLD_ALONE", witness="WITNESS", search=False),      # its holes, as the host sees them
     "held": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "held_props.sv"], cover=122, define="STREAM_ALONE -D HELD_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # how long a lane that has lost waits
     "resync": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "resync_props.sv"], cover=60, define="STREAM_ALONE", search=False),      # a serial port that is not told when a race ends
     # when nothing is lost: bytes so many bits of uo6 apart, in objects of up to so many bytes
@@ -468,6 +468,15 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a write is late by a clock for the other thread": ("reread", "rule_dict.sv", "        else begin\n            if (|we) mem[{w_at, 4'd0} +: 16] <= w_d;", "        else begin\n            if (|we && w_at[1:0] != 2'd0) mem[{w_at, 4'd0} +: 16] <= w_d;\n            late <= {we[0] || we[1], w_at, w_d};\n            if (late[21] && late[17:16] == 2'd0) mem[{late[20:16], 4'd0} +: 16] <= late[15:0];",
                                                         "    logic [511:0] mem; ", "    logic [21:0] late = '0;\n    logic [511:0] mem; "),
     "a race forgets the end of a program's object": ("taker", "thread_bridge.sv", "            if (whole) last[end_n[3:0]] <= 1'b1;", "            if (whole) last[end_n[3:0]] <= 1'b1;\n            if (whole && vp != rp) last[vp[3:0] - 4'd1] <= 1'b0;"),
+    # behind a mark that a program has forgotten, a frame without a payload, a verdict that comes while thread 1 reads slot 7
+    "behind a word without an end no object has one": ("taker", "thread_bridge.sv", "if (whole) last[end_n[3:0]] <= 1'b1;", "if (whole) last[end_n[3:0]] <= (cp == rp) || last[cp[3:0] - 4'd1];"),
+    "thread 1 is told of the end of an object a clock late": ("taker", "thread_bridge.sv", "5'd0, last[rp[3:0]], mem", "5'd0, last[rp[3:0]] && !(whole && end_n == rp + 5'd1), mem"),
+    "a good report without a byte is worth a frame": ("told", "do_stream.sv", "want[l]   <= win[l] || works[l] ||", "want[l]   <= win[l] || good[l] ||"),
+    "all that is good is pushed out and nobody says so": ("told", "do_stream.sv", "lost[l]   <= shed || miss ||", "lost[l]   <= (shed && ready[l] != 5'd1) || miss ||"),
+    "two reports in one frame, and one object": ("told", "do_stream.sv", "(works[l] && want[l]));", "(good[l] && want[l]));"),
+    "thread 1 goes on when its slot gets a verdict": ("agree", "proto_race.sv", "|| drain[l] || (install && l == 1));", "|| drain[l]);"),
+    "a verdict arrives when thread 1 has started again": ("agree", "rule_dict.sv", "            if (install) begin", "            late <= install;\n            if (late) begin", "    logic [511:0] mem; ", "    logic late = 1'b0;\n    logic [511:0] mem; "),
+    "thread 0 takes an odd slot": ("agree", "proto_race.sv", "else if (out[l] || drained[l])    slot[l] <= {nxt[l], 1'(l)};", "else if (out[l] || drained[l])    slot[l] <= {nxt[l], 1'(l) ^ (&nxt[l])};"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }
 

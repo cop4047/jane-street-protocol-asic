@@ -1532,7 +1532,9 @@ class Talk:
         for p, v in self.rest.items():
             self._to([p], v)
         self.t += 12 * self.unit
+        self.starts = []
         for i, data in enumerate(objects):
+            self.starts.append(self.t)
             broken = i < len(objects) - clean and rng.random() < damage or bool(damage) and i == len(objects) - clean - 1      # the last one of them always
             self.bad += [i] * broken
             (self._clocked if rule.mode == "clocked" else self._burst if rule.code == "manchester" else self._uart)(data, broken)
@@ -1919,11 +1921,12 @@ class Bridge(Race):
     """race.s in thread 0 and bridge.s in thread 1: what the devices say by the rules of the even slots has to leave uo0 to uo3 by those of another one.
 
     to: [(slot, first clock for it)]; from the second one on the host says so.  whole: the objects stay whole, because both sides have frames.
-    skip: so many objects may be missing at the beginning of a device.  quiet: slots by which nothing leaves.  when: how the host chooses the moment for an order."""
+    skip: so many objects may be missing at the beginning of a device.  quiet: slots by which nothing leaves.  wild: slots with rules that nobody has checked; what leaves by them is not judged.
+    when: how the host chooses the moment for an order."""
 
-    def __init__(self, rules, talks, to, seed=0, bit=8, skip=9, slack=1.01, when=None, quiet=(), **kw):
+    def __init__(self, rules, talks, to, seed=0, bit=8, skip=9, slack=1.01, when=None, quiet=(), wild=(), **kw):
         super().__init__(rules, talks, seed, auto=0, bit=bit, **kw)
-        self.when, self.quiet = when, quiet
+        self.when, self.quiet, self.wild = when, quiet, wild
         for name, defines in (("race.s", {"BRIDGE": 1}), ("bridge.s", {"TO": to[0][0]})):
             for t, w in enumerate(words_of(name, defines)):
                 self.words[t] = w or self.words[t]
@@ -1965,20 +1968,23 @@ class Bridge(Race):
 
     def check(self, e):
         super().check(e)
-        got = []                                                 # all that has left, whatever the rules were
+        got, b, strange = [], 0, False                           # all that has left, whatever the rules were
         for (slot, _), nxt in zip(self.to, [s for s, _ in self.to[1:]] + [None]):
-            a = self.slot.index(slot, got[-1][1] if got else 0)
+            a = self.slot.index(slot, b)
             b = next((i for i in range(a, len(self.slot)) if self.slot[i] != slot), len(self.slot))
             assert nxt is None or self.slot[b] == nxt
+            before, strange = strange, slot in self.wild
+            if strange:
+                continue
             if slot not in self.rules or slot in self.quiet:     # an empty one, or the host was faster than the device
                 assert len(set(self.out[a + 3:b])) == 1, "nothing can leave by an empty slot"
                 continue
             ears = Listener(self.rules[slot], self.slack)
-            assert not got or self.rules[got[-1][3]].code == "manchester" or ears.level(self.out[a], "data"), "a change begins with the level at rest"
+            assert not got or before or self.rules[got[-1][3]].code == "manchester" or ears.level(self.out[a], "data"), "a change begins with the level at rest"
             part = ears.decode(self.out[a:b])
             self.spans.append((slot, len(part)))
             got += [(a + s, a + t, data, slot) for s, t, data in part]
-        assert all(n for _, n in self.spans), self.spans
+        assert all(n for _, n in (self.spans[-1:] if self.wild else self.spans)), self.spans
         at, self.missing, self.after = 0, [], []
         for t in self.talks:
             sent = [o for i, o in enumerate(t.objects) if i not in t.bad]
@@ -2044,6 +2050,26 @@ def bridge_empty(seed):
     rng = random.Random(f"bridge-empty-{seed}")
     objects = [[rng.getrandbits(8) for _ in range(rng.randrange(1, 4))] for _ in range(60)]
     return Bridge(bridge_rules(), [(2, dict(objects=objects, gap=(40, 60)))], [(6, 0), (3, 12_000 + 37 * seed), (6, 26_000), (1, 40_000)], seed, skip=100)
+
+
+class NoTicks(Rule):
+    """A rule without a rate, which toolchain/rules.py never makes.  If n is 0 the slot is not empty, and its time base stands still; if d is 0 it is empty, whatever
+    its other words say."""
+    zero = "n"
+
+    def words(self):
+        d, n, line, frame = super().words()
+        return [d, n & 0xFF00, line, frame] if self.zero == "n" else [0, n, line, frame]
+
+
+def bridge_no_ticks(seed):
+    """The host names slots whose rate is 0, at the beginning and later.  Nothing can leave by them, but thread 1 still has to take the next order."""
+    rng, rules = random.Random(f"bridge-no-ticks-{seed}"), bridge_rules()
+    for slot in (1, 5):
+        rules[slot] = NoTicks(**vars(rules[slot]))
+    rules[5].zero = "d"
+    objects = [[rng.getrandbits(8) for _ in range(rng.randrange(1, 4))] for _ in range(60)]
+    return Bridge(rules, [(2, dict(objects=objects, gap=(40, 60)))], [(5, 0), (3, 12_000 + 37 * seed), (1, 26_000), (7, 40_000)], seed, skip=100, quiet=(1, 5))
 
 
 def bridge_slow(seed):
@@ -2952,7 +2978,7 @@ SCENARIOS["bridge"] = {
     "clocked link to the fastest clocked link": lambda s: bridge_pair(s, 2, 1, size=6, gap=(60, 90), slack=.01, other=Rule(8, ("frame", "clock", "data"), 0x20, "clocked", msb=True)),
     "clocked link to the fastest Manchester": lambda s: bridge_pair(s, 2, 7, size=6, gap=(60, 90), slack=.01, other=Rule(9, ("data",), 0x23, code="manchester", sync=0xD5, crc="crc16+ones+inv")),
 }
-SCENARIOS["bridge hot"] = {"both sides change while it runs": bridge_hot, "away from a UART in the middle of a byte": bridge_away, "empty slots": bridge_empty, "from a slow line to a fast one": bridge_slow}
+SCENARIOS["bridge hot"] = {"both sides change while it runs": bridge_hot, "away from a UART in the middle of a byte": bridge_away, "empty slots": bridge_empty, "slots without a rate": bridge_no_ticks, "from a slow line to a fast one": bridge_slow}
 SCENARIOS["inline_stamp_relay"] = {
     "good and damaged frames": lambda s: Relay([("good", 5), ("crc", 7), ("good", 1), ("cut", 6), ("bare", 0), ("empty", 0), ("good", 12), ("short", 9), ("odd", 4), ("stuck", 5), ("good", 30)], gap=1200, seed=s),
     "the fastest clock, started during a frame": lambda s: Relay([("joined", 30), ("good", 20), ("cut", 4), ("good", 40)], 7.5, 450, jitter=.6, seed=s),

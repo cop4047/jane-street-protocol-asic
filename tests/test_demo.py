@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -45,6 +46,35 @@ def test_the_stream(tmp_path, capsys):
     assert [x["slot"] for x in got if x["kind"] == "device"] == [1, 0, 2, 7]
     told = {x["slot"]: x["bytes"] for x in got if x["kind"] == "false lead"}
     assert told == {s: sum(len(f.payload) for f in frames if f.slot == s) for s in {f.slot for f in frames} - {0, 1, 2, 7}}, "a wrong lead is not told"
+
+
+def test_one_frame_byte_by_byte(tmp_path, capsys):
+    """It is the first one with a payload, as the chip has sent it, and the totals are those of the capture."""
+    path = tmp_path / "uo6.bin"
+    assert demo_cli.main(["stream", "--json", "--seed", "2", "--capture", str(path)]) == 0
+    got, wire = lines(capsys), path.read_bytes()
+    frames = Parser().feed(wire)
+    (one,), (totals,) = ([x for x in got if x["kind"] == kind] for kind in ("frame", "totals"))
+    raw = bytes.fromhex(one["bytes"])
+    assert raw in wire and Parser().feed(raw)[0].payload == next(f.payload for f in frames if f.payload) and one["crc"] == raw[-1]
+    assert totals == {"kind": "totals", "frames": len(frames), "bytes": len(wire), "payload": sum(len(f.payload) for f in frames), "lost": sum(f.lost for f in frames)}
+
+
+def test_a_frame_that_was_not_on_the_wire_is_an_error():
+    frame, said = DataObject(0x11, 1, 0x15, 64, b"abc"), []
+    for line in (b"\x00" + frame.to_bytes() + b"\x00", frame.to_bytes()[:-1] + b"\x00"):
+        demo_cli.anatomy(frame, line, lambda text, **fields: said.append(fields["ok"]))
+    assert said == [True, False]
+
+
+@pytest.mark.parametrize("wrong_part", (None, "rules"))
+def test_all_parts_side_by_side(wrong_part, monkeypatch, capsys):
+    """What the three say comes in order, and one that is wrong is enough."""
+    monkeypatch.setattr(demo_cli, "ProcessPoolExecutor", ThreadPoolExecutor)
+    for name, function in (("learn", "learn"), ("rules", "show_rules"), ("stream", "stream")):
+        monkeypatch.setattr(demo_cli, function, lambda seed, out, *capture, name=name: out(name, kind=name, seed=seed, capture=list(capture)) or name != wrong_part)
+    assert demo_cli.main(["--json", "--seed", "5", "--capture", "x"]) == (wrong_part is not None)
+    assert lines(capsys) == [{"kind": "learn", "seed": 5, "capture": []}, {"kind": "rules", "seed": 5, "capture": []}, {"kind": "stream", "seed": 5, "capture": ["x"]}, {"kind": "result", "ok": wrong_part is None}]
 
 
 def test_a_wrong_verdict_is_an_error(monkeypatch, capsys):

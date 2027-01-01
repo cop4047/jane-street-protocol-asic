@@ -432,6 +432,49 @@ def test_wrong_rules_do_lead_and_do_no_harm():
     assert not missed, "not noticed"
 
 
+# ------------------------------------------------------------------ rules for the sending side that nobody has checked
+def sender(old, new):
+    with open(os.path.join(adv.asm_dir, "bridge.s"), encoding="utf-8") as f:
+        text = f.read()
+    assert text.count(old) == 1, old
+    return lambda s, m: s.words.__setitem__(1, adv.asm.assemble(text.replace(old, new), defines={"TO": s.to[0][0]}).words[1])
+
+
+def both_lanes(race):
+    """The order of the host goes to the receiver as well."""
+    slot = race.lane[1].slot
+    if race.on and race.solo and slot != getattr(race, "sends_by", slot):
+        race.lane[0].slot = slot
+    race.sends_by = slot
+
+
+BROKEN_TARGET = {
+    "a slot without ticks is used": sender("beq x, 0, order                 ; no ticks", "nop ; no ticks"),
+    "what was left by the slot before is not looked at": sender("sget y, pll_d", "sget y, rule_d"),
+    "the receiver gets the slot of the sender": lambda s, m: after_step(both_lanes)(m),
+}
+TARGET_SEEDS = range(12)
+
+
+def target_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        s = adv.draw("hostile_target", seed)
+        if name:
+            BROKEN_TARGET[name](s, m)
+        return why(s), getattr(s, "judged", 0)
+
+
+def test_the_sending_side_takes_every_order():
+    """The controls.  The first two are how examples/bridge.s was: a slot with a d and without an n stopped thread 1 for good.  And in most runs there have to be objects behind the last order."""
+    jobs = [(name, seed) for name in ("", *BROKEN_TARGET) for seed in TARGET_SEEDS]
+    results = dict(zip(jobs, parallel(target_fails, jobs)))
+    assert not [r for (name, _), (r, _) in results.items() if not name and r], "it has to pass as it is, or a failure means nothing"
+    assert sum(judged >= 5 for (name, _), (_, judged) in results.items() if not name) >= len(TARGET_SEEDS) * 3 / 4, "nothing was sent behind the last order"
+    missed = [name for name in BROKEN_TARGET if not any(results[name, s][0].startswith("AssertionError") for s in TARGET_SEEDS)]
+    assert not missed, "not noticed"
+
+
 def test_what_the_learner_makes_of_a_known_link():
     """It cannot see the order of the bits.  So a link whose lowest bit comes first, which a rule in the dictionary describes, can come out with its bits reversed behind a storm, from slot 7."""
     rule = Rule(20, ("clock", "data", "frame"), 4, "clocked")

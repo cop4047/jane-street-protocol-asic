@@ -4,7 +4,7 @@
     python3 mutation_test.py [-k text] [-f file] [-j jobs] [--sample n] [--list]
 
 The changes are not chosen by hand: every operator, condition, constant, bit select and register assignment of src/ is changed, one at a time
-(OPERATORS below); whatever belongs to one of the two threads or lanes is taken from the other one; and every port of every instance is tied to 0 and to 1.  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
+(OPERATORS below), and every condition of an `&&` or `||` is left out; whatever belongs to one of the two threads or lanes is taken from the other one; and every port of every instance is tied to 0 and to 1.  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
 makes no difference, or it is a hole in the tests and the exit code is 1.  What does not compile is no evidence and is counted by itself.
 
 Adapted from tb_itch/mutation_test.py of the fpga-pipeline library: a copy of the RTL for every change, so that the repository is never
@@ -47,7 +47,7 @@ TESTS = {
     "rule_dict.sv": RACE + BRIDGE + TALKS + CORE,
     "proto_race.sv": RACE + BRIDGE + TALKS,
     "do_stream.sv": RACE + TALKS,
-    "thread_bridge.sv": BRIDGE,
+    "thread_bridge.sv": BRIDGE + RACE,         # it also has to keep out of a race without a bridge
     "proto_dpll.sv": DPLL + LEARNER + CORE,
     "proto_core.sv": CORE + RACE + BRIDGE + TALKS + SHARED + HUNTER + LEARNER + DPLL + PINS,
     "proto_fifo.sv": CORE + PINS,
@@ -74,6 +74,7 @@ UNUSED = "the top level reads the run bits only to keep them from being reported
 CHIP = "tt_um_cop4047_proto_emu"
 STILL = "what a write puts on the output is seen by nobody on the chip: the thread stands still, and the host reads in another clock; the proof `imem` notices it"
 GUARD = "a check of a parameter while the chip is built, no hardware: Icarus does not stop at it, the frontend of the proofs refuses both"
+EMPTY_OBJECT = "outside of a race with a bridge every word can be seen at once, so `fresh` is 0: a_plain in formal/thread_bridge_props.sv"
 STOPPED = "both threads are stopped after a reset, which clears it in the next clock"
 EQUIVALENT = {
     ("proto_race.sv", "{score[l], miss[l], idle[l], drain[l]} <= ['0"): NO_RACE,
@@ -92,6 +93,14 @@ EQUIVALENT = {
     ("proto_imem.sv", "port u_hi.A_REN [!we -> '1]"): STILL,
     ("thread_bridge.sv", "cut, hole} <= ['0 -> '1]; (1 of 2)"): STOPPED,
     ("thread_bridge.sv", "[{wp, cp, vp, rp, cut, hole} <= '0; -> ;] (1 of 2)"): STOPPED,
+    ("thread_bridge.sv", "wire whole = [on && -> ]!off"): EMPTY_OBJECT,
+    ("thread_bridge.sv", "wire only = [on && -> ]good"): EMPTY_OBJECT,
+    ("thread_bridge.sv", "!whole[&& !cut -> ] && (fresh"): "a byte without room has set `hole` already, and it stays set as long as none finds room: a_broken in formal/thread_bridge_props.sv",
+    ("thread_bridge.sv", "(bad[&& !lead -> ])"): "while the rules lead no good word waits, so there is nothing more to throw away: a_nothing_waits in formal/agree_props.sv",
+    ("thread_bridge.sv", "!(good || bad[|| trip -> ]"): "behind a lost lead the thread is held until `clear`, which ends the object as well: r_drain, r_held, r_clear in formal/race_contract.sv",
+    ("do_stream.sv", "if ([!on || -> ]off)"): "a race ends with `off`, and no frame begins outside of one: r_on in formal/race_contract.sv",
+    ("do_stream.sv", "want[l] <= [win[l] || -> ]"): "who wins has had a good object, which has set `want`: r_had in formal/race_contract.sv, a_before in formal/stream_props.sv",
+    ("do_stream.sv", "assign go = [on && -> ]"): "nobody leads and nobody drains outside of a race: r_idle in formal/race_contract.sv",
     ("proto_learner.sv", "if (!rst_n) f <= ["): COPY,
     ("proto_learner.sv", "if (!rst_n) [f <="): COPY,
     ("proto_learner.sv", "u <= ['0"): IDLE,
@@ -193,6 +202,38 @@ def boundaries(line):
         yield m.start(), m.end(), m[1][:-1] if len(m[1]) == 2 else m[1] + "="
 
 
+def side(line, i, step):
+    """From the operator at `i`, how far its operand goes to the left (-1) or to the right (1): up to the next operator that binds no tighter than `||`, or to the bracket around both."""
+    depth, opens = 0, "([{" if step > 0 else ")]}"
+    while 0 <= i < len(line):
+        c = line[i]
+        if c in "()[]{}":
+            depth += 1 if c in opens else -1
+            if depth < 0:
+                break
+        elif not depth and (c in "?,;" or line[i:i + 2] in ("&&", "||") or line[i - 1:i + 1] in ("&&", "||")):
+            break
+        elif not depth and c in ":=" and line[max(i - 1, 0):i + 2].strip(" ") in (":", "="):
+            break                              # of a condition or an assignment, not `==`, `!=`, `<=`
+        elif not depth and line[i - 1:i + 1] == "<=" and line[:i].count("(") == line[:i].count(")"):
+            break                              # the other assignment
+        i += step
+    return i if step > 0 else i + 1
+
+
+def operands(line):
+    """`a && b` -> `a`, and -> `b`: a condition is left out.  With `||` instead of `&&` the change is so loud that the tests notice it somewhere else."""
+    found = set()
+    for m in re.finditer(r" (&&|\|\|) ", line):
+        a, b = side(line, m.start() - 1, -1), side(line, m.end(), 1)
+        a += len(line[a:m.start()]) - len(line[a:m.start()].lstrip())
+        b -= len(line[m.end():b]) - len(line[m.end():b].rstrip())
+        for left, right in ((a, m.end()), (m.start(), b)):       # the left one with the operator, or the right one
+            if (text := line[:left] + line[right:]) not in found:
+                found.add(text)
+                yield left, right, ""
+
+
 def members(line):
     """`{a, b, c} <= '0;` -> `{a, c} <= '0;`: one register of a group keeps its value.  If the whole assignment is missing, the loudest register is noticed, and that says nothing of the others."""
     m = re.search(r"\{([^{}]*,[^{}]*)\} <= '0;", line)
@@ -290,7 +331,7 @@ def changes_of(file):
         if re.match(r"    end\b", line):       # the end of the block with one half for each of the two
             lane = None
         changes = [(m.start(), m.end(), new(m) if callable(new) else new) for old, new in OPERATORS for m in re.finditer(old, line)]
-        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + list(members(line)) + (list(lanes_of(line, lane)) if lane else []):
+        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + list(members(line)) + list(operands(line)) + (list(lanes_of(line, lane)) if lane else []):
             text = f"{line[:a]}[{line[a:b].strip()} -> {new.strip()}]{line[b:]}".strip()
             yield n + 1, re.sub(r"\s+", " ", text), "\n".join(lines[:n] + [line[:a] + new + line[b:]] + lines[n + 1:])
 

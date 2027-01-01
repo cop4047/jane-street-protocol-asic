@@ -54,7 +54,7 @@ link-%:
 gates-link-%:
 	$(RUN) gates-link test_host_link $*
 ADVERSARIAL_SHARDS ?= 3
-ATTACKS := unknown_baud noisy_edges line_storm hostile_learner hot_shift malformed_do hostile_race stalled_host hostile_bridge hostile_rules
+ATTACKS := unknown_baud noisy_edges line_storm hostile_learner hot_shift malformed_do hostile_race stalled_host hostile_bridge hostile_rules hostile_target
 adversarial: $(foreach s,$(shell seq 1 $(ADVERSARIAL_SHARDS)),$(addsuffix .$(s),$(addprefix adversarial-,$(ATTACKS))))
 adversarial-%:
 	$(RUN) adversarial test_$(basename $*) $(subst .,,$(suffix $*))

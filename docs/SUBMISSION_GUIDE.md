@@ -1,9 +1,9 @@
 # Submission guide
 
 For the [protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) of Jane Street. What the entry shows, how to check it, and what is still missing before it can be handed in.
-The rules quoted here were read on that page on December 31, 2026. It can change; it counts, not this file.
+The rules quoted here were read on that page on January 1, 2027. It can change; it counts, not this file.
 
-**State: not ready to submit.** The design, the toolchain, the tests and the write-up are there. A licence is missing, and the repository has to be public: see [Before the deadline](#before-the-deadline).
+**State: not ready to submit.** The design, the toolchain, the tests and the write-up are there. The repository is public, but a licence is missing: see [Before the deadline](#before-the-deadline).
 
 ## In one minute
 
@@ -15,14 +15,14 @@ A chip for pins, not for protocols: two small processors whose instructions are 
 | **It holds eight rules** | A rule is data, 8 bytes: rate, role of each pin, words, line code, sync header, CRC. Two receivers race on the same signal with different rules, and the one whose words are right leads. If the protocol changes, the watchdog lets go and the race finds the next rule, without a host | `rule_dict`, `proto_race`; section 7 |
 | **It reports by itself** | What it receives leaves on one pin as binary data objects with number, time and CRC, and says when something was lost | `do_stream`; section 7 |
 
-With the bridge between the two threads the same objects go out again in another protocol (`thread_bridge`, section 8, `examples/bridge.s`).
+With the bridge between the two threads the same objects go out again in another protocol (`thread_bridge`, section 8, `examples/bridge.s`). A rule that makes no sense cannot stop the sending side: that was a bug until an attack found it, docs/VERIFICATION.md.
 
 ## Try it: a minute, no hardware
 
 Python 3 is enough, without a package.
 
 ```
-python3 scripts/demo_cli.py                    # all three parts
+python3 scripts/demo_cli.py                    # all three parts, at the same time in three processes
 python3 scripts/demo_cli.py learn              # the learner alone
 python3 scripts/demo_cli.py rules              # the dictionary: written by a program, read back by another
 python3 scripts/demo_cli.py stream --capture uo6.bin
@@ -70,6 +70,23 @@ unknown UART, 1.638 Mbit/s       slot 7 leads: the last 332 of 500 bytes are rig
 slot 7 now says 1ee8 77d8 8020 0000: 36.630 clocks per bit, the device has 36.633 (-0.01 %)
 ```
 
+Then it takes one frame apart, from the bytes that the line has carried:
+
+```
+One of these frames on the wire, 17 bytes, each with a start and a stop bit:
+    sync     aa 55                                           the same for every frame
+    DO_ID    11                                              the number of the data object, from the rule
+    SLOT     01                                              the rule that has won
+    FLAGS    15                                              00010101: 0 won, 1 lost the lead, 2 lane, 3 bytes lost, 4 merged, 5 errors, 7:6 mode
+    TS       40 00                                           64 us, low byte first
+    LEN      08                                              bytes of payload, at most 16
+    payload  4e 0b c0 54 47 4a 53 2a                         what the device has said
+    CRC-8    aa                                              0x07 over DO_ID to payload; calculated here: aa
+284 frames, 3264 bytes on the line, 708 of them payload; 0 frames say that bytes were lost
+```
+
+The demo calculates this CRC itself, not with the parser, and fails if it differs.
+
 A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8`, 8N1. The payload is 0 to 16 bytes, so a reader should refuse a larger `LEN` at once. Once a slot leads, a good byte waits at most 700 bits for its place on this line, 0.23 ms at 3 Mbaud, or a frame says that bytes were lost: that is proven, docs/ARCHITECTURE_WHITEPAPER.md, section 4.3.
 
 **What the demo does not hide**
@@ -83,10 +100,10 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 
 | The page asks for | Here | State |
 |---|---|---|
-| Public repository, open source | – | **open**: no `LICENSE` file; whether the repository is public has to be looked up |
+| Public repository, open source | [cop4047/jane-street-protocol-asic](https://github.com/cop4047/jane-street-protocol-asic) opened without a login on January 1, 2027 | **open**: no `LICENSE` file |
 | RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
-| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed for commit `aec4c7c`, below |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed for the commits `aec4c7c`, `f8fc271` and `e875f46`, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
 | Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
 | Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
@@ -96,7 +113,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | Gate-level simulation, recommended | `make gates`, unit delays; README.md: 37 of 37 tests on the synthesised netlist and on the routed one | there |
 | Demo, optional | `scripts/demo_cli.py` | there |
 
-The page names flexibility as the main criterion: can the chip be programmed for protocols it was not designed for? The shortest evidence is `examples/`: CAN, JTAG and PS/2 were added as programs. The write-up counts as well, so it says what is *not* shown, too.
+The page names flexibility as the main criterion: can the chip be programmed for protocols it was not designed for? The shortest evidence is `examples/`: CAN, JTAG and PS/2 were added as programs. It also favours designs that make the most of the area, and weighs the write-up heavily. For the area: README.md, "Layout", with what the standard cells and the SRAM macros take and what is left. For the write-up: it says what is *not* shown, too.
 
 ## Check the evidence
 
@@ -106,9 +123,9 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 |---|---|---|
 | Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone |
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
-| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | ten kinds of attack, among them a hostile race, a hostile bridge and a dictionary full of rules that nobody has checked |
+| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | eleven kinds of attack, among them a hostile race, a hostile bridge, slots for the sending side that make no sense, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 255 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 261 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one lane or one wire at a time; hours |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
@@ -132,13 +149,13 @@ No chip exists, so nobody has done this. It follows from docs/HOST.md.
 
 The first two are done and have to pass again after every change in `src/`:
 
-1. **GDS.** README.md, "Layout", records that the job `gds` has passed for commit `aec4c7c`, in 43 minutes. A run of the same flow on a PC has 0.61 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
-2. **Precheck.** The same run, 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
+1. **GDS.** README.md, "Layout", links three runs in which the job `gds` has passed, in 33 to 44 minutes: commits `aec4c7c`, `f8fc271` and `e875f46`. A run of the same flow on a PC has 0.61 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
+2. **Precheck.** The same runs, 9 to 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
 3. **`docs/info.md`.** The data sheet is there. The template checks it in `docs.yaml` (`tt_tool.py --check-docs`), which is missing here.
 4. **`LICENSE`.** The owner has to choose one. Without it the repository is not open source, public or not.
 5. **`info.yaml`.** `discord` is empty; it is optional. The description names five protocols, and there are more now.
 6. **One set of numbers.** After the last change of the RTL: tests, proofs, faults, area, gate level, and the tables in README.md and docs/ from that run.
-7. Read the page again, make the repository public, open it without being logged in, send the form.
+7. Read the page again, open the repository without being logged in, send the form.
 
 Before each push: no `.env`, no keys, no logs and no build outputs. `git status --ignored` shows what is left out.

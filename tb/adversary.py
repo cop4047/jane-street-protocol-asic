@@ -984,6 +984,43 @@ class HostileBridge(Bridge):
                     self.judged += 1
 
 
+class HostileTarget(Bridge):
+    """The other side of a bridge: the host names slots for examples/bridge.s whose rules nobody has checked, and then a sound one.  No program is loaded and no thread is stopped.  What leaves by the wrong
+    rules is not judged.  But thread 1 has to take every order, the receiving side must not notice anything (Race.check), and from the first object on that finds the bridge empty behind the last order all of
+    them leave whole, in order and by the timing of the sound rule."""
+    PATIENCE = 40_000                            # clocks for an order.  At worst an object of 15 words of 16 bits is on its way, 110 clocks for each, and the pause behind it: junk_target
+
+    def __init__(self, junk, rules, talks, to, seed=0, **kw):
+        """junk: {slot: four words}"""
+        super().__init__(rules, talks, to, seed, skip=math.inf, lost_ok=True, wild=tuple(junk), **kw)
+        self.junk, self.taken, self.empty = junk, [], None
+
+    def before(self):
+        src = []
+        for slot, words in self.junk.items():
+            src += [f"sput race, RACE_SLOT | {slot} << 8"] + [f"sput {name}, {w}" for name, w in zip(("rule_d", "rule_n", "rule_line", "rule_frame"), words)]
+        return asm.assemble("\n".join(src)).words[0] + super().before()
+
+    def observe(self, e):
+        super().observe(e)
+        if len(self.taken) < len(self.to) and self.now == self.to[len(self.taken)][0]:
+            self.taken.append(self.c)
+        elif len(self.taken) < len(self.to):
+            slot, when = self.to[len(self.taken)]
+            assert self.c < max([when, *self.taken[-1:]]) + self.PATIENCE, f"thread 1 has not taken slot {slot} since clock {when}, at address {e.th[1].pc}"
+        elif self.empty is None and self.c > self.taken[-1] + 100 and not self.waits and e.race.leads[0]:
+            self.empty = self.c
+
+    def check(self, e):
+        super().check(e)
+        (t,), (missing,) = self.talks, self.missing
+        framed = all(self.rules[s].mode == "clocked" or self.rules[s].code == "manchester" for s in (t.slot, self.to[-1][0]))
+        late = [len(o) for o, start in zip(t.objects, t.starts) if start <= self.empty]
+        self.judged = len(t.objects) - len(late)
+        most = len(late) if framed else sum(late)
+        assert missing <= most, f"{missing} are missing, and {most} were sent before the bridge was empty"
+
+
 class HostileRules(Race):
     """Two races on one chip, without a reset between them.  The rules of the first one are `junk`, eight slots of four words, and what is on the pins is `noise`: [(time, pin, level)].  Which slot leads then is
     a matter of chance, and nothing is said about it.  The second one is that of the arguments, and Race.check judges it as if the chip came out of a reset."""
@@ -1232,6 +1269,39 @@ def hostile_rules(rng, seed, wide):
     return HostileRules(junk, sorted(noise), stop, d["rules"], d["talks"], seed, auto=d["auto"], bit=d["bit"])
 
 
+def junk_target(rng, sound):
+    """Four words for the sending side.  It either has no ticks at all, or a symbol of at most 110 clocks, so that what it sends by mistake ends while the test looks."""
+    words = rng.choice(sound).words() if rng.random() < .4 else [rng.getrandbits(16) for _ in range(4)]
+    words[rng.randrange(1, 4)] ^= 1 << rng.randrange(16)
+    kind = rng.choice(("no n", "no d", "fast", "any", "any", "any"))
+    n = 0 if kind == "no n" else rng.randrange(1, 256)
+    d = 0 if kind == "no d" else rng.randrange(1, n + 1) if kind == "fast" else rng.randrange(max(n, 1), 110 * max(n, 1))
+    return [d, words[1] & 0xFF00 | n, *words[2:]]
+
+
+def hostile_target(rng, seed, wide):
+    rules, slot = bridge_rules(), rng.choice((0, 2, 4))
+    last = rng.choice((1, 3, 5, 7))
+    others = [s for s in range(1, 8) if s not in (slot, last)]
+    wild = rng.sample(others, rng.randrange(1, 4))
+    sound = list(rules.values())
+    junk = {s: junk_target(rng, sound) for s in wild}
+    for s in wild:
+        rules.pop(s, None)
+    to, t = [], 0
+    if rng.random() < .5:                        # half of them begin with a sound rule
+        to, t = [(last, 0)], rng.randrange(8000, 16_000)
+    for s in wild:
+        to, t = to + [(s, t)], t + rng.randrange(1, 9000)
+    to.append((last, t))
+    r = rules[slot]
+    end, objects, length = t + len(wild) * 8000 + (50_000 if wide else 30_000), [], 0.0
+    while length < end:
+        objects.append([rng.getrandbits(r.bits) for _ in range(1 if slot == 0 else rng.randrange(1, 7))])
+        length += (len(objects[-1]) * (10 if slot == 0 else 2 * r.bits) + 40) * float(r.clocks)
+    return HostileTarget(junk, rules, [(slot, dict(objects=objects, gap=(60, 90), jitter=.3))], to, seed)
+
+
 def stalled_host(rng, seed, wide):
     n = rng.randrange(6, 9)
     first = rng.randrange(n - 5)
@@ -1260,7 +1330,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target)}
 
 
 def draw(kind, seed, wide=False):

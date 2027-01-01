@@ -10,7 +10,7 @@ of each file says which bytes the host exchanges with it.
 | `learn.s` | 0 | 19 | `ui0`–`ui3`, listens only | tells the host what is on the pins: clock, data and frame, pairs, symbol length, line code (docs/ISA.md, section 6) |
 | `rules.s` | 0 | 22 | none | fills the rule dictionary with what the host sends (docs/ISA.md, section 7), and sets the speed of `uo6` |
 | `race.s` | 0 and 1 | 63, the same for both | `ui0`–`ui3` listens only, data objects on `uo6` | finds out which of eight rules a UART, a clocked link or Manchester bursts follow, and follows them when they change |
-| `bridge.s` | 1, with `race.s -D BRIDGE=1` in thread 0 | 63 | in `ui0`–`ui3`, out `uo0`–`uo3`, data objects on `uo6` | translates: sends what `race.s` receives by the rules of any other slot, which the host can change while it runs |
+| `bridge.s` | 1, with `race.s -D BRIDGE=1` in thread 0 | 64 | in `ui0`–`ui3`, out `uo0`–`uo3`, data objects on `uo6` | translates: sends what `race.s` receives by the rules of any other slot, which the host can change while it runs |
 | `inline_stamp_relay.s` | 0 and 1 | 32 + 39 | in `ui0`–`ui2`, out `uo0`–`uo2` | sits in a clocked link: each frame goes on with the time of its arrival and a new CRC, before all of it has arrived |
 | `spi_controller.s` | 0 | 23 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | modes 0–3, frames of 1–255 bytes |
 | `spi_target.s` | 1 | 25 (CPHA 0), 21 (CPHA 1) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | modes 0–3, MISO released while CS# is high |
@@ -56,6 +56,7 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
 | | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole |
 | | out: UART up to clk / 5 = 12 Mbaud, clocked up to clk / 16 = 3.75 MHz, Manchester up to clk / 18 = 3.3 Mbit/s | The instructions between two words. **A clocked link or Manchester can come in faster than it can go out.** One clock per symbol less, and some symbols are a clock too long |
+| | nothing leaves by a slot whose *n* or *d* is 0 | It has no ticks. The host can name another slot at any time |
 | | a change of the slot counts from the next frame on; behind a UART from the next word on | A UART has no frames, so the rest of an object leaves by the new slot |
 | | in the first two clocks the lines are not at rest yet, and each change to Manchester puts the line high for some 8 symbols, without a frame | The program sets the levels of its first slot; the high level is what ends a frame |
 | | behind Manchester, a change to a UART or a clocked link puts the data line for one clock (17 ns) to the level of a 0 before it goes to rest | The change moves the pins at once, the program sets their levels in the next clock |

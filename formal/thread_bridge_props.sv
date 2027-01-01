@@ -103,6 +103,22 @@ module thread_bridge_props (
     `IF_THEN(a_whole, follow && raced && !final_ && ahead < seen, ahead + 5'd1 < seen)
     `IF_THEN(a_front, follow && raced && !first, !mark)              // a hole is never in the middle of an object
 
+    // ------------------------------------------------------------------ what a user is promised about the size: "it can have up to 16 bytes, with its CRC"
+    logic [5:0] came;                        // bytes of this object so far, those without room as well; it stops at 63
+    logic [4:0] space;                       // free words when its first byte came
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)                              {came, space} <= '0;
+        else if (clr || !live || fails || judged) came <= '0;
+        else if (push) begin
+            if (came == 6'd0)     space <= 5'd16 - held;
+            if (came != 6'd63)    came  <= came + 6'd1;
+        end
+    `IF_THEN(a_object, on, came == 6'd0 ? (fresh == 5'd0 && !broken) : (broken || 6'(fresh) == came))
+    `IF_THEN(a_space, on && came != 6'd0, space <= 5'd16 && (broken || 6'(held) + 6'(space) <= 6'd16 + came))
+    `IF_THEN(a_fits, on && came != 6'd0 && came <= 6'(space), !broken)                                       // what had room when it began is never refused, whatever thread 1 does meanwhile
+    `IF_THEN(a_fits_out, live && good && came > 6'(crc_len) && came <= 6'(space), crosses && 6'(fine_n - fine) == came - 6'(crc_len))      // and crosses with all its bytes but the CRC
+    `IF_THEN(a_all_of_it, crosses, 6'(fresh) == came && came <= 6'd16)                                         // what crosses is all that was received; one of 17 bytes never does
+
     // ------------------------------------------------------------------ 3.  any one hole
     logic       pick_h, owes;
     any_value u_hole (.Y(pick_h));
@@ -126,6 +142,8 @@ module thread_bridge_props (
     `REACH(c_wins, live && win && !lead && fine != seen && seen != 5'd0)
     `REACH(c_back, live && fails && fine > seen && seen != 5'd0)
     `REACH(c_full, live && good && crosses && held == 5'd16 && seen == 5'd0)
+    `REACH(c_longest, crosses && came == 6'd16 && crc_len == 2'd2 && space == 5'd16)
+    `REACH(c_too_long, live && good && came == 6'd17 && space == 5'd16 && !crosses && lead)     // one byte more than an empty bridge has room for
     `REACH(c_refused, live && refused && !broken)
     `REACH(c_same, !on && refused && gone)
     `REACH(c_hole, owes && gone && place == 5'd0 && !on && fresh == 5'd0 && $past(on, 2))

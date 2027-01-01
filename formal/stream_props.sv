@@ -123,6 +123,19 @@ module stream_props (
         always_ff @(posedge clk or negedge rst_n)
             if (!rst_n) part_ <= 1'b0;
             else part_ <= !wipe[l] && !(good[l] || bad[l]) && (part_ || miss[l]);
+        // "An object may have 14 bytes, with its CRC": as long as no frame of its lane is on the line with its contents fixed, all bytes of such an object are there
+        logic [4:0] came;                    // bytes of this object so far; it stops at 31
+        logic       beside;                  // one of them came beside such a frame, where 16 is the limit for both together
+        always_ff @(posedge clk or negedge rst_n)
+            if (!rst_n)                                            {came, beside} <= '0;
+            else if (wipe[l] || good[l] || bad[l] || trip[l])      {came, beside} <= '0;
+            else if (push[l]) begin
+                beside <= beside || sent;
+                if (came != 5'd31) came <= came + 5'd1;
+            end
+        `IF_THEN(a_part_of, on && !drain[l], (!part_ || beside) && level[l] <= came)
+        `IF_THEN(a_whole_14, on && !drain[l] && !beside, level[l] == came || (came > 5'd14 && level[l] >= 5'd14))
+        `IF_THEN(a_out_14, live && works[l] && !beside && came <= 5'd14, 5'(kept - valid[l]) == came - {3'd0, strip[l]})       // and the report calls all of them good but the CRC
         `IF_THEN(a_cut, on, cut[l] == part_ && (!part_ || !live || !push[l] || trip[l] || miss[l]))
     end
 
@@ -148,6 +161,14 @@ module stream_props (
     `IF_THEN(a_kept, follow, ahead < held[who] && (who ? mem1[at_[3:0]] : mem0[at_[3:0]]) == val && fine == (ahead < valid[who]))
     `IF_THEN(a_byte, live && follow && pop && src == who && ahead == '0, data == val && fine)
     `IF_THEN(a_good, live && pop, valid[src] != '0)
+    // "What it received before it won is sent, up to 14 bytes": a byte is pushed out only by the 14th one behind it, or a later one.
+    logic [4:0] later;                       // so many bytes of its lane came behind it; it stops at 31
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)       later <= '0;
+        else if (!follow) later <= '0;
+        else if (push[who] && !trip[who] && later != 5'd31) later <= later + 5'd1;
+    `IF_THEN(a_later, follow, 5'(held[who] - 5'd1 - ahead) <= later)
+    `IF_THEN(a_last_14, live && follow && shed[who] && ahead == '0, push[who] && later >= 5'd13)
 
     // How long a good byte waits, once its lane leads or has led, until it goes on the line or is pushed out with a debt that flag 3 tells: no more than MOST bits of the line.  At worst its own lane, or the other
     // one, has just fixed a frame of 25 bytes without it; the other lane then sends its last frame, 25 more; and then its own frame has 8 bytes of header and 15 of payload in front of it.  A frame is fixed when 3 of its bytes are gone.

@@ -161,7 +161,7 @@ chip on purpose:
 
 | | Result |
 |---|---:|
-| Scenarios with devices on the pins, RTL and model in lockstep | 168 of 168 pass |
+| Scenarios with devices on the pins, RTL and model in lockstep | 169 of 169 pass |
 | Random boards inside the documented limits, on the model | 18,000 of 18,000 pass |
 | Netlist, synthesised and again routed: loading, all programs and random SPI traffic through the pins | 37 of 37 tests pass on both |
 | Automatic changes of the RTL, one at a time, that the tests notice | 2,494 of 2,534 |

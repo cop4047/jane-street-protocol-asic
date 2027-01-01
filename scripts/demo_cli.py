@@ -4,8 +4,8 @@
     python3 scripts/demo_cli.py learn        nobody tells it what is on four pins; it measures the signal and says which pin is what, how long a symbol is and which line code it uses
     python3 scripts/demo_cli.py rules        eight rules go into its dictionary, through the program that a host would use, and are read back
     python3 scripts/demo_cli.py stream       devices with other protocols follow each other on the same pins, the last one by a rule that is in no slot.  The chip finds out which rule fits, or measures one,
-                                             and sends what it receives as binary data objects on uo6
-    python3 scripts/demo_cli.py              all three
+                                             and sends what it receives as binary data objects on uo6.  One of them is taken apart byte by byte
+    python3 scripts/demo_cli.py              all three, side by side; the text comes in this order
 
     --seed N          other pins, rates and data
     --json            one JSON object per line instead of the text
@@ -22,6 +22,7 @@ import os
 import random
 import sys
 from collections import deque
+from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _d in ("tb", "model", "toolchain"):
@@ -195,6 +196,20 @@ def tail(got, sent):
     return 0, 0
 
 
+def anatomy(frame, line, out):
+    """One frame as it is on the wire, field by field.  Just these bytes have to be in what the chip has sent, and the CRC is calculated here once more, bit by bit, and not taken from the parser."""
+    raw, crc = frame.to_bytes(), 0
+    for bit in (b >> i & 1 for b in raw[2:-1] for i in range(7, -1, -1)):
+        crc = (crc << 1 & 0xFF) ^ (0x07 if crc >> 7 ^ bit else 0)
+    fields = [("sync", raw[:2], "the same for every frame"), ("DO_ID", raw[2:3], "the number of the data object, from the rule"), ("SLOT", raw[3:4], "the rule that has won"),
+              ("FLAGS", raw[4:5], f"{raw[4]:08b}: 0 won, 1 lost the lead, 2 lane, 3 bytes lost, 4 merged, 5 errors, 7:6 mode"), ("TS", raw[5:7], f"{raw[5] | raw[6] << 8} us, low byte first"),
+              ("LEN", raw[7:8], "bytes of payload, at most 16"), ("payload", raw[8:-1], "what the device has said"), ("CRC-8", raw[-1:], f"0x07 over DO_ID to payload; calculated here: {crc:02x}")]
+    ok = crc == raw[-1] and raw[7] == len(frame.payload) and raw in line
+    out(f"\nOne of these frames on the wire, {len(raw)} bytes, each with a start and a stop bit:" + "".join(f"\n    {name:8} {data.hex(' '):47} {what}" for name, data, what in fields) + ("" if ok else "    WRONG"),
+        kind="frame", bytes=raw.hex(), crc=crc, ok=ok)
+    return ok
+
+
 def stream(seed, out, capture=None):
     """examples/race.s in both threads.  No host takes part from here on."""
     rng, ok = random.Random(f"stream-{seed}"), True
@@ -226,7 +241,11 @@ def stream(seed, out, capture=None):
     if parser.damaged or parser.skipped:
         out(f"{parser.skipped} bytes outside of frames, {parser.damaged} damaged frames", kind="line", ok=False)
         ok = False
-    out("")
+    first = next((f for f in frames if f.payload), None)
+    ok &= first is not None and anatomy(first, bytes(data), out)
+    payload = sum(len(f.payload) for f in frames)
+    out(f"{len(frames)} frames, {len(data)} bytes on the line, {payload} of them payload; {sum(f.lost for f in frames)} frames say that bytes were lost\n",
+        kind="totals", frames=len(frames), bytes=len(data), payload=payload, lost=sum(f.lost for f in frames))
     for (slot, rule, _, _), talk in zip(plan, talks):
         sent = bytes(b for o in talk.objects for b in o)
         leads, now = [], None
@@ -261,6 +280,21 @@ def stream(seed, out, capture=None):
     return ok
 
 
+PARTS = {"learn": "What is on these pins?  Nobody has told the chip.", "rules": "Eight rules in the dictionary", "stream": "Four devices, one after the other on the same pins.  What leaves uo6:"}
+
+
+def part(name, seed, capture, out):
+    out(f"\n== {PARTS[name]}  [golden model, not RTL]")
+    return learn(seed, out) if name == "learn" else show_rules(seed, out) if name == "rules" else stream(seed, out, capture)
+
+
+def recorded(job):
+    """A part in a process of its own: what it says, and whether all was right."""
+    said = []
+    ok = part(*job, lambda text, **fields: said.append((text, fields)))
+    return said, ok
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("part", nargs="?", default="all", choices=("learn", "rules", "stream", "all"))
@@ -276,13 +310,15 @@ def main(argv=None):
             print(text, flush=True)
         elif fields:
             print(json.dumps(fields), flush=True)
-    parts = {"learn": ("What is on these pins?  Nobody has told the chip.", lambda: learn(a.seed, out)), "rules": ("Eight rules in the dictionary", lambda: show_rules(a.seed, out)),
-             "stream": ("Four devices, one after the other on the same pins.  What leaves uo6:", lambda: stream(a.seed, out, a.capture))}
-    ok = True
-    for name in parts if a.part == "all" else [a.part]:
-        title, run = parts[name]
-        out(f"\n== {title}  [golden model, not RTL]")
-        ok &= run()
+    if a.part != "all":
+        ok = part(a.part, a.seed, a.capture, out)
+    else:
+        ok = True
+        with ProcessPoolExecutor(len(PARTS)) as pool:
+            for said, right in pool.map(recorded, [(name, a.seed, a.capture) for name in PARTS]):
+                for text, fields in said:
+                    out(text, **fields)
+                ok &= right
     out(f"\n{'every check has passed' if ok else 'SOMETHING IS WRONG'}", kind="result", ok=ok)
     return 0 if ok else 1
 

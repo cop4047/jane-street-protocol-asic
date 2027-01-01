@@ -9,13 +9,13 @@ and the RTL on purpose.
 |---|---|---|
 | `make core` | `proto_core` with random and directed programs | `model/emu_model.py`: all registers of both threads, pins, enables, flags and FIFO levels, in every clock |
 | `make units` | time base, learner, CRC hunter, dictionary, race, bridge and data objects in `proto_core` | the same; the signals and CRCs are made without the model |
-| `make protocols` | the programs of `examples/` on `proto_core`, 168 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
+| `make protocols` | the programs of `examples/` on `proto_core`, 169 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
-| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
+| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, also for the side that sends, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
 | `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects, the bridge; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
@@ -157,6 +157,10 @@ The attack now also checks *when* a word becomes visible.
 **Behind rules that nobody has checked.** Every other test of the race writes rules that `toolchain/rules.py` has made, or random ones that small test programs use. `hostile_rules` gives random and damaged rules to `race.s` itself, with *n* = 0, *n* > *d* and empty slots whose rest is sound, and afterwards wants a normal race on the same chip without a reset. It found no bug. Two of its four controls
 (`test_wrong_rules_do_lead_and_do_no_harm`) went unnoticed at first, because the empty slots held rules that could not have won anyway. In most runs no wrong rule ever leads; the four seeds of the controls include three in which one does.
 
+**When the other side gets such rules.** `hostile_target` is the same for `bridge.s`: while it runs, the host names one to three slots that nobody has checked, and then a sound one. Thread 1 has to take every order, the receiving side must not notice anything, and from the first object on that finds the bridge empty all of them leave whole.
+**It found a bug in `bridge.s`.** A slot with *n* = 0 and a *d* has no ticks. The program waited for one before it looked at the next order, so a single wrong word in the dictionary stopped the sending side until the host started the chip again. With the old program the attack hangs in 14 of 48 runs, and each of these has such a slot. The program asks now whether its time base runs before it waits for it, which costs one instruction, its last free one. `toolchain/rules.py` never makes such a rule,
+so nothing else had met it. There is a scenario for it, "slots without a rate"; `mutate_examples.py` showed that it had no slot with an *n* and no *d*, so that a second check in the program could be taken out unnoticed, and now it has one. The program as it was is one of three controls (`test_the_sending_side_takes_every_order`). The RTL was right.
+
 **The proofs had to follow.** They came from a branch without the bridge, and after the merge six of 35 failed: `race`, `joint`, `dict`, `host`, `core`, `chip`. None of the six had found a bug in the RTL. They did not know the lane that only sends, what a sender reads, the pins that go by role, and the new version number. That is written into the properties now, and
 `thread_bridge` has two proofs of its own, one from each branch: ARCHITECTURE_WHITEPAPER.md, section 4.4. The second reviewer was asked for changes that every proof would let pass, and named none. It found two sentences in docs/ISA.md, section 8, that promised more than the RTL does: bit 14 can be set although nothing was lost, and the last clock of a race takes no `RACE_SLOT`.
 
@@ -198,6 +202,9 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
   at the output, where nobody on the chip looks (the proof `imem` does). The last four were a hole: `A_DLY` of the macro could be 0 against its datasheet, because IHP's model works the same with it. `test_directed_the_delay_input_of_the_srams` notices that now.
 * Three kinds of changes had been left out of the generator, and nobody had noticed: constants in hexadecimal, such as the polynomials and the sync bytes, fields at a fixed place, such as `[448 +: 16]`, and a single register in a group that is reset together. They are 166 more changes in ten files, not in the table. The tests notice 136. The other 30 make no difference and are
   in `EQUIVALENT`: all are registers that are not reset and that nobody looks at before they are written, 13 in `proto_race.sv`, 10 in `do_stream.sv`, 6 in `thread_bridge.sv` and one in `proto_core.sv`. The proofs were run on the 66 of them in `thread_bridge.sv`, `do_stream.sv` and `rule_dict.sv` and notice 57; the tests notice the other nine.
+* A fourth kind was missing as well: a condition that is **left out**, `a && b` -> `a`. With `||` in place of `&&` the change is so loud that something else notices it. The generator makes them for all files now. They were run for the three units `thread_bridge.sv`, `do_stream.sv` and `rule_dict.sv`, 162 changes, not in the table. The tests notice 154; eight make no difference and are in `EQUIVALENT`, and for each the reason is
+  a property that is proven. The proofs notice 155 of the 162; the other seven are five of those eight and two that the tests notice. For the other files they have not been run yet.
+* One of the 154 was missed at first, and the mistake was in the list of tests: the runner tried only the tests of the bridge on `thread_bridge.sv`, but what it does in a race *without* a bridge is noticed by those of the race. They are in the list now, and `test_bridge_corners` says it directly: the first word behind such a race has no mark that something is missing.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
 **What it found.** An early run missed ten changes in the reset of the SPI receiver: the bit counter, "a byte is complete", "the command is over" and others could have come out of a reset with another value.
@@ -212,7 +219,7 @@ In the race it found twenty changes that the soak had not noticed. Eight make no
 bad word in the very clock in which the lane would have won, both lanes at 15 points in the same clock with different proof, a lane with a single slot, a race that is begun by one thread while the other one writes something
 else, a verdict of the learner that cannot be used, and one that comes while the last frame of a lane is still on the line. `test_race_corners` now makes each of them on purpose and fails if one has not happened.
 
-The programs, `make mutate`: 1,928 of 2,060 changes are noticed: 846 of the 915 in the five programs that came with J8, and 1,082 of 1,145 in the older ones, whose numbers are from before J8. The other 132, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
+The programs, `make mutate`: 1,928 of 2,060 changes are noticed: 846 of the 915 in the five programs that came with J8, and 1,082 of 1,145 in the older ones, whose numbers are from before J8. The other 132, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons. `bridge.s` has changed since; it was run again on its own, with 135 of 142, and the other seven are in that list.
 
 It also found a scenario of the race that had gone blind: frames whose end should look like a sync header did not, because the high level that ends them had not been counted. Without `mov isr, 0` in `race.s` everything still passed.
 Now the scenario fails without it.
@@ -223,6 +230,7 @@ Now the scenario fails without it.
 flags of a frame, the count of damaged frames, a frame with an impossible `LEN` or slot whose CRC fits, a capture that is cut between `AA` and `55` behind other bytes, the lowest bit of the time, and in the demo everything about a verdict but its rate, and lost bytes. There is a test for each now.
 
 * The demo judges a recorded race again and again, each time with one thing wrong in what the chip has said: a byte outside of the frames, a damaged frame, a loss, wrong data in one slot, a wrong rate or DO_ID in slot 7. It has to name just that. Unchanged, the same recording passes.
+* The demo takes one frame apart, byte by byte, and calculates its CRC once more. These bytes have to be in what the chip has sent, not only in what the parser makes of it.
 * Of 131 changes of the parser 9 are left: the size of a read, how often the output is flushed, a default value, `frozen`, and a search that goes on two bytes behind an `AA 55` and not one, where no other `AA 55` can begin.
 
 ## AI-assisted verification, and what is new in the architecture

@@ -886,7 +886,12 @@ async def test_bridge_corners(dut):
     # words that were put in before a race without a bridge
     await play("sput bridge, 1\nsput bridge, 2\nsput bridge, 0x103\nsput race, RACE_ON\nh: sget x, bridge\njmp h", "mov x, 12\nw: djnz x, w\nsget x, bridge\nsget y, bridge\nsget z, bridge\nh: jmp h", 60)
     assert (ls.emu.th[1].x, ls.emu.th[1].y, ls.emu.th[1].z) == (0x8001, 0x8002, 0x8103)
+    # what happens in a race without a bridge is not its business: the first word behind it has no mark that something is missing
+    for report in ("sput do, 0x33\nsput race, RACE_BAD\n", "sput do, 0x33\nsput race, RACE_GOOD\n" * 9, ""):
+        await play(f"sput race, RACE_ON\n{report}sput race, RACE_OFF\nnop\nsput bridge, 0x15A\nh: jmp h", "l: sget x, bridge\nbbc x, 15, l\nh: jmp h", 60)
+        seen["a word behind a race without a bridge"] += ls.emu.th[1].x == 0x815A
     dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert seen["a word behind a race without a bridge"] == 3, "a mark, or no word at all"
     missing = [k for k in ("the race ends with an object without room", "silence, with an object without room", "a win", "words from before a race without a bridge",
                            "thread 0 reads the level during a race", "thread 1 begins") if not seen[k]]
     assert not missing, f"not exercised: {missing}"

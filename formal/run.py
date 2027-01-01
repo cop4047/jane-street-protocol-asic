@@ -2,7 +2,7 @@
 """Formal proofs with SymbiYosys.  The properties are bound to the files of src/, which stay as they are.
 
     python3 formal/run.py [name ...] [--src DIR] [--keep DIR]       all proofs, or some; --src takes the RTL from another place
-    python3 formal/run.py --faults [name ...]                        known mistakes, each of which has to break its proof
+    python3 formal/run.py --faults [name ...] [-k text]              known mistakes, each of which has to break its proof
     python3 formal/run.py --mutate [name ...] [-k text] [-j jobs]   changes the RTL and expects that a proof fails
 
 For every proof: `prove` is k-induction, so it holds for any number of clocks, and `cover` shows that its key situations can be reached.
@@ -23,14 +23,15 @@ ROOT = os.path.dirname(HERE)
 SRC = os.path.join(ROOT, "src")
 SUITE = os.environ.get("OSS_CAD_SUITE", os.path.expanduser("~/osscad/oss-cad-suite"))
 TIMEOUT_S = int(os.environ.get("FORMAL_TIMEOUT", "1800"))
-ENGINE = "smtbmc yices"                        # of the proofs; --engine takes another one
+ENGINE = ""                                    # --engine: this one for all proofs, instead of their own
 
 
 class Proof:
-    def __init__(self, top, rtl, props, k=2, cover=20, params=None, fails=None, define="", witness="", search=True):
+    def __init__(self, top, rtl, props, k=2, cover=20, params=None, fails=None, define="", witness="", search=True, engine="smtbmc yices"):
         self.top, self.rtl, self.props, self.k, self.cover = top, rtl, props, k, cover
         self.params, self.define = params or {}, define and f"-D {define}"
         self.witness = witness and f"-D {witness}"          # only for the covers: a given stimulus, where the way is too long to be searched
+        self.engine = engine
         self.search = search                   # for --mutate: is a way from the reset to a violation short enough to be found?
         self.fails = fails                     # a control: this assertion has to fail
 
@@ -52,12 +53,14 @@ PROOFS = {
     "bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
-    "joint": Proof("proto_core", CORE, ["core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv"], cover=24, define="IN_CORE -D IN_JOINT"),
+    "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
+                   engine="smtbmc bitwuzla"),      # Yices proves it, too, and needs eight times as long
+    "agree": Proof("proto_core", CORE, ["any_program.sv", "agree_props.sv"], cover=24, define="IN_AGREE", engine="smtbmc bitwuzla"),      # what would be too much for `joint`, which proves what this one assumes
     "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8),
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["../tb/ihp/RM_IHPSG13_1P_core_behavioral.v", "../tb/ihp/RM_IHPSG13_1P_64x16_c2.v", "imem_props.sv"], cover=8, define="FUNCTIONAL -D SYNTHESIS"),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
-    "core": Proof("proto_core", CORE, ["core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
-    "chip": Proof(CHIP, [CHIP + ".v", "proto_rst_sync.sv", "proto_host_spi.sv", *CORE], ["core_env.sv", "fifo_props.sv", "host_props.sv", "top_props.sv"], cover=56, define="IN_TOP", search=False),
+    "core": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
+    "chip": Proof(CHIP, [CHIP + ".v", "proto_rst_sync.sv", "proto_host_spi.sv", *CORE], ["any_program.sv", "core_env.sv", "fifo_props.sv", "host_props.sv", "top_props.sv"], cover=56, define="IN_TOP", search=False),
     "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24),
     "learner": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv"], cover=160, define="IN_LEARNER", witness="WITNESS", search=False),
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1, 2)},
@@ -77,7 +80,7 @@ def sby(p, mode, src, work, props=None):
     params = " ".join(f"-G {k}={v}" for k, v in p.params.items())
     names = " ".join(os.path.basename(f) for f in files if not f.endswith(".svh"))
     define = p.define + " " + (p.witness if mode == "cover" else "")
-    text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "btor btormc" if mode == "cover" else ENGINE,
+    text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "btor btormc" if mode == "cover" else ENGINE or p.engine,
                       "[script]", f"read_slang --allow-use-before-declare {define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", "check -assert", "[files]", *files, ""])
     os.makedirs(work, exist_ok=True)
     for f in (f for f in files if f.endswith("_c2.v")):            # slang keeps what stands in `celldefine as a box of its own
@@ -394,14 +397,21 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a write shows at the output": ("imem", "proto_imem.sv", ".A_REN(!we), .A_ADDR(addr), .A_DIN(wdata[15:0])", ".A_REN(1'b1), .A_ADDR(addr), .A_DIN(wdata[15:0])"),
     "the halves of a word are exchanged": ("imem", "proto_imem.sv", ".A_DOUT(rdata[15:0])", ".A_DOUT(rdata[31:16])", ".A_DLY(1'b1), .A_DOUT(rdata[31:16]));\nendmodule", ".A_DLY(1'b1), .A_DOUT(rdata[15:0]));\nendmodule"),
     "a macro runs with the short delay": ("imem", "proto_imem.sv", ".A_DIN(wdata[31:16]), .A_DLY(1'b1)", ".A_DIN(wdata[31:16]), .A_DLY(1'b0)"),
+    # the promises about sizes, and the dictionary during a race
+    "an object of 16 bytes has no room in the bridge": ("bridge", "thread_bridge.sv", "wire         room  = !level[4];", "wire         room  = (level < 5'd15);"),
+    "a ring that does not lead keeps 13 bytes": ("stream", "do_stream.sv", "!keeps && (held >= 5'd14);", "!keeps && (held >= 5'd13);"),
+    "a program changes a rule during a race": ("agree", "proto_core.sv", "t_sig_r[t][4:2] == 3'b100 && !race_on;", "t_sig_r[t][4:2] == 3'b100;"),
+    "uo6 and the bridge get different bytes": ("agree", "thread_bridge.sv", "if (take) mem[wp[3:0]] <= {hole, wd[7:0]};", "if (take) mem[wp[3:0]] <= {hole, wd[7:1], wd[0] ^ on};"),
+    "words wait although their rules lead": ("agree", "thread_bridge.sv", "if ((lead || win) && !drop) vp <= cp_n;", "if (win && !drop) vp <= cp_n;"),
+    "a verdict of the learner spoils slot 6": ("agree", "rule_dict.sv", "mem[480 +: 16] <= {4'd8, line};", "{mem[480 +: 16], mem[432 +: 16]} <= {2{4'd8, line}};"),
     "sck and mosi are exchanged": ("chip", CHIP + ".v", ".sck(in_lvl[5])", ".sck(in_lvl[6])", ".mosi(in_lvl[6])", ".mosi(in_lvl[5])"),
     "miso is on another pin": ("chip", CHIP + ".v", "{miso, uo[6:0]}", "{uo[6], miso, uo[5:0]}"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }
 
 
-def faults(src, names, jobs):
-    todo = [t for t, f in FAULTS.items() if not names or f[0] in names]
+def faults(src, names, text_filter, jobs):
+    todo = [t for t, f in FAULTS.items() if (not names or f[0] in names) and text_filter in t]
 
     def control(name):
         with tempfile.TemporaryDirectory(prefix="ffault_") as d:
@@ -500,7 +510,7 @@ def main():
     ap.add_argument("--keep", help="leave logs and traces in this directory")
     ap.add_argument("--mutate", action="store_true")
     ap.add_argument("--faults", action="store_true", help="the proofs have to notice every one of FAULTS")
-    ap.add_argument("--engine", default=ENGINE, help='for the proofs, as in a file of SymbiYosys: "smtbmc bitwuzla", "abc pdr"')
+    ap.add_argument("--engine", default="", help='for the proofs, as in a file of SymbiYosys: "smtbmc bitwuzla", "abc pdr"')
     ap.add_argument("-k", default="")
     ap.add_argument("-j", type=int, default=max(os.cpu_count() // 3, 1))
     a = ap.parse_args()
@@ -510,7 +520,7 @@ def main():
     if unknown:
         ap.error(f"no such proof: {', '.join(sorted(unknown))}")
     if a.faults:
-        return faults(src, a.names, a.j)
+        return faults(src, a.names, a.k, a.j)
     if a.mutate:
         return mutate(src, a.names, a.k, a.j)
     with tempfile.TemporaryDirectory(prefix="formal_") as tmp:

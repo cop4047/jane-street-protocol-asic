@@ -96,7 +96,7 @@ the FPGA attributes and the FIFO's head register were dropped.
 | The roles of the pins are applied in front of the threads, not in the programs | An instruction names its pins in fixed bits. Now one receiver of 63 instructions serves every pin assignment | Four small multiplexers per thread, in the path of the pin conditions |
 | The bridge has four pointers: written, good, visible, taken | An object is taken back by one assignment, whatever its length, and nobody sees a part of it | 10 flip-flops more than a plain FIFO, and a comparator |
 | Bytes are buffered before their rules have won | Nothing has to be received again after the decision | 16 bytes per lane |
-| The run bit clears a thread, `rst_n` clears only what drives pins, flags, FIFO pointers and the host link | Outputs go off in reset even without a clock; no reset tree to the threads and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway |
+| The run bit clears a thread; `rst_n` clears the pins, the flags, the pointers of the FIFOs, the host link and the signal units, 1,424 of the 2,622 flip-flops | Outputs go off in reset even without a clock; no reset tree to the threads, the contents of the FIFOs and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway |
 
 **Which SRAM.** The obvious macro for 64 words of 32 bits with one port does not exist: with one port and 64 words, the PDK has only 16 and 64 bits. These would have been possible, for one thread:
 

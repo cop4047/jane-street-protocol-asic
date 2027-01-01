@@ -120,7 +120,7 @@ store. What it would give, no program here needs: a thread is stopped, loaded in
 | Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 8.8 ns of the 16.7 ns at 60 MHz; 14.3 ns if it began and ended at an SRAM |
 
 The path is ABC's estimate without wires, clock-to-output and setup times. With clock tree and extracted wires the layout
-has 0.61 ns left at 60 MHz in the slow corner. Layout, area per module and the limits that the script checks: README.md.
+has 0.74 ns left at 60 MHz in the slow corner. Layout, area per module and the limits that the script checks: README.md.
 
 ## Tests
 

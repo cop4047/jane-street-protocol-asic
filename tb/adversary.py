@@ -13,6 +13,8 @@ specification allows, and says what still has to be true.
                     have to win all the same, and a hole in the data has to be admitted.  Then the data objects from uo6 are damaged on their way to toolchain/do_parser.py
     hostile_bridge  the same storms and broken devices in front of examples/race.s with the bridge, while examples/bridge.s sends by another rule and the host changes that rule at any time.  Every object that
                     leaves behind a storm has to be one that the device has sent, whole, in order and by the timing of the rule that holds then
+    hostile_rules   eight rules that nobody has checked: random bits, sound rules with one wrong bit, half empty slots.  examples/race.s runs by them on a signal that fits none, until the host stops it at any
+                    clock.  Whatever leads, uo6 has to stay readable and the dictionary has to stay as it is.  Then the host writes sound rules, without a reset, and the next race has to find them
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
 
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
@@ -982,6 +984,101 @@ class HostileBridge(Bridge):
                     self.judged += 1
 
 
+class HostileRules(Race):
+    """Two races on one chip, without a reset between them.  The rules of the first one are `junk`, eight slots of four words, and what is on the pins is `noise`: [(time, pin, level)].  Which slot leads then is
+    a matter of chance, and nothing is said about it.  The second one is that of the arguments, and Race.check judges it as if the chip came out of a reset."""
+
+    def __init__(self, junk, noise, stop, rules, talks, seed=0, auto=1, **kw):
+        super().__init__(rules, talks, seed, auto=auto, **kw)
+        self.junk, self.noise, self.stop, self.auto = junk, deque(noise), stop, auto
+        self.first_line, self.junk_frames, self.steps, self.stop_with = [], None, None, random.Random(f"stop-{seed}").choice((0, 1, 2))
+        self.limit = stop + 1000 + int(self.end) + 100_000
+
+    def before(self):
+        src = [f"sput baud, {self.BIT - 1}"]
+        for slot, words in enumerate(self.junk):
+            src += [f"sput race, RACE_SLOT | {slot} << 8"] + [f"sput {name}, {w}" for name, w in zip(("rule_d", "rule_n", "rule_line", "rule_frame"), words)]
+        return asm.assemble("\n".join(src + ["halt"])).words[0]
+
+    def _between(self, e):
+        """The host stops the first race, writes the sound rules, loads the receiver again and starts it."""
+        def load(words):
+            for a in range(64):
+                yield {"thr": 0, "prog": (a, words[a] if a < len(words) else ILLEGAL)}
+        yield {"run": self.stop_with}            # a race also ends if only one of its threads is stopped
+        self.judge_junk(e)
+        yield {}
+        assert not e.race.on and not e.uo_out, "the race goes on with one thread"
+        yield {"run": 0}
+        clear = [line for s in range(8) if s not in self.rules for line in (f"sput race, RACE_SLOT | {s} << 8", "sput rule_d, 0", "sput rule_n, 0")]
+        for program in (asm.assemble("\n".join(clear + ["halt"])).words[0], super().before()):
+            yield from load(program)
+            yield {"run": 1}
+            yield {}
+            while not e.th[0].halted:
+                yield {}
+            yield {"run": 0}
+        yield from load(self.words[0])
+        yield {"run": 3}
+
+    def clock(self, e):
+        if self.c < self.stop:
+            self.observe(e)
+            self.first_line.append(e.uo_out >> 6 & 1)
+            assert not e.uo_out & 0xBF and not e.uio_oe, "it only listens"
+            while self.noise and self.noise[0][0] < self.c + 1:
+                _, p, v = self.noise.popleft()
+                self.levels[p] = v
+            self.c += 1
+            return sum(v << i for i, v in enumerate(self.levels)) | self.rng.getrandbits(4) << 4, self.rng.getrandbits(8), {}
+        if self.steps is None:
+            self.levels, self.steps = list(self.rest), self._between(e)
+        h = next(self.steps, None)
+        if h is None:                          # from here on it is a race like any other, whose clock begins now
+            if not self.line:
+                self.events, self.end = deque((t + self.c, p, v) for t, p, v in self.events), self.end + self.c
+            return super().clock(e)
+        if self.c > self.stop + 1:
+            assert e.race.on or not e.uo_out, "behind a race uo6 is a plain pin again, and nobody drives it"
+        self.observe(e)
+        self.c += 1
+        return self.idle[0], self.idle[1], h
+
+    def finished(self):
+        return bool(self.line) and super().finished()          # not while the first race is on
+
+    def judge_junk(self, e):
+        """What is owed to a host that has written nonsense."""
+        for slot, words in enumerate(self.junk):
+            now = e.rules.slots[slot]
+            if now == words:
+                continue
+            # "Its verdict becomes slot 7, whose DO_ID stays": words of 8 bits, no CRC, no line code, and a clocked one only with a frame signal, its highest bit first, and never inverted
+            learned = slot == 7 and self.auto and now[1] >> 8 == words[1] >> 8 and 0 < now[1] & 0xFF and now[0] and now[2] >> 10 == 8 << 2
+            if learned and now[2] >> 8 & 3 == 1:
+                learned = now[3] == 0x2000 and 3 in e.rules.roles(7)
+            elif learned:
+                learned = now[3] in (0, 0x8000)
+            assert learned, f"slot {slot} was {words} and is {now} behind a race"
+        got = uart_decode(self.first_line[self.first_line.index(1):], self.BIT)[0]
+        parser = Parser()
+        self.junk_frames = parser.feed(bytes(got))
+        assert not parser.skipped and not parser.damaged, "something on uo6 is no frame"
+        leads = None
+        filled = [any(self.junk[s][0] for s in range(lane, 8, 2)) for lane in range(2)]
+        for f in self.junk_frames:
+            words = e.rules.slots[f.slot]
+            assert leads in (None, f.slot) and f.won == (leads is None), f"{f}, and slot {leads} was leading"
+            assert f.lane == f.slot % 2, f"lane of {f}"
+            assert words[0] or not filled[f.lane], f"{f} is of an empty slot, and the lane has others"
+            assert f.do_id == self.junk[f.slot][1] >> 8, f"DO_ID of {f}"
+            if words == self.junk[f.slot]:     # else it is slot 7, and the frame can be from before the verdict
+                assert ("single", "clocked", "differential", "redundant").index(f.mode) == words[2] >> 8 & 3, f"mode of {f}"
+                bits = words[2] >> 12 or 16
+                assert words[3] >> 13 & 1 or bits >= 8 or not any(b >> bits for b in f.payload), f"words of {bits} bits in {f}"
+            leads = None if f.lost_lead else f.slot
+
+
 # ================================================================== from a seed
 def unknown_baud(rng, seed, wide):
     return UnknownBaud(round(log_uniform(rng, 9_600 if wide else 150_000, 3_000_000)), n=rng.randrange(3, 16), seed=seed, low=rng.random() < .4)
@@ -1092,6 +1189,49 @@ def hostile_bridge(rng, seed, wide):
     return HostileBridge(rules, talks, attacks, rng.sample((1, 3, 5, 7), 2), need, seed)
 
 
+def junk_rule(rng, rules):
+    """Four words that no toolchain has seen."""
+    kind = rng.choice(("bits", "bits", "flip", "flip", "sound", "empty"))
+    if kind != "bits":                         # sound but for one bit, as after a mistake on the way
+        words = rng.choice(rules).words()
+        if kind == "empty":                    # nobody may use it, also if the other three words fit the signal: a clocked receiver does not need the first one
+            words[0] = 0
+        words[rng.randrange(4)] ^= (kind == "flip") << rng.randrange(16)
+        return words
+    words = [rng.getrandbits(16) for _ in range(4)]
+    if rng.random() < .7:
+        words[0] = rng.choice((1, 2, 0xFFFF, rng.randrange(1, 4000)))
+        words[1] = words[1] & 0xFF00 | rng.choice((0, 1, 255, rng.getrandbits(8)))       # n = 0 and n > d, which rules.py refuses
+    return words
+
+
+def hostile_rules(rng, seed, wide):
+    d = draw_race(rng)[1]
+    d = in_lanes(d, 1)                         # with RACE_AUTO the UART rules belong into the lane of slot 7
+    d["talks"] = d["talks"][:1]                # as long as on the random boards, for no storm is in front of it, and nothing of the first race may be left
+    sound, noise = list(d["rules"].values()), []
+    junk = [junk_rule(rng, sound) for _ in range(8)]
+    likely = rng.choice(sound)                 # half of the runs have a device whose rule is among the wrong ones, so that the host stops a race with a leader
+    if rng.random() < .5:
+        junk[rng.randrange(8)] = likely.words()
+    stop = rng.randrange(8000, 80_000 if wide else 25_000)
+    t = 50.0
+    while t < stop:                            # a device that half of the wrong rules were made from, or storms on any pins
+        unit, end = rng.uniform(4, 40), t
+        if rng.random() < .7:
+            r = rng.choice((likely, likely, *sound))
+            talk = Talk(rng, r, [[rng.getrandbits(r.bits) for _ in range(rng.randrange(1, 6))] for _ in range(80)], t)
+            noise += talk.out
+            end = talk.end
+        else:
+            for pin in rng.sample(range(4), rng.randrange(1, 5)):
+                wave, length, _ = storm(rng, [(rng.choice(STORMS + ("cut", "square", "manchester")), rng.uniform(10, 100))], unit, 0.0)
+                noise += [(t + at, pin, v) for at, v in wave]
+                end = max(end, t + length)
+        t = end + rng.uniform(1, 500)
+    return HostileRules(junk, sorted(noise), stop, d["rules"], d["talks"], seed, auto=d["auto"], bit=d["bit"])
+
+
 def stalled_host(rng, seed, wide):
     n = rng.randrange(6, 9)
     first = rng.randrange(n - 5)
@@ -1120,7 +1260,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules)}
 
 
 def draw(kind, seed, wide=False):

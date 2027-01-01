@@ -367,6 +367,71 @@ def test_a_broken_bridge_is_noticed():
     assert not [name for (name, _), reason in zip(broken, results[len(good):]) if not reason.startswith("AssertionError")], "not noticed"
 
 
+# ------------------------------------------------------------------ rules that nobody has checked: with these mistakes a wrong rule does harm, or outlives its race
+def after_step(change):
+    """The race of the model, which does something more at the end of a clock."""
+    def broken(m):
+        step = emu_model.Race.step
+
+        def more(self, *a, **kw):
+            result = step(self, *a, **kw)
+            change(self)
+            return result
+        m.setattr(emu_model.Race, "step", more)
+    return broken
+
+
+def forgets(race):
+    tried = [n.slot for n in race.lane]
+    for old, new in zip(getattr(race, "tried_before", tried), tried):
+        if race.on and old != new:
+            race.rules.slots[old][0] = 0
+    race.tried_before = tried
+
+
+def renames(race):
+    if race.on and race.leads[1]:
+        race.rules.slots[race.lane[1].slot][1] ^= 0x100
+
+
+def lives_on(race):
+    """The lead of a race that was stopped is there when the next one begins."""
+    if race.on:
+        race.kept = (race.locked, race.leader)
+        if race.cycles - getattr(race, "ended", -9) == 1 and race.before[0]:
+            race.locked, race.leader = race.before
+    else:
+        race.before, race.ended = getattr(race, "kept", (False, 0)), race.cycles
+
+
+BROKEN_RULES = {
+    "a slot whose rules have failed is emptied": after_step(forgets),
+    "a slot that leads gets another DO_ID": after_step(renames),
+    "the lead outlives its race": after_step(lives_on),
+    "an empty slot is tried": lambda m: m.setattr(emu_model.Rules, "valid", lambda self, slot: True),
+}
+RULE_SEEDS = (1, 5, 8, 22)                       # in the first three a wrong rule leads, in the last two an empty slot would
+
+
+def rules_fail(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_RULES[name](m)
+        s = adv.draw("hostile_rules", seed)
+        return why(s), len(s.junk_frames or ())
+
+
+def test_wrong_rules_do_lead_and_do_no_harm():
+    """The controls.  And without a lead of a wrong rule in some of the runs the attack would be none."""
+    jobs = [(name, seed) for name in ("", *BROKEN_RULES) for seed in RULE_SEEDS]
+    results = dict(zip(jobs, parallel(rules_fail, jobs)))
+    assert not [r for (name, _), (r, _) in results.items() if not name and r], "it has to pass as it is, or a failure means nothing"
+    assert sum(frames > 0 for (name, _), (_, frames) in results.items() if not name) >= 3, "no wrong rule has ever led"
+    missed = [name for name in BROKEN_RULES if not any(results[name, s][0].startswith("AssertionError") for s in RULE_SEEDS)]
+    assert not missed, "not noticed"
+
+
 def test_what_the_learner_makes_of_a_known_link():
     """It cannot see the order of the bits.  So a link whose lowest bit comes first, which a rule in the dictionary describes, can come out with its bits reversed behind a storm, from slot 7."""
     rule = Rule(20, ("clock", "data", "frame"), 4, "clocked")

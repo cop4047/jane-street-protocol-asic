@@ -149,6 +149,26 @@ module stream_props (
     `IF_THEN(a_byte, live && follow && pop && src == who && ahead == '0, data == val && fine)
     `IF_THEN(a_good, live && pop, valid[src] != '0)
 
+    // How long a good byte waits, once its lane leads or has led, until it goes on the line or is pushed out with a debt that flag 3 tells: no more than MOST bits of the line.  At worst its own lane, or the other
+    // one, has just fixed a frame of 25 bytes without it; the other lane then sends its last frame, 25 more; and then its own frame has 8 bytes of header and 15 of payload in front of it.  A frame is fixed when 3 of its bytes are gone.
+    // a_begins and a_goes_on say that between two frames the line rests for two clocks, one until the frame begins and one until its first bit, so this is a time: MOST * (baud + 1) clocks and two for each frame.
+    localparam int MOST = 250 - 30 + 250 + 230;
+    logic [9:0] waited;
+    wire        waits = follow && fine && live && (lead[who] || drain[who]);
+    wire        bit_over = byte_on && tick == speed;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)      waited <= '0;
+        else if (!waits) waited <= '0;
+        else             waited <= waited + 10'(bit_over);
+    // what is still to come, in whole bits of the line.  A frame that is not fixed yet, of its own lane, will have the byte in it
+    wire [9:0] rest_of = busy ? ((count > 5'd4 || closed) ? 10'd90 + 10'(len) * 10'd10 : 10'd250) - 10'(sent_bits) : 10'd0;
+    wire       in_it   = busy && src == who && (!closed || ahead < left);           // the frame on the line takes it along
+    wire       other_first = drain[!who] && !(busy && src == !who && (!closed || marks_then[1])) && (lead[who] || leader == who);       // its last frame is still to come, and is not the one on the line
+    wire [9:0] place_in = 10'd80 + 10'(closed && in_it ? 5'(len - left) + ahead : 5'd15) * 10'd10;
+    wire [9:0] to_come = in_it ? place_in - 10'(sent_bits) : rest_of + (other_first ? 10'd250 : 10'd0) + 10'd230;
+    `IF_THEN(a_patience, waits, 11'(waited) + 11'(to_come) <= 11'(MOST))
+    `IF_THEN(a_soon, waits, waited <= 10'(MOST))
+
     // ------------------------------------------------------------------ 1. the frames
     logic       byte_on;                     // a byte is on the line
     logic [7:0] cur, tick;
@@ -245,6 +265,7 @@ module stream_props (
     `REACH(c_strip, live && follow && works[who] && strip[who] == 2'd2 && ahead == held[who] - 5'd2 && held[who] == 5'd4)
     `REACH(c_taken, live && follow && fine && gone[who] && shed[who])
     `REACH(c_last, live && drained[1] && len == 5'd2)
+    `REACH(c_waited, waits && pop && src == who && ahead == '0 && waited == 10'd80)                  // it was there before its frame began, and the whole header went first
     `REACH(c_miss, live && miss[0] && lead[0] && !cut[0])
     `REACH(c_both, live && drain[0] && lead[1] && go && !src && valid[1] != '0)
 `else

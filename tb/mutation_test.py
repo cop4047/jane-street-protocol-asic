@@ -130,11 +130,33 @@ EQUIVALENT = {
 }
 
 
+def without(group):
+    """The changes of members(): each register of this group left out, as --list prints it."""
+    names = group.split(", ")
+    for i, name in enumerate(names):
+        yield "{" + (", ".join(names[:i] + [f"[{name}, -> ]"]) + ", ".join(names[i + 1:]) if i < len(names) - 1 else ", ".join(names[:i]) + f"[, {name} -> ]") + "} <= '0;"
+
+
+# one register of a group that is not reset, for the reasons that hold for the whole group
+EQUIVALENT.update({("thread_bridge.sv", part + " (1 of 2)"): STOPPED for part in without("wp, cp, vp, rp, cut, hole")})
+EQUIVALENT.update({("do_stream.sv", part): NO_RACE for part in list(without("wp, cp, rp, ts[l]"))[:3]})
+EQUIVALENT.update({("do_stream.sv", part + " (1 of 2)"): NO_RACE for part in without("want[l], first[l], lost[l], merged[l], errs[l], cut[l]")})
+EQUIVALENT[("do_stream.sv", "{[busy, -> ]idx, left,")] = NO_RACE
+EQUIVALENT[("proto_core.sv", "{hunt_on[, hunt_t -> ]} <= '0;")] = "hunt_on is 0 then, so the hunter takes no bit from either thread, and the two are only written together"
+EQUIVALENT.update({("proto_race.sv", part): NO_RACE for part in (*without("score[l], miss[l], idle[l], drain[l]"), *without("begun[l], first[l]"),
+                                                                 *list(without("on, solo, auto, locked, leader, learning, flip, done"))[1:])})      # all but `on` itself
+
+
 def constant(m):
     width, base, digits = int(m[1]), m[2], m[3]
     if base == "b":
         return f"{width}'b{digits[:-1]}{1 - int(digits[-1])}"
     return f"{width}'d{(int(digits) + 1) % (1 << width)}"
+
+
+def beside(m):
+    """`[448 +: 16]` -> `[464 +: 16]`: the field beside it"""
+    return f"[{int(m[1]) ^ int(m[2])} +: {m[2]}]"
 
 
 OPERATORS = [                                  # pattern, replacement
@@ -143,6 +165,8 @@ OPERATORS = [                                  # pattern, replacement
     (r" \+ ", " - "), (r" - ", " + "), (r" & ", " | "), (r" \| ", " & "), (r" \^ ", " & "),
     (r" \? ", " && 1'b0 ? "), (r" \? ", " || 1'b1 ? "),
     (r"\b(\d+)'([bd])(\d+)\b", constant), (r"(?<![\w])'0", "'1"),
+    (r"\b(\d+)'h([0-9A-Fa-f]+)\b", lambda m: f"{m[1]}'h{int(m[2], 16) ^ 1:0{len(m[2])}X}"),      # polynomials, sync bytes, the identity
+    (r"(?<=\w)\[(\d+) \+: (\d+)\]", beside),
     (r"(?<=\w)\[(\d+)\](?![^=]*(?<![=!<])=(?!=))", lambda m: f"[{int(m[1]) ^ 1}]"),       # not on the left of an assignment
     (r"(?:\{[^{}]*\}|\b\w+(?:\[[^\]]*\])*) *<= [^;]*;", ";"),                              # a register keeps its value
 ]
@@ -167,6 +191,17 @@ def boundaries(line):
         if m[1] == "<=" and line[:m.start()].count("(") == line[:m.start()].count(")"):
             continue                           # an assignment
         yield m.start(), m.end(), m[1][:-1] if len(m[1]) == 2 else m[1] + "="
+
+
+def members(line):
+    """`{a, b, c} <= '0;` -> `{a, c} <= '0;`: one register of a group keeps its value.  If the whole assignment is missing, the loudest register is noticed, and that says nothing of the others."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\} <= '0;", line)
+    names = list(re.finditer(r"[^,\s][^,]*(, *)?", m[1])) if m else []
+    for i, name in enumerate(names):
+        a, b = m.start(1) + name.start(), m.start(1) + name.end()
+        if i == len(names) - 1:                # with the comma in front of it
+            a -= len(names[i - 1][1])
+        yield a, b, ""
 
 
 def ports(module):
@@ -255,7 +290,7 @@ def changes_of(file):
         if re.match(r"    end\b", line):       # the end of the block with one half for each of the two
             lane = None
         changes = [(m.start(), m.end(), new(m) if callable(new) else new) for old, new in OPERATORS for m in re.finditer(old, line)]
-        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + (list(lanes_of(line, lane)) if lane else []):
+        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + list(members(line)) + (list(lanes_of(line, lane)) if lane else []):
             text = f"{line[:a]}[{line[a:b].strip()} -> {new.strip()}]{line[b:]}".strip()
             yield n + 1, re.sub(r"\s+", " ", text), "\n".join(lines[:n] + [line[:a] + new + line[b:]] + lines[n + 1:])
 

@@ -374,6 +374,13 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a wait at the bridge takes words": ("handshake", "proto_thread.sv", "assign sig_re = done && is_sig && !instr[27];", "assign sig_re = is_sig && !instr[27];", "assign sig_we = done && is_sig && instr[27];", "assign sig_we = is_sig && instr[27];"),
     "the sender reports": ("race", "proto_race.sv", "assign bad[l]   = we[l] && d[l][2] && !sends;", "assign bad[l]   = we[l] && d[l][2];"),
     "the sender cannot choose its slot": ("race", "proto_race.sv", "else if (sends && we[l] && d[l][5]) slot[l] <= d[l][10:8];", "else if (1'b0) slot[l] <= d[l][10:8];"),
+    "the first lap begins with an empty slot": ("race", "proto_race.sv", "first[l] <= on ? 2'd3 : nxt[l];", "first[l] <= on ? 2'd3 : 2'd0;"),
+    # who led last; how long a byte waits; the two ways of a byte
+    "with two lanes that have lost, the older one is forgotten": ("race", "proto_race.sv", "if (|win) leader <= win[1];", "if (|win) leader <= win[1]; else if (&drain) leader <= 1'b0;"),
+    "the last frame of a lane that has lost comes after those of the new leader": ("stream", "do_stream.sv", "assign pick = drain[!leader] ? !leader : leader;", "assign pick = (drain[!leader] && !want[leader]) ? !leader : leader;"),
+    "a sender's CRC of 5 bits is one of another polynomial": ("dict", "rule_dict.sv", "16'h4CD1, 16'h00E0, 16'h0014};      // as in", "16'h4CD1, 16'h00E0, 16'h0012};      // as in"),
+    "what a CRC-8 leaves is that of an uninverted one": ("dict", "rule_dict.sv", "16'h300B, 16'h00CF, 16'h0006}", "16'h300B, 16'h0000, 16'h0006}"),
+    "the bridge gets one byte less than the data objects": ("joint", "proto_core.sv", ".push(do_we[0]), .good(good[0])", ".push(do_we[0] && !win[0]), .good(good[0])"),
     # what an event does
     "slot A does not pull down what slot B drives high": ("event", "proto_thread.sv", "out_d  = (out_d & ~dr_lo) | dr_hi", "out_d  = out_d | dr_hi"),
     "slot A cannot release a pin of slot B": ("event", "proto_thread.sv", "oe_d   = (oe_d & ~rel[15:8])", "oe_d   = oe_d"),

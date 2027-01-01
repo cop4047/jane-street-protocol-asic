@@ -70,7 +70,7 @@ unknown UART, 1.638 Mbit/s       slot 7 leads: the last 332 of 500 bytes are rig
 slot 7 now says 1ee8 77d8 8020 0000: 36.630 clocks per bit, the device has 36.633 (-0.01 %)
 ```
 
-A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8`, 8N1. The payload is 0 to 16 bytes, so a reader should refuse a larger `LEN` at once.
+A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8`, 8N1. The payload is 0 to 16 bytes, so a reader should refuse a larger `LEN` at once. Once a slot leads, a good byte waits at most 700 bits for its place on this line, 0.23 ms at 3 Mbaud, or a frame says that bytes were lost: that is proven, docs/ARCHITECTURE_WHITEPAPER.md, section 4.3.
 
 **What the demo does not hide**
 
@@ -106,9 +106,9 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 |---|---|---|
 | Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone |
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
-| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | nine kinds of attack, among them a hostile race and a hostile bridge |
+| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | ten kinds of attack, among them a hostile race, a hostile bridge and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 249 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 255 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one lane or one wire at a time; hours |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |

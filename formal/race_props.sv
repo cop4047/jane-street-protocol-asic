@@ -103,6 +103,7 @@ module race_props (
             for (int i = 3; i > 0; i--)
                 if (valid[{2'((on ? slot[l][2:1] : 2'd3) + 2'(i)), 1'(l)}]) follows = (on ? slot[l][2:1] : 2'd3) + 2'(i);
         end
+        `IF_NEXT(a_lap_begins, !on, first[l] == $past(follows))      // the first lap begins with the first slot that is not empty.  From an empty one no lap would ever end, and the learner would never be asked
         // "Thread 1 can write RACE_SLOT | n << 8 at any time, also in the clock of RACE_ON, to send by another slot, odd or even"
         wire        asks = we[l] && d[l][5];
         wire        begins_solo = l == 1 && (says_on & says_solo) != 2'b00;

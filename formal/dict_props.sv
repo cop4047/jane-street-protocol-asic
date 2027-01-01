@@ -107,6 +107,29 @@ module dict_props (
                 end
         end
         `ALWAYS(a_there_and_back, (msb ? isr : isr >> (5'd16 - bits)) == sent)
+        // And the CRC.  A sender with `CRC_TX` has any value in its register when the message is over, and sends the `width` bits of it, inverted if t_cfg says so.  A receiver whose register had the
+        // same value then takes them in, and what it is left with has to be `left`, that is r_left, for any message: so the numbers of the two tables belong together, and not only each to its table.
+        // The step is that of docs/ISA.md, section 2: one down, and `poly` if the lowest bit and the new one differ.
+        logic [15:0] any_crc;
+        any_value #(.WIDTH(16)) u_crc (.Y(any_crc));
+        for (genvar p = 0; p < 4; p++) begin : g_crc       // one for each polynomial, else the solver has to multiply by one that it does not know
+            localparam int          W = p == 0 ? 5 : p == 1 ? 8 : p == 2 ? 15 : 16;
+            localparam logic [15:0] P = p == 0 ? 16'h0014 : p == 1 ? 16'h00E0 : p == 2 ? 16'h4CD1 : 16'h8408;
+            logic [15:0] tail, rest_;
+            logic        wire_bit;
+            always_comb begin
+                tail     = any_crc & 16'((17'd1 << W) - 17'd1);          // no register has more bits than its polynomial
+                rest_    = tail;
+                wire_bit = 1'b0;
+                for (int i = 0; i < W; i++) begin
+                    wire_bit = tail[0] ^ t_cfg[9];
+                    tail     = tail >> 1;
+                    rest_    = (rest_ >> 1) ^ ((rest_[0] ^ wire_bit) ? P : 16'd0);
+                end
+            end
+            `IF_THEN(a_residue, crc && frame[11:10] == 2'(p), poly == P && width == 5'(W) && rest_ == (frame[8] ? left : 16'd0))
+        end
+        `ALWAYS(a_width, ones == 16'((17'd1 << width) - 17'd1) && poly[width - 5'd1] && (poly & ~ones) == 16'd0)        // the highest power of the polynomial is where the CRC ends
         `IF_THEN(a_none, a[l] > 4'd13, q[l] == 16'd0)
     end
     `REACH(c_both, word == 16'h1234 && we == 2'b11 && slot[0] != slot[1])

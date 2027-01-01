@@ -38,7 +38,7 @@ program, in a device or in that document.
 * Half of the boards run two programs that have nothing to do with each other, one in each thread, for example an SPI controller and an I2C target. Each device then also proves that
   the other thread does not move a single edge of its bus.
 * Pins that belong to no program get random levels and must never be driven.
-* A seed says everything: `python3 fuzz.py 1 1145` repeats board 1145. On the model 1,500 boards take a minute or two, so the wide search happens there, and `make random` plays a part
+* A seed says everything: `python3 tb/fuzz.py 1 1145` repeats board 1145. On the model 1,500 boards take a minute or two, so the wide search happens there, and `make random` plays a part
   of the boards on the RTL in lockstep.
 
 The control: with one random instruction of a board replaced by a `nop`, 100 of 150 single boards fail (`tests/test_fuzz.py` repeats this with 24). The others mostly have an instruction that this

@@ -9,7 +9,8 @@
 # RECORD  as for power.tcl; without it nothing moves but the clock.
 #
 # Typical corner, resistances of the PDK's LEF, average currents: not the peak behind a clock edge, and nothing of what is inside the SRAM macros or outside the tile.
-# One net and one way of feeding take a minute: run several at once.  Prints one row: mV on average, at the worst cell and at the worst pin of an SRAM, mA in the busiest piece of a rail and of a stripe.
+# One net and one way of feeding take a minute: run several at once.  Prints one row: mV on average, at the worst cell and at the worst pin of an SRAM, mA in the busiest piece of a rail and of a stripe,
+# and in the busiest place where vias lead from one metal to the next, all cuts of that place together.
 set top   tt_um_cop4047_proto_emu
 set libs  $::env(PDK)/libs.ref
 set net   $::env(NET)
@@ -63,14 +64,15 @@ while { [gets $f line] >= 0 } {
 }
 close $f
 # Layer, X, Y of one end, the same of the other, A
-set most { Metal1 0.0 Metal4 0.0 }
+set most { Metal1 0.0 Metal4 0.0 via 0.0 }
 set f [open $tmp.i]
 gets $f
 while { [gets $f line] >= 0 } {
     lassign [split $line ,] a - - b - - amps
-    if { $a eq $b } { dict set most $a [expr { max([dict get $most $a], abs($amps) * 1e3) }] }
+    set kind [expr { $a eq $b ? $a : "via" }]
+    dict set most $kind [expr { max([dict get $most $kind], abs($amps) * 1e3) }]
 }
 close $f
 file delete {*}[glob $tmp.*]
 if { [dict size $macros] != 4 } { error "voltages of [dict size $macros] SRAMs, not 4" }
-puts [format "| %s | %s | %s | %.2f | %.2f at %s | %.2f | %.3f | %.3f |" $name $net $feed [expr { $sum / $count }] $worst $at $sram [dict get $most Metal1] [dict get $most Metal4]]
+puts [format "| %s | %s | %s | %.2f | %.2f at %s | %.2f | %.3f | %.3f | %.4f |" $name $net $feed [expr { $sum / $count }] $worst $at $sram [dict get $most Metal1] [dict get $most Metal4] [dict get $most via]]

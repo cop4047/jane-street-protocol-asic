@@ -201,7 +201,7 @@ the library cells and macros, the places of all cells and vias, the wires, and t
 the GDS had another SHA-256 of its own and the same four here. Of two earlier layouts of this chip, one differs in all four, and the other, whose only difference in the settings of the layout is a smaller margin for hold, in all but the library cells.
 
 **It is the same layout.** In the first run with this comparison, [`cf528f2`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53189837378), all four were equal: 184 library cells, macros and vias, 320,436 places, 223,357 shapes and labels of the wires, and the resistances and capacitances of 29,752 nets. The netlist
-had the SHA-256 above again, and passed its 37 tests. So the delays and the power in this document were calculated from the same wires as those of the GDS that GitHub Actions makes. This is the result of one run: a new version of the tools can change it, and then the annotation says so.
+had the SHA-256 above again, and passed its 37 tests. So the delays and the power in this document were calculated from the same wires as those of the GDS that GitHub Actions makes. The next two runs, [`dab06c3`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53194660963) and [`8cfda43`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53199069485), made this layout again, with the same four SHA-256. A new version of the tools can change it, and then the annotation says so.
 The files with the delays (SDF) were not compared. They are calculated from this netlist, these wires and the libraries of the PDK.
 
 Would that job notice a wrong netlist? Three were tried on a PC, each with one cell of the routed netlist changed. An XNOR in the place of an XOR failed all of the six tests that were run on it, an SRAM that is never written five of six. **An SRAM with the delay setting `A_DLY` at 0 passed all six.** IHP's model prints an error and calls `$stop`, which a simulation
@@ -251,7 +251,9 @@ holds each stripe at its full voltage from end to end. What is left is the resis
 | Ethernet, the most power | at the top | 4.58 | 4.89 | 9.47 | 7.74 |
 
 * **At most 9.5 mV of 1.2 V, 0.8 %.** The two worst cells are not the same one, so the sum is an upper limit. The static analysis of the slow corner calculates with 1.08 V, 120 mV less than the nominal voltage. The tile takes less than a tenth of that; the rest is for the chip around it, the package and the board.
-* **The busiest piece of a stripe carries 0.34 mA**, and the LEF of the PDK allows 4.2 mA for its 2.1 µm. For a rail it is 0.06 mA of 0.44. The vias were not compared with their limit.
+* **The busiest piece of a stripe carries 0.34 mA**, and the LEF of the PDK allows 4.2 mA for its 2.1 µm. For a rail it is 0.06 mA of 0.44.
+* **The busiest way down from a stripe to a rail carries 0.017 mA**, the most of Ethernet, relay and bridge with the supply at either end. Such ways lead from Metal4 through Metal3 and Metal2 to Metal1 at 5,057 places for VPWR and 4,938 for VGND, each with five cuts in every layer of vias.
+  One cut may carry 0.4 mA for 11 years at 105 °C, says the process specification of the PDK (SG13CMOS5L, revision 0.2, section 3.5), so one of the five would be enough. The LEF has the same 0.4, but without a unit. The contacts in the cells and the vias in the SRAMs are not in this.
 * **By hand:** 13.71 mW at 1.2 V are 11.4 mA, 0.194 mA for each stripe of VPWR. A stripe is 704 µm long and 2.1 or 2.81 µm wide, with 0.103 Ω per square that is 28.4 Ω on average. If the current is taken evenly along it, the mean loss is a third of the product, 1.83 mV. The analysis has 1.89 mV from the bottom and 1.81 mV from the top.
 * These are averages over many clocks. Behind a clock edge the current is higher for a moment, and the drop with it; that peak was not calculated. Nor were the wires inside the SRAMs, the switches and wires of the chip around the tile, or the other corners.
 

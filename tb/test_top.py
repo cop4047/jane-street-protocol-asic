@@ -6,6 +6,7 @@ import zlib
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
+from cocotb.utils import get_sim_time
 
 import host
 from host import CS_N, ID, IDLE, POP, PUSH, SCK, STATUS, WPROG, Host
@@ -15,10 +16,18 @@ from do_parser import Parser
 from emu_model import Emu
 
 GATES = os.environ.get("GATES") == "1"
+TIMING = os.environ.get("TIMING") == "1"  # the routed netlist with its delays (timing.py)
 CLK_PS = 16666                            # 60 MHz
 SCK_8 = 4 * CLK_PS + 37                   # half a period of SCK a little slower than clk/8: the phase drifts through every position
 SCK_6 = 3 * CLK_PS + 37
 SCK_4 = 2 * CLK_PS + 37
+
+
+async def _log_resets(dut):
+    """For timing.violations()."""
+    while True:
+        await FallingEdge(dut.rst_n)
+        dut._log.info(f"rst_n falls at {get_sim_time('ns'):.3f} ns")
 
 
 async def boot(dut, half=SCK_8):
@@ -31,6 +40,8 @@ async def boot(dut, half=SCK_8):
     await Timer(100, unit="ns")
     assert (int(dut.uo_out.value), int(dut.uio_out.value), int(dut.uio_oe.value)) == (0, 0, 0), "outputs in reset without a clock"
     Clock(dut.clk, CLK_PS, unit="ps").start()
+    if TIMING:
+        cocotb.start_soon(_log_resets(dut))
     await ClockCycles(dut.clk, 5)
     dut.rst_n.value = 1
     await ClockCycles(dut.clk, 6)
@@ -39,6 +50,17 @@ async def boot(dut, half=SCK_8):
 
 def outputs(dut):
     return int(dut.uo_out.value) & 0x7F, int(dut.uio_out.value), int(dut.uio_oe.value)
+
+
+async def outputs_off(dut, where=""):
+    """After rst_n has fallen: all output pins go to 0, MISO too, without waiting for the clock.  With real delays that takes as long as the way through the reset tree and the output buffers."""
+    for n in range(100 if TIMING else 1):
+        await Timer(100 if TIMING else 1000, unit="ps")
+        if outputs(dut) == (0, 0, 0) and not int(dut.uo_out.value) >> 7:
+            if TIMING:
+                dut._log.info(f"outputs off after {(n + 1) / 10} ns")
+            return
+    raise AssertionError(f"outputs in reset: {outputs(dut)} {where}")
 
 
 @cocotb.test()
@@ -63,7 +85,7 @@ async def test_reset_goes_through_two_flip_flops(dut):
         await Timer(1, unit="ns")              # the cells of the netlist need some time; the next edge comes later
         assert dut.rst_s_n.value == 0, "the reset waits for the clock"
         await ClockCycles(dut.clk, rng.randrange(1, 4))
-        await Timer(rng.randrange(100, CLK_PS - 100), unit="ps")
+        await Timer(rng.randrange(3000 if TIMING else 100, CLK_PS - 100), unit="ps")       # with real delays the edge before needs up to 3 ns to reach the flip-flops
         dut.rst_n.value = 1
         for edge, before in (1, 0), (2, 0), (3, 1):
             await RisingEdge(dut.clk)          # the value from before the edge
@@ -364,8 +386,7 @@ async def test_run_stop_and_errors(dut):
             first, _ = await h.command(STATUS)
             assert first & 0x33 == bits_1 << 4 | bits_0, (one, zero, f"{first:08b}")
     dut.rst_n.value = 0                                        # reset in the middle: outputs off at once
-    await Timer(1, unit="ns")
-    assert outputs(dut) == (0, 0, 0)
+    await outputs_off(dut)
 
 
 @cocotb.test()
@@ -411,6 +432,8 @@ bit:    wait tick | in | tgl uo1 | djnz bit
         while len(trace) < 20000:
             await RisingEdge(dut.clk)
             trace.append(outputs(dut))
+            if TIMING:                                         # the clock needs more than 1 ns from its pin to the flip-flops: a change at the edge would still be seen by this edge
+                await FallingEdge(dut.clk)
             h.set_user(trace[-1][0] & 1)
     m = cocotb.start_soon(monitor())
     await h.run(3)

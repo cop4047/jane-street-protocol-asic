@@ -11,6 +11,7 @@
 #   make mutate-rtl      changes every operator of the RTL and expects a failure; takes hours of processor time (MUTATION_FLAGS="--sample 40")
 #   make area            synthesis for the IHP cells, compared with the budget (YOSYS=path)
 #   make gates           the pin-level tests on build/netlist.v (scripts/fetch_cells.sh and scripts/synth_yosys.ys first)
+#   make timing LAYOUT=dir   the same tests on the routed netlist with the delays of its wires and cells, in three corners; dir is `final` of a LibreLane run (OSS CAD Suite)
 #   make lint            Verilator -Wall
 #   make formal          the proofs of formal/, and known mistakes that they have to notice (OSS CAD Suite on the PATH or in OSS_CAD_SUITE)
 # CORE_SHARDS=n CORE_PROGRAMS=n   how many independent random runs, and how many programs in each
@@ -26,7 +27,7 @@ SHARDS := $(addprefix core-,$(shell seq 1 $(CORE_SHARDS)))
 RUN     = cd $(ROOT)/tb && python3 run.py
 export CORE_PROGRAMS
 
-.PHONY: all core units protocols random adversarial formal fuzz mutate mutate-rtl area top gates lint directed $(SHARDS)
+.PHONY: all core units protocols random adversarial formal fuzz mutate mutate-rtl area top gates timing lint directed $(SHARDS)
 all: lint core units protocols random adversarial top
 core: directed $(SHARDS)
 directed:
@@ -72,6 +73,19 @@ mutate:
 TOP_TESTS := $(shell sed -n 's/^async def test_\(.*\)(dut):/\1/p' $(ROOT)/tb/test_top.py)
 top: $(addprefix top-,$(TOP_TESTS))
 gates: $(addprefix gates-,$(filter-out every_program_word,$(TOP_TESTS)) $(addprefix program_words_,0 1 2 3 4 5 6 7) $(addprefix link-,1 2 3 4))
+CORNERS ?= slow typ fast
+TIMED   := $(filter-out every_program_word,$(TOP_TESTS)) $(addprefix program_words_,0 1 2 3 4 5 6 7) $(addprefix link-,1 2 3 4)
+timing: $(foreach c,$(CORNERS),$(addprefix timing-$(c)-,$(TIMED)))
+define TIMING
+.PHONY: timing-build-$(1)
+timing-build-$(1):
+	export CORNER=$(1) && $(RUN) timing-build
+timing-$(1)-link-%: timing-build-$(1)
+	export CORNER=$(1) && $(RUN) timing-link test_host_link $$*
+timing-$(1)-%: timing-build-$(1)
+	export CORNER=$(1) && $(RUN) timing $$* 0
+endef
+$(foreach c,$(CORNERS),$(eval $(call TIMING,$(c))))
 top-%:
 	$(RUN) top $* 0
 gates-%:

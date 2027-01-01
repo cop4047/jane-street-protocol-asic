@@ -43,6 +43,8 @@ the byte it accompanies:
 * A byte leaves the FIFO when the host clocks out its first bit, not before: ending the transaction after *n* bytes takes exactly *n* bytes.
 * A 0 from `pop` can be data or an empty FIFO; ask for the level first.
 * A reset ends a transaction. If CS# stays low, the next bit is the first one of a new command.
+* **Stop both threads before a reset, `50 00`, or load the programs again after it.** `rst_n` clears the run bits and the host link at once, at any moment of the clock, and these choose the address of the program
+  store. If a thread runs or the host is loading, the address can move just when the SRAM takes it, and then nobody guarantees what it holds ([how often](VERIFICATION.md#with-the-delays-of-the-layout)). With both threads stopped and CS# high for 5 clocks nothing moves there.
 * To restart a thread, clear its run bit and set it again, in one transaction if it has to be quick: `50 00 03`. Threads started by the same byte start
   in the same clock. Stopping a thread clears its error flags, so read them before.
 * The design loses its programs when it is deselected or loses power.
@@ -96,7 +98,7 @@ the FPGA attributes and the FIFO's head register were dropped.
 | The roles of the pins are applied in front of the threads, not in the programs | An instruction names its pins in fixed bits. Now one receiver of 63 instructions serves every pin assignment | Four small multiplexers per thread, in the path of the pin conditions |
 | The bridge has four pointers: written, good, visible, taken | An object is taken back by one assignment, whatever its length, and nobody sees a part of it | 10 flip-flops more than a plain FIFO, and a comparator |
 | Bytes are buffered before their rules have won | Nothing has to be received again after the decision | 16 bytes per lane |
-| The run bit clears a thread; `rst_n` clears the pins, the flags, the pointers of the FIFOs, the host link and the signal units, 1,424 of the 2,622 flip-flops | Outputs go off in reset even without a clock; no reset tree to the threads, the contents of the FIFOs and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway |
+| The run bit clears a thread; `rst_n` clears the pins, the flags, the pointers of the FIFOs, the host link and the signal units, 1,424 of the 2,622 flip-flops | Outputs go off in reset even without a clock; no reset tree to the threads, the contents of the FIFOs and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway. A reset while a thread runs can cost its program: stop it first, or load it again |
 
 **Which SRAM.** The obvious macro for 64 words of 32 bits with one port does not exist: with one port and 64 words, the PDK has only 16 and 64 bits. These would have been possible, for one thread:
 
@@ -137,4 +139,5 @@ Everything that runs, and what it cannot find: docs/VERIFICATION.md. In short:
 * `test_top.py`: the chip through its pins, by SPI: loading, readback, FIFOs, errors, reset, a UART and the programs of `examples/`, whose pins must be those of
   the model in every clock.
   `make gates` runs it on the synthesised netlist with IHP's cell models. There the program store is tested in eight parts, because the netlist is slow.
+  `make timing LAYOUT=dir` runs it on the netlist of a finished layout, with the delays of its wires and cells in three corners; `dir` is the directory `final` of a LibreLane run, and Icarus has to be that of the OSS CAD Suite.
 * `test_random.py`: random boards, and random SPI traffic on the pins (docs/VERIFICATION.md).

@@ -147,7 +147,7 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Hold slack in the same corners, on top of 0.25 ns for the uncertainty of the clock ([the SRAMs in the fast corner](docs/VERIFICATION.md#what-is-not-covered)) | 0.54 ns, 0.23 ns, 0.07 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.507 mm², 42 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions, eight runs in a row, all passed, the last two with the margins of today ([`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491), [`f8fc271`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53062897280), [`e875f46`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53065908783), [`4562d3c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53070512086), [`1a6c794`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53073507967), [`7f7be25`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53080044451), [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599), [`6b90e53`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53100188333)) | 33 to 44 min to the GDS, 6 to 10 min for the precheck |
+| Time in GitHub Actions, ten runs in a row from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) on, all passed, the last four with the margins of today: [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599), [`6b90e53`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53100188333), [`166978d`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53102770645), [`d3fcc12`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53105770684) | 27 to 44 min to the GDS, 6 to 10 min for the precheck |
 | Pins with slower edges than their timing tables go, in all corners | 0; the slowest at an SRAM has 0.35 ns of 0.60 |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
 | Power in the typical corner, estimated without recorded activity: most of it is the clock | 14.7 mW |
@@ -182,6 +182,7 @@ chip on purpose:
 | Scenarios with devices on the pins, RTL and model in lockstep | 169 of 169 pass |
 | Random boards inside the documented limits, on the model | 18,000 of 18,000 pass |
 | Netlist, synthesised and again routed: loading, all programs and random SPI traffic through the pins | 37 of 37 tests pass on both |
+| The routed one again with the delays of its wires and cells, in three corners; every setup and hold time is checked | 37 of 37 in each corner; none missed, except where pins enter the chip and while a reset begins |
 | Automatic changes of the RTL, one at a time, that the tests notice | 2,494 of 2,534 |
 | Changes that make no difference, each with a written reason | 40 of 2,534 |
 
@@ -217,6 +218,7 @@ With Yosys, for the area and the gate-level tests:
 scripts/fetch_cells.sh                                    # IHP's cell library, pinned and checked
 python3 scripts/area_report.py
 cd tb && make -j16 gates
+make -j16 timing LAYOUT=.../runs/wokwi/final              # with the delays of a finished layout, and the OSS CAD Suite
 ```
 
 | Directory | Content |

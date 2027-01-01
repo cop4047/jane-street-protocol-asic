@@ -13,6 +13,7 @@ and the RTL on purpose.
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and four runs of the random SPI traffic |
+| `make timing LAYOUT=dir` | the netlist of a finished layout with the delays of its wires and cells, in three corners | the same tests; and each setup, hold and recovery time and pulse width, at every flip-flop and SRAM |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, also for the side that sends, a host that stops and starts again at bad moments, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
@@ -175,6 +176,32 @@ a byte and inside the command, both FIFOs full, a thread that waits with a byte 
 
 Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK faster than clk / 6, where only the direction to the chip is promised.
 
+## With the delays of the layout
+
+`make timing LAYOUT=dir` runs the tests of `make gates` on the netlist of a finished layout, with the delay of every wire and of every path through a cell, as OpenSTA has calculated them for each corner (SDF files). On the way the cell models check that every flip-flop and every SRAM
+gets its data, the end of its reset and its clock pulse for as long as it needs them. `tb/timing.py` puts the numbers into the models. None may be left over, and no place may stay without one.
+
+Static timing analysis sees every path, and a simulation only those that a test uses. But the analysis believes what it is told: which signal belongs to which clock, and when the inputs change. In the simulation they change at any time, as on a board.
+
+| | Slow, 1.08 V, 125 °C | Typical, 1.20 V, 25 °C | Fast, 1.32 V, -40 °C |
+|---|---:|---:|---:|
+| Tests passed | 37 of 37 | 37 of 37 | 37 of 37 |
+| Setup, hold and recovery times and pulse widths missed, where that must not be | 0 | 0 | 0 |
+| Missed at the synchronisers, as expected: the inputs change at any time | 1,520 | 929 | 520 |
+| Setup and hold times missed by other flip-flops while a reset began | 5 | 0 | 1 |
+| From the falling edge of `rst_n` to the last output that goes off | 4.0 ns | 2.5 ns | 1.7 ns |
+
+* **The only ones that miss a setup or hold time are the 16 first flip-flops behind the input pins**, which are there for that. So in none of the tests an input gets into the chip beside its synchroniser. The cell model would make such a value X for ever; for these 16 and the two flip-flops of the reset, and for nothing else,
+  that is switched off.
+* **Is the checker awake?** With a clock of 5 ns instead of 16.67 the first test fails, with 43 missed times. And the delays are the right ones: along the longest path of the slow corner, from the clock pin through the clock tree, an SRAM and ten buffers, a signal arrives after 8.852 ns, which is the sum of the 32 numbers in the SDF file. The sum of their upper
+  limits, with the derate of 5 %, is the 9.46 ns in the report of the static analysis.
+* **It has found that a reset can cost a program.** `rst_n` clears the run bits at once, at any moment of the clock, and with them the address of the program store changes. The SRAM wants its address to stand still for up to 0.86 ns behind the clock edge. A running thread in the slow corner, and a reset at 42 points spread over
+  one clock: at 3 of them, 14.0 to 14.8 ns behind the edge at the pin, the address moved too early. What the SRAM holds then, nobody says; its model goes on as if nothing had happened, so `test_programs_survive_a_reset` passes all the same. With the threads stopped before the reset, no time was missed at these three points.
+  docs/HOST.md asks for that now. In the flip-flops the same race does no harm: those that have a reset are cleared by it, and the others are written before they are read.
+
+Its limits: the middle one of the three numbers that the SDF file has for each delay, without the derate of the static analysis; the wires to the output pins, at most 0.04 ns, are left out; a pulse that is shorter than the delay of a wire or cell disappears in it. Where the library allows a signal to come after the clock edge, or a reset to
+end before it, Icarus counts 0, which is stricter. The layout is the one on which the numbers in README.md are based, not one from GitHub Actions.
+
 ## Changed RTL
 
 `tb/mutation_test.py` is adapted from the mutation test of the fpga-pipeline library. There the bugs are chosen by hand, which finds the holes that one suspects. Here the changes are generated: every `&&`, `||`, `==`,
@@ -284,7 +311,7 @@ The record of the reviews with their mistakes, those of the AI tools included, i
 
 | Found | By |
 |---|---|
-| A write enable that also fires in reset would have passed every test, and a reset would have cost a program. `test_programs_survive_a_reset` fails with it now | the reviewer, asked for changes that would pass |
+| A write enable that also fires in reset would have passed every test, and a reset would have cost a program. `test_programs_survive_a_reset` fails with it now. It cannot show that the moment of the reset matters, too ([above](#with-the-delays-of-the-layout)) | the reviewer, asked for changes that would pass |
 | The delay setting `A_DLY` of the macros could be 0. IHP's model prints an error and calls `$stop`, which a simulation without a terminal survives, so all tests passed. A test and a property ask for 1 now | generated changes of `proto_imem.sv` |
 | One of the known faults for the proofs quoted a line that no longer existed, so it had stopped to break anything | a check that every fault still finds its place |
 | 33 power stripes "shorted" by the macros: 16 bars of Metal4 in their abstract view (LEF) have no Metal4 behind them in the GDS. `scripts/sram_lef.py` checks that and takes them out, and the check of the grid stays on. In the finished layout only the power stripes cross these places | the power grid check after routing |
@@ -312,7 +339,8 @@ The checks for setup and hold stop the run if one of the three corners fails, no
 
 ## What is not covered
 
-* **No simulation has real delays.** The gate-level tests ran on the netlist behind synthesis and on that of the routed layout, with clock tree, buffers and antenna cells. Both times with unit delays: they show that the tools have kept the function. That it is fast enough says static timing analysis with extracted wires, in the three corners of the PDK and with a derate of 5 %, not a simulation and not a measurement.
+* **A simulation with real delays shows only the paths that its tests use.** That all others are fast enough, too, says static timing analysis with extracted wires, in the three corners of the PDK and with a derate of 5 %. Both are calculations with the numbers of the PDK, not a measurement.
+* **A reset while a thread runs can cost its program.** The SRAM is not made for an address that changes at any time ([above](#with-the-delays-of-the-layout)). Stop the threads first, or load them again.
 * **In the fast corner the cells are at -40 °C and the SRAMs at -55 °C.** The PDK has no other library of the macro for 1.32 V. For setup that is as good as equal, with 10 ns left. For hold it is a little too kind: the SRAM wants its inputs held for
   longer the slower it is. The smallest hold slack at an SRAM is 0.13 ns in this corner. With the library of the macro for 25 °C and 1.20 V beside the same fast cells it would be -0.05 ns, 0.18 ns less at most, and that is too strict. The truth lies in between: if the whole
   difference came from the temperature, and evenly, these 15 degrees would cost 0.03 ns, and the smallest slack of the chip would stay the 0.07 ns between two flip-flops. That is an estimate. All these numbers are on top of 0.25 ns for the uncertainty of the clock.

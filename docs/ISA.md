@@ -146,7 +146,8 @@ the thread has stopped, and only a restart clears it. `clrerr` clears `stuff`, `
 ### Running
 
 While its run bit is 0 a thread is held in reset: `pc` = 0 and all registers, the timer and the error flags are 0. The other
-state (pins, FIFOs, shared flags) is not touched by it, only by `rst_n`, which clears all of it. The program store has no reset. `halt` and
+state (pins, FIFOs, shared flags) is not touched by it, only by `rst_n`, which clears all of it. The program store has no reset;
+stop the threads before `rst_n`, or load it again (HOST.md). `halt` and
 reserved instructions stop the thread at their own address with all of its state intact, the timer and the error flags included.
 Addresses wrap at the size of the bank.
 

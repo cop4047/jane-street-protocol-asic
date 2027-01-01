@@ -184,6 +184,17 @@ def test_the_power_in_the_readme_is_that_of_the_table():
     assert f"| {min(total.values()) + 1e-9:.1f} to {max(total.values()):.1f} mW, {idle:.1f} of them for the clock alone |" in read("README.md")
 
 
+def test_the_workflows_name_the_process_of_the_chip():
+    # Without `pdk` the action for the layout stops, but the one for the datasheet goes on with the tiles of another process
+    steps = []
+    for name in os.listdir(os.path.join(ROOT, ".github", "workflows")):
+        for step in re.split(r"^ +- (?=name:|uses:)", read(".github", "workflows", name).replace("\r\n", "\n"), flags=re.M):
+            use = re.search(r"^ *uses: TinyTapeout/tt-gds-action(\S*)@", step, re.M)
+            if use:
+                steps.append((use[1], re.findall(r"^ *pdk: *(\S+)", step, re.M)))
+    assert sorted(steps) == [("", ["ihp-sg13cmos5l"]), ("/docs", ["ihp-sg13cmos5l"]), ("/precheck", [])]      # the precheck takes it from the layout
+
+
 def test_systemverilog_is_read_by_slang():
     assert config()["USE_SLANG"] is True
 

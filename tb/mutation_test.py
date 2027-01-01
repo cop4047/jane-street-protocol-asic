@@ -4,7 +4,7 @@
     python3 mutation_test.py [-k text] [-f file] [-j jobs] [--sample n] [--list]
 
 The changes are not chosen by hand: every operator, condition, constant, bit select and register assignment of src/ is changed, one at a time
-(OPERATORS below), and every condition of an `&&` or `||` is left out; whatever belongs to one of the two threads or lanes is taken from the other one; and every port of every instance is tied to 0 and to 1.  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
+(OPERATORS below), and every condition of an `&&` or `||` is left out; signals are taken for others of the same width, and neighbours in a `{a, b}` are exchanged; whatever belongs to one of the two threads or lanes is taken from the other one; and every port of every instance is tied to 0 and to 1.  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
 makes no difference, or it is a hole in the tests and the exit code is 1.  What does not compile is no evidence and is counted by itself.
 
 Adapted from tb_itch/mutation_test.py of the fpga-pipeline library: a copy of the RTL for every change, so that the repository is never
@@ -34,9 +34,9 @@ def units(*names):
     return [("units", f"test_{t}", s) for s in "12" for t in names]
 
 
-LEARNER, HUNTER = units("corner_values", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
+LEARNER, HUNTER = units("corner_values", "a_busier_pin_at_the_same_time", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
 DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once", "a_program_reads_the_whole_verdict")
-RACE = units("race_soak", "race_corners", "a_reset_in_the_middle_of_a_race")
+RACE = units("what_counts_as_a_command", "the_last_edge_of_a_silent_lane", "the_learner_at_the_wrong_moment", "race_soak", "race_corners", "a_reset_in_the_middle_of_a_race")
 TALKS = [("protocols", f"test_race_{t}", "1") for t in ("faults_1", "unknown_2", "hot_1")]
 BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
 PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
@@ -76,11 +76,20 @@ STILL = "what a write puts on the output is seen by nobody on the chip: the thre
 GUARD = "a check of a parameter while the chip is built, no hardware: Icarus does not stop at it, the frontend of the proofs refuses both"
 EMPTY_OBJECT = "outside of a race with a bridge every word can be seen at once, so `fresh` is 0: a_plain in formal/thread_bridge_props.sv"
 STOPPED = "both threads are stopped after a reset, which clears it in the next clock"
+SOLO = "`solo` is set together with `race_on` and goes with it"
 EQUIVALENT = {
     ("proto_race.sv", "{score[l], miss[l], idle[l], drain[l]} <= ['0"): NO_RACE,
     ("proto_race.sv", "[{score[l], miss[l], idle[l], drain[l]} <= '0"): NO_RACE,
     ("proto_race.sv", "{begun[l], first[l]} <= ['0"): NO_RACE,
     ("proto_race.sv", "[{begun[l], first[l]} <= '0"): NO_RACE,
+    ("proto_race.sv", "assign off = ([|we && -> ]"): "each of the two behind it asks for its own `we`",
+    ("proto_race.sv", "assign out[l] = [on && -> ]"): "outside of a race `miss` and `idle` are 0, so no rules can fail",
+    ("proto_race.sv", "!lead[l][&& !drain[l] -> ]"): "`drain` holds the thread and keeps `miss` and `idle` at 0",
+    ("proto_race.sv", "wire win1 = [!solo && -> ]"): "with a bridge no report of thread 1 counts, so its score stays 0",
+    ("proto_race.sv", "!off[&& ln_done -> ]"): "a verdict that is credible is done: a_credible in formal/learner_props.sv",
+    ("proto_race.sv", "ln_ok[&& !locked -> ]"): "a win ends `learning` in the clock in which it sets `locked`",
+    ("proto_race.sv", "(learning[&& !locked -> ]"): "a win ends `learning` in the clock in which it sets `locked`",
+    ("proto_race.sv", "done <= ln_arm || install[|| locked -> ]"): "the win has cleared `done`, and as long as somebody leads `begun` is 0, so no lap ends",
     ("proto_race.sv", "n2 = cur[+ -> -]2'd2"): MODULO,
     ("proto_race.sv", "score[l][- -> +]AHEAD"): MODULO,
     ("proto_race.sv", "score[l] <= (score[l] [> -> >=] (sure ? 4'd11 : 4'd14)) ? 4'd15"): "11 + 4 and 14 + 1 are 15 as well",
@@ -98,9 +107,22 @@ EQUIVALENT = {
     ("thread_bridge.sv", "!whole[&& !cut -> ] && (fresh"): "a byte without room has set `hole` already, and it stays set as long as none finds room: a_broken in formal/thread_bridge_props.sv",
     ("thread_bridge.sv", "(bad[&& !lead -> ])"): "while the rules lead no good word waits, so there is nothing more to throw away: a_nothing_waits in formal/agree_props.sv",
     ("thread_bridge.sv", "!(good || bad[|| trip -> ]"): "behind a lost lead the thread is held until `clear`, which ends the object as well: r_drain, r_held, r_clear in formal/race_contract.sv",
+    ("thread_bridge.sv", "good && ![cut -> hole] && (fresh > "): "with bytes that nobody has judged yet the two are the same: a_inside and a_broken in formal/thread_bridge_props.sv",
+    ("thread_bridge.sv", "!whole && ![cut -> hole] && (fresh != '0)"): "with bytes that nobody has judged yet the two are the same: a_inside and a_broken in formal/thread_bridge_props.sv",
+    ("thread_bridge.sv", "(hole && ![take -> add])"): "a byte that comes and finds no room is `miss`, which sets it in the same clock",
     ("do_stream.sv", "if ([!on || -> ]off)"): "a race ends with `off`, and no frame begins outside of one: r_on in formal/race_contract.sv",
+    ("do_stream.sv", "(first[l] && ![begins -> keeps])"): "nobody wins while a frame of its own is on the line: a_whose in formal/stream_props.sv, r_apart in formal/race_contract.sv",
+    ("thread_bridge.sv", "assign q = [valid -> taken] ?"): "only `sget bridge` looks at it, and takes the word in the same clock; the proof `bridge` notices it",
+    ("thread_bridge.sv", "(bad && ![lead -> win])"): "no good word waits while the rules lead, so there is nothing more to drop: a_nothing_waits in formal/agree_props.sv; the proof `bridge` notices it, because it lets `lead` come without a win",
+    ("thread_bridge.sv", "!(good || bad || [trip -> clear] || drop)"): "`drop` has `clear` in it, so this leaves `trip` out: see above",
     ("do_stream.sv", "want[l] <= [win[l] || -> ]"): "who wins has had a good object, which has set `want`: r_had in formal/race_contract.sv, a_before in formal/stream_props.sv",
+    ("do_stream.sv", "want[l] <= [win -> works][l]"): "the same, for what has to set it is asked twice",
     ("do_stream.sv", "assign go = [on && -> ]"): "nobody leads and nobody drains outside of a race: r_idle in formal/race_contract.sv",
+    ("proto_thread.sv", "is_fifo[&& ff_ready -> ]"): "a FIFO takes nothing when it is full and gives nothing when it is empty; the proof `handshake` notices it, because there the FIFO is not asked",
+    ("proto_thread.sv", "lc_usb[&& (is_out || ev_in) -> ] && usb_bit"): "`hold` asks for `is_out` and the others for `usb_go`, which has the same condition",
+    ("proto_thread.sv", "!a_rel[&& !a_val -> ]"): "where both say so, high wins: `(out_d & ~dr_lo) | dr_hi`",
+    ("proto_thread.sv", "assign sig_re = [done && -> ]"): "`sget` waits for nothing, so this is a thread that is stopped, and then the bridge, which alone looks at it, is held empty; the proof `handshake` notices it",
+    ("proto_thread.sv", "wire consume = [done && -> ]"): "who waits for a tick goes on as soon as there is one, so there is none to take or to lose while it waits",
     ("proto_learner.sv", "if (!rst_n) f <= ["): COPY,
     ("proto_learner.sv", "if (!rst_n) [f <="): COPY,
     ("proto_learner.sv", "u <= ['0"): IDLE,
@@ -110,12 +132,18 @@ EQUIVALENT = {
     ("crc_hunter.sv", "zeros <= ['0 -> '1]; (1 of 2)"): NO_HYPOTHESIS,
     ("crc_hunter.sv", "[zeros <= '0; -> ;] (1 of 2)"): NO_HYPOTHESIS,
     ("crc_hunter.sv", "[ones <= '1; -> ;] (1 of 2)"): NO_HYPOTHESIS,
+    ("proto_learner.sv", "synced[&& !restart -> ]"): "what it would count is cleared in the same clock: `restart` comes first wherever `counting` is used",
+    ("proto_learner.sv", "if ([synced && -> ]full)"): "the counts are cleared before MEAS begins, and nothing is counted until `synced`, so no pin is full before",
     ("proto_learner.sv", "rarer = (part [< -> <=] whole - part)"): "the smaller of two equal numbers is either of them",
     ("proto_learner.sv", "if (rc [< -> <=] tm) tm <= rc;"): "it writes the value that is there",
     ("proto_learner.sv", "port u_unit.rst_n [rst_n -> '1]"): CLEARED,
     ("proto_core.sv", "port u_pll.rst_n [rst_n -> '1]"): CLEARED,
     (f"{CHIP}.v", "port u_core.run [run -> '0]"): UNUSED,
     (f"{CHIP}.v", "port u_core.run [run -> '1]"): UNUSED,
+    ("proto_core.sv", ".en([go && -> ]!halted[t])"): "a thread that does not go has lost its n and d in the clock before, and a time base with d = 0 stands still",
+    ("proto_core.sv", ".stop([!ln_arm && -> ]"): "the learner looks at `arm` first, in each of its registers",
+    ("proto_core.sv", "([race_on && -> ]solo) ? by_role"): SOLO,
+    ("proto_core.sv", ".on([race_on && -> ]solo)"): SOLO,
     ("proto_core.sv", ".flag_set(t_set[[t] -> [1-t]])"): EITHER,
     ("proto_core.sv", ".flag_clr(t_clr[[t] -> [1-t]])"): EITHER,
     ("proto_dpll.sv", "acc <= ['0 -> '1]; (1 of 2)"): CLEARED,
@@ -124,17 +152,23 @@ EQUIVALENT = {
     ("proto_dpll.sv", "[tick <= 1'b0; -> ;] (1 of 2)"): CLEARED,
     ("proto_core.sv", "if (!rst_n) s3 <= ["): NO_THREAD,
     ("proto_core.sv", "if (!rst_n) [s3 <="): NO_THREAD,
+    ("proto_fifo.sv", "if ([wr_en && -> ]!full) mem"): "the place behind the last word belongs to nobody, and the next write puts its own word there",
     ("proto_host_spi.sv", "[cmd <= C_STATUS"): SET_FIRST,
+    ("proto_host_spi.sv", "h_prog_re = [in_data && -> ]"): "`have_addr` comes with a data byte and goes with CS#, as `in_data` does",
+    ("proto_host_spi.sv", "cmd == C_WPROG[&& have_addr -> ]"): "`cnt` stays at 0 until the address is there",
     ("proto_host_spi.sv", "h_thr <= [1'b0"): SET_FIRST,
     ("proto_host_spi.sv", "[h_thr <= 1'b0"): SET_FIRST,
     ("proto_host_spi.sv", "h_addr <= ['0"): SET_FIRST,
     ("proto_host_spi.sv", "[h_addr <= '0"): SET_FIRST,
+    ("proto_host_spi.sv", "load <= byte_done[&& !cs_n -> ]"): "with CS# high, and in the clock in which it falls, something else decides about `tx` and `armed`",
     ("proto_host_spi.sv", "load <= [1'b0"): ZERO,
     ("proto_host_spi.sv", "[load <= 1'b0"): ZERO,
     ("proto_host_spi.sv", "armed <= [1'b0 -> 1'b1]; (1 of 3)"): EMPTY,
     ("proto_host_spi.sv", "[armed <= 1'b0; -> ;] (1 of 3)"): EMPTY,
     ("proto_host_spi.sv", "tx <= {|rx_avail, [7'd0 -> 7'd1]}"): "the falling edge of CS# loads the status byte before any of these bits is shifted to the pin",
     ("proto_host_spi.sv", "{tx[6:0], [1'b0 -> 1'b1]}"): "it gets to the pin only behind the last bit of a byte, and the next answer is there two clocks later, before SCK can rise",
+    ("proto_host_spi.sv", "in_data[&& cmd == C_RPROG -> ]"): "it also reads while the host writes: the thread stands still and nobody looks at the word",
+    ("proto_host_spi.sv", "cmd == C_RPROG[&& have_addr -> ];"): "it also reads before the address has come, and once more at the right one before the first byte is due",
     ("proto_host_spi.sv", "cmd == C_RPROG [&& -> ||] have_addr"): "it also reads while the host writes: the thread stands still and nobody looks at the word",
 }
 
@@ -245,6 +279,62 @@ def members(line):
         yield a, b, ""
 
 
+def relatives(lines):
+    """{name: [(other, first line where it can be used, last one)]} for the signals of a module, its neighbours first: the next and the one before among those of the same width and shape
+    that are the same kind of thing (an input, or a signal inside).  One that is calculated from others counts only behind its line: in front of it there could be a loop."""
+    kinds, debug, inside = {}, False, (-1, len(lines))
+    for n, line in enumerate(lines):
+        if re.match(r"    for \(genvar", line):     # what is declared in there is unknown outside
+            inside = n, next(i for i in range(n, len(lines)) if re.match(r"    end\b", lines[i]))
+        elif n > inside[1]:
+            inside = -1, len(lines)
+        debug = (debug or line.startswith("`ifndef SYNTHESIS")) and not line.startswith("`endif")
+        if debug:
+            continue
+        m = re.match(r"\s*(input +wire|wire|logic)\s+((?:\[[^\]]*\]\s*)*)(.*)", line.split("//")[0])
+        if not m:
+            continue
+        text, names = m[3], []
+        if "=" in text:                        # `wire a = ...;`: one name
+            names = re.findall(r"^(\w+)\s*=", text)
+        elif "[" not in text:                  # not a memory
+            names = re.findall(r"\w+", text)
+        group = kinds.setdefault((m[1].split()[0] == "input", re.sub(r"\s", "", m[2])), [])
+        group += [(name, n if "=" in text else inside[0], inside[1]) for name in names if name not in ("clk", "rst_n", "_unused")]
+    return {g[i][0]: list(dict.fromkeys((g[(i + 1) % len(g)], g[i - 1]))) for g in kinds.values() if len(g) > 1 for i in range(len(g))}
+
+
+def wrong_names(n, line, others):
+    """A signal is taken for another one of the same width: `cp` for `wp`, `bad` for `good`.  Only where it is read, and only the two neighbours from relatives()."""
+    left = re.match(r"\s*(?:(?:input|output|wire|logic)\b[^=]*=(?!=)|(?:assign |if \([^=]*\) |else )*[^=(]*?<?=(?!=))", line)
+    if re.match(r"\s*(input|output|logic)\b", line):
+        return
+    for m in re.finditer(r"(?<![\w.'`])[a-zA-Z_]\w*\b(?!\s*\()", line):
+        if left and m.start() < left.end():
+            continue
+        for other, first, last in others.get(m[0], ()):
+            if first < n < last:
+                yield m.start(), m.end(), other
+
+
+def exchanged(line):
+    """`{a, b}` -> `{b, a}`: two neighbours in a concatenation that is read.  Equal ones are left alone."""
+    for m in re.finditer(r"\{([^{}]*,[^{}]*)\}", line):
+        if re.match(r"\s*<?=(?!=)", line[m.end():]):
+            continue                           # it is written
+        parts, depth, start = [], 0, m.start(1)
+        for i in range(m.start(1), m.end(1) + 1):
+            c = line[i]
+            depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(c, 0)
+            if not depth and (c == "," or i == m.end(1)):
+                parts.append((start, i))
+                start = i + 1
+        for (a, b), (c, d) in zip(parts, parts[1:]):
+            one, two = line[a:b].strip(), line[c:d].strip()
+            if one != two:
+                yield a, d, f"{two}, {one}"
+
+
 def ports(module):
     """{name: input or output} of a module of src/"""
     for name in sorted(os.listdir(SRC)):
@@ -319,7 +409,7 @@ def changes_of(file):
     with open(os.path.join(SRC, file), encoding="utf-8") as f:
         lines = f.read().split("\n")
     inside = False                             # the body of the module
-    debug, lane = False, None
+    debug, lane, others = False, None, relatives(lines)
     for n, full in enumerate(lines):
         line = re.sub(r"/\*.*?\*/", lambda m: " " * len(m[0]), full).split("//")[0].rstrip()
         debug = (debug or line.startswith("`ifndef SYNTHESIS")) and not line.startswith("`endif")
@@ -331,9 +421,18 @@ def changes_of(file):
         if re.match(r"    end\b", line):       # the end of the block with one half for each of the two
             lane = None
         changes = [(m.start(), m.end(), new(m) if callable(new) else new) for old, new in OPERATORS for m in re.finditer(old, line)]
-        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + list(members(line)) + list(operands(line)) + (list(lanes_of(line, lane)) if lane else []):
+        for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + list(members(line)) + list(operands(line)) + list(wrong_names(n, line, others)) + list(exchanged(line)) + (list(lanes_of(line, lane)) if lane else []):
             text = f"{line[:a]}[{line[a:b].strip()} -> {new.strip()}]{line[b:]}".strip()
             yield n + 1, re.sub(r"\s+", " ", text), "\n".join(lines[:n] + [line[:a] + new + line[b:]] + lines[n + 1:])
+
+
+# for -k: the kinds of changes that have no common text
+KINDS = {"left-out": r"\[(&&|\|\|) .* -> \]|\[.* (&&|\|\|) -> \]", "names": r"\[[a-zA-Z_]\w* -> [a-zA-Z_]\w*\]", "exchanged": r"\[\s*(.+), (.+) -> \2, \1\]"}
+
+
+def wanted(text, what):
+    """-k: a part of what --list prints, or one of KINDS"""
+    return bool(re.search(KINDS[text], what)) if text in KINDS else text in what
 
 
 def run(file, text):
@@ -358,7 +457,7 @@ def run(file, text):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-k", default="", help="only changes with this text")
+    ap.add_argument("-k", default="", help="only changes with this text, or of this kind: " + ", ".join(KINDS))
     ap.add_argument("-f", choices=TESTS, action="append", help="only this file")
     ap.add_argument("-j", type=int, default=max(os.cpu_count() // 3, 1))
     ap.add_argument("--sample", type=int, help="only so many, drawn at random")
@@ -371,7 +470,7 @@ def main():
         if len(hits) != 1:                     # one reason excuses one change
             sys.exit(f"EQUIVALENT: {part!r} is in {len(hits)} changes of {file}")
         known.update(hits)
-    jobs = [j for j in every if a.k in j[2] and j[0] in (a.f or TESTS)]
+    jobs = [j for j in every if wanted(a.k, j[2]) and j[0] in (a.f or TESTS)]
     if a.sample:
         jobs = random.Random(0).sample(jobs, min(a.sample, len(jobs)))
     if a.list:

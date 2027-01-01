@@ -2,6 +2,7 @@
 
 What the units have to find out is known here from signals.py and from the definitions of the CRCs, not from the model.
 """
+import copy
 import os
 import random
 from collections import Counter
@@ -286,6 +287,58 @@ async def test_corner_values(dut):
     dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(seen.items()))}")
     rare = [k for k in [f"{k} {i}" for k in ("mode", "role") for i in range(4)] + ["code 0", "code 2", "code 3", "credible 0", "credible 1"] if seen[k] < 20]
     assert not rare, f"not exercised: {rare}"
+
+
+@cocotb.test()
+async def test_a_busier_pin_at_the_same_time(dut):
+    """Another pin has its 128 edges before the one that is measured, so the learner begins again with that one: in the very clock of a run that is too short, or of `LEARN_STOP`, and with a pin that is
+    just busy enough or not.  Real signals do not meet in one clock like this, so leaving out one of these conditions went unnoticed."""
+    rng, seen = random.Random(f"busier-{SHARD}"), Counter()
+    ls = await begin(dut, LEARN)
+    await ls.clock(run=1)
+    u = dut.u_learner
+    wires = {name: getattr(u, name) for name in ("full", "pe", "stop", "restart", "refind", "short")}
+    want = [f"{what}, {ep}" for what in ("another pin is full", "and the run is too short", "and it has to stop") for ep in ("few", "32", "64", "96")] + ["a stop while it evaluates"]
+    rounds = 0
+    while rounds < 400 or (rounds < 4000 and not all(seen[k] for k in want)):
+        rounds += 1
+        await ls.clock(thr=0, push=1)
+        while ls.emu.learner.state != Learner.FIND:
+            await ls.clock()
+        ln, level = ls.emu.learner, ls.ui & 15
+        corner(rng, ln)
+        ln.state, ln.cnt = Learner.MEAS, 0
+        other = (ln.prim + rng.randrange(1, 4)) % 4
+        ep = rng.choice((1, 15, 31, 33, 50, 62, 65, 80, 94, 97, 100, 126))           # one edge more in the clock that counts does not make another class of it
+        for i in range(4):
+            ln.m[i][i] = min(ln.m[i][i], 100)
+        ln.m[ln.prim][ln.prim], ln.m[other][other] = ep, 127
+        edges = [ln.m[i][i] for i in range(4)]                        # only what can occur together, as in corner()
+        ln.m = [[min(n, edges[j]) for j, n in enumerate(row)] for row in ln.m]
+        ln.q = [min(n, edges[b]) for n, (_, b) in zip(ln.q, ln.PAIRS)]
+        ln.w0, ln.w1, ln.hm, ln.hg = min(ln.w0, ep // 2), min(ln.w1, ep // 2), 0, 0
+        ln.tmin, ln.n, ln.d, ln.rc = 200, 1, 200, rng.choice((20, 20, 250))
+        deposit(u, ln)
+        first = ln.prim
+        begin_, late, stop = rng.randrange(2, 5), rng.choice((0, 1, 1, 1, 2)), rng.choice((None, None, *range(20)))      # the last ones come while it evaluates, and have no effect
+        for c in range(24):
+            level ^= (c == begin_) << other | (c == begin_ + late) << first
+            was, edges = ls.emu.learner.state, ls.emu.learner.m[first][first]            # the wires are those of the clock that ends now
+            await ls.clock(ui=level, **({"thr": 0, "push": 2} if c == stop else {}))
+            now = {name: int(w.value) for name, w in wires.items()}
+            seen["a stop while it evaluates"] += now["stop"] and was == Learner.EVAL
+            if now["full"] and was == Learner.MEAS:
+                group = "few" if edges < 32 else "32" if edges < 64 else "64" if edges < 96 else "96"
+                seen[f"another pin is full, {group}"] += 1
+                seen[f"and the run is too short, {group}"] += now["short"]
+                seen[f"and it has to stop, {group}"] += now["stop"]
+        if ls.emu.learner.state != Learner.IDLE:
+            await ls.clock(thr=0, push=2)
+        while ls.emu.learner.state != Learner.IDLE:
+            await ls.clock()
+    dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(seen.items()))}")
+    missing = [k for k in want if not seen[k]]
+    assert not missing, f"not exercised: {missing}"
 
 
 @cocotb.test()
@@ -656,6 +709,199 @@ async def test_race_corners(dut):
 
 # ------------------------------------------------------------------ the bridge between the threads
 @cocotb.test()
+async def test_what_counts_as_a_command(dut):
+    """Both threads give a command in the same clock, and only one of them begins the race: what the other one has on its operand, for another signal or without `RACE_ON`, must not choose the bridge or the
+    learner.  And a command that is no report says nothing about the bytes that wait for one."""
+    rng = random.Random(f"commands-{SHARD}")
+    ls = await begin(dut)
+    other = ["sput rule_n, 0x88", "sput rule_n, 0xC8", "sput race, 0x80", "sput race, 0x40", "sput race, 0xC0", "nop", "sput race, 0x88", "sput race, 0x48"]
+    starts = [(t, on, line) for t in range(2) for on in (0x08, 0x48, 0x88) for line in other]
+    for t, on, line in rng.sample(starts, len(starts)):
+        await ls.clock(run=0)
+        for i, src in enumerate((dictionary(rng), "halt")):
+            await ls.load(i, asm.assemble(src).words[0])
+        await ls.clock(run=3)
+        while not ls.emu.th[0].halted:
+            await ls.clock()
+        await ls.clock(run=0)
+        for i in range(2):
+            src = ["nop", f"sput race, {on}" if i == t else line, "nop"]
+            for _ in range(12):                    # some bytes, a command that is no report, then any
+                src += ["sput do, x"] * rng.randrange(3) + [f"sput race, {rng.choice((0, 0x08, 0x20 | rng.randrange(8) << 8, 0x40, 0x80))}"]
+                src += rng.choice(([], [f"sput race, {rng.choice((1, 1, 2, 4))}"], ["nop"]))
+            await ls.load(i, asm.assemble("\n".join([*src, "l: jmp l"])).words[0])
+        await ls.clock(run=3)
+        on_ = False
+        for _ in range(70):
+            await ls.clock(ui=rng.getrandbits(1))
+            if ls.emu.race.on and not on_:
+                on_ = True
+                both = line in other[-2:]
+                assert ls.emu.race.solo == int(on == 0x88 or both and line.endswith("0x88")), (t, on, line)
+                assert ls.emu.race.auto == int(not ls.emu.race.solo and (on == 0x48 or both and line.endswith("0x48"))), (t, on, line)
+        assert on_
+    dut._log.info(f"{ls.compared} clocks compared")
+
+
+def had_an_object(race, t):
+    """Points come from good objects only, so a lane that has none of them has no points either.  A test that gives it some asks about a chip that cannot be."""
+    return bool(race.lane[t].want or race.leads[t])
+
+
+@cocotb.test()
+async def test_the_last_edge_of_a_silent_lane(dut):
+    """A word or a report in the very clock of the edge that ends the patience with a lane saves it, and a lane that has been silent for 63 edges does not win.  Registers get values next to the limits."""
+    rng, seen = random.Random(f"last-edge-{SHARD}"), Counter()
+    ls = await begin(dut, "sput baud, 1\nsput race, RACE_SLOT\nsput rule_d, 300\nsput race, RACE_SLOT | 1 << 8\nsput rule_d, 300\n"
+                          "sput race, RACE_SLOT | 2 << 8\nsput rule_d, 300\nsput rule_line, 0x100\nsput race, RACE_SLOT | 3 << 8\nsput rule_d, 300\nsput rule_line, 0x100\nhalt", "halt")
+    await ls.clock(run=3)
+    while not ls.emu.th[0].halted:
+        await ls.clock()
+    r, u = ls.emu.race, dut.u_race
+    plain = r._decide
+
+    def decide(cmd, pushes, edge):
+        leads, was, got = r.leads, [(n.idle, n.score) for n in r.lane], plain(cmd, pushes, edge)
+        works, win, out, trip = got
+        for t, n in enumerate(r.lane):
+            other = was[1 - t]
+            last = r.PATIENCE[(leads[t] or r.rules.mode(n.slot) == 1) and not r.full[t]] - 1
+            if edge and n.idle == last:
+                what = "a good report" if works[t] else "a bad report" if cmd[t] & r.BAD else "a word" if r.alive[t] else "nothing"
+                seen[f"lane {t}, {last}{' as the leader' if leads[t] else ''}: {what}"] += 1
+            seen[f"lane {t} is ahead, and silent for 63"] += not leads[t] and n.idle == 63 and n.score >= 8 and n.score >= other[1] + 4 and not cmd[t] & r.BAD
+        return got
+
+    def last_step(run, edge, commands, *more):
+        if r.on and edge and all(run) and any((c or 0) & r.OFF for c in commands):            # nothing is decided in this clock any more
+            for t, n in enumerate(r.lane):
+                seen[f"the race ends in the clock that would end lane {t}"] += commands[t] is None and len(n.new) < r.KEEP and not n.cut and n.idle == r.PATIENCE[r.leads[t] or r.rules.mode(n.slot) == 1] - 1
+        return step(run, edge, commands, *more)
+    step, r._decide, r.step = r.step, decide, last_step
+    want = [f"lane {t}, {last}: {what}" for t in range(2) for last in ("63", "255", "63 as the leader") for what in ("a good report", "a word", "nothing")] + [f"lane {t} is ahead, and silent for 63" for t in range(2)]
+    want += [f"the race ends in the clock that would end lane {t}" for t in range(2)]
+    rounds = 0
+    while rounds < 300 or (rounds < 3000 and not all(seen[k] for k in want)):
+        if rounds % 20 == 0 or not r.on:           # another race
+            await ls.clock(run=0)
+            for t in range(2):
+                await ls.load(t, asm.assemble(f"sput race, RACE_ON\nsput do, x\nsput race, RACE_GOOD\nl: wait rise ui{4 + t}\nsput do, x\nwait fall ui{4 + t}\nsput race, {rng.choice((1, 1, 1, 4, 0x10, 0x10))}\njmp l").words[0])
+            await ls.clock(run=3)
+            for _ in range(8):
+                await ls.clock()
+        rounds += 1
+        who = rng.randrange(1, 4) << 4
+        for now in (who, 0):                       # a word, then the report about it
+            level, edge = ls.ui & 15, rng.randrange(1, 6)
+            for t, n in enumerate(r.lane):
+                if r.on and not n.drain:
+                    strict = r.leads[t] or r.rules.mode(n.slot) == 1       # these never get beyond 63 without a full buffer
+                    n.idle, n.score = rng.choice((62, 63, 63) if strict else (62, 63, 63, 254, 255, 255)), rng.choice((0, 3, 4, 7, 8, 11, 12, 15)) * had_an_object(r, t)
+            u.idle.value = sum(n.idle << 8 * t for t, n in enumerate(r.lane))
+            u.score.value = sum(n.score << 4 * t for t, n in enumerate(r.lane))
+            for c in range(9):
+                await ls.clock(ui=level ^ (c >= edge) | (now if c else who ^ now))
+    dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(seen.items()))}")
+    missing = [k for k in want if not seen[k]]
+    assert not missing, f"not exercised: {missing}"
+
+
+@cocotb.test()
+async def test_the_learner_at_the_wrong_moment(dut):
+    """The race ends, or a lane wins, in the very clock in which the learner would be asked or its verdict would become slot 7.  The registers of the race get values at random, the learner those of a verdict."""
+    rng, seen = random.Random(f"wrong-moment-{SHARD}"), Counter()
+    ls = await begin(dut, LEARN)
+    await ls.clock(run=1)
+    b = Board("uart", 20, SHARD, .3)
+    await ls.clock(ui=b.rest, thr=0, push=1)
+    for level in b.waveform():
+        await ls.clock(ui=level)
+        if ls.emu.learner.done:
+            break
+    verdict = copy.deepcopy(vars(ls.emu.learner))
+    assert verdict["done"] and verdict["ok"] and verdict["code"] == 0 and verdict["mode"] != 1
+    r, u, v = ls.emu.race, dut.u_race, dut.u_learner
+
+    def put(auto):
+        """A moment of a race.  It may be one that a race leaves at once; RTL and model have to agree about it, too."""
+        ln = ls.emu.learner
+        vars(ln).update(copy.deepcopy(verdict))
+        if rng.random() < .5:                      # another verdict: not credible, with a line code, or about a clocked link with a frame signal or without
+            ln.ok, ln.code, ln.mode, ln.role = rng.getrandbits(1), rng.choice((0, 0, 1, 2)), rng.choice((0, 1, 1, 1, 2, 3)), [rng.randrange(3) for _ in range(4)]
+            if rng.random() < .7:
+                ln.role[rng.randrange(4)] = 3
+        deposit(v, ln)
+        for name in ("done", "mask", "f", "e1", "k", "mode", "partner", "code", "ok"):
+            getattr(v, name).value = int(getattr(ln, name))
+        v.u_unit.tick.value = ln.tick
+        v.roles.value, v.pdiff.value, v.psame.value = (sum(int(n) << w * i for i, n in enumerate(x)) for x, w in ((ln.role, 2), (ln.diff, 1), (ln.same, 1)))
+        for t, n in enumerate(r.lane):
+            n.idle, n.score, n.miss = rng.choice((0, 62, 63, 255)), rng.choice((0, 0, 4, 8, 12, 15)) * had_an_object(r, t), rng.randrange(4)
+            if r.rules.mode(n.slot) == 1:
+                n.idle = min(n.idle, 63)
+        r.learning = int(auto and rng.random() < .5)
+        r.tried = [rng.random() < .7 for _ in range(2)]
+        r.begun, r.first = [rng.random() < .8 for _ in range(2)], [rng.randrange(4) if rng.random() < .3 else n.slot >> 1 for n in r.lane]
+        for name, width in (("idle", 8), ("score", 4), ("miss", 2)):
+            getattr(u, name).value = sum(getattr(n, name) << width * t for t, n in enumerate(r.lane))
+        u.learning.value, u.done.value, u.begun.value = r.learning, sum(x << t for t, x in enumerate(r.tried)), sum(x << t for t, x in enumerate(r.begun))
+        u.first.value = sum(x << 2 * t for t, x in enumerate(r.first))
+
+    def step(run, edge, commands, pushes, baud, learner, *more):
+        on, off = r.on and not r.locked, any((c or 0) & r.OFF for c in commands) or not all(run)
+        empty = [not any(r.rules.valid(2 * n + t) for n in range(4)) for t in range(2)]
+        asks = on and r.auto and not r.learning and all(a or b for a, b in zip(r.tried, empty))
+        usable = learner.ok and learner.code == 0 and (learner.mode != 1 or 3 in learner.role)
+        has = on and r.learning and learner.done and usable
+        if on and not off and r.learning and learner.done and not any(n.drain for n in r.lane):
+            seen["a verdict that is not credible"] += not learner.ok and learner.code == 0 and learner.mode != 1
+            seen["a verdict with a line code"] += bool(learner.ok and learner.code)
+            for i in range(4):
+                seen[f"a clocked verdict, the frame signal is ui{i}"] += bool(usable and learner.mode == 1 and learner.role[i] == 3)
+            seen["a clocked verdict without a frame signal"] += bool(learner.ok and not learner.code and not usable)
+        seen["off instead of a question"] += bool(asks and off)
+        seen["off instead of the verdict"] += bool(has and off)
+        got = plain(run, edge, commands, pushes, baud, learner, *more)
+        won = on and not off and r.locked
+        seen["a win instead of a question"] += bool(asks and won)
+        seen["a win instead of the verdict"] += bool(has and won)
+        seen["a question"] += bool(got[1])
+        seen["a verdict"] += bool(got[2])
+        return got
+    plain, r.step = r.step, step
+    want = ["off instead of a question", "off instead of the verdict", "a win instead of a question", "a win instead of the verdict", "a question", "a verdict", "a verdict that is not credible", "a verdict with a line code",
+            "a clocked verdict without a frame signal", *(f"a clocked verdict, the frame signal is ui{i}" for i in range(4))]
+    rounds = 0
+    while rounds < 800 or (rounds < 4000 and not all(seen[k] >= 10 for k in want)):
+        if rounds % 40 == 0:
+            await ls.clock(run=0)
+            for t, src in enumerate((dictionary(rng, valid=rng.sample(range(8), rng.randrange(9))), "halt")):
+                await ls.load(t, asm.assemble(src).words[0])
+            await ls.clock(run=3)
+            while not ls.emu.th[0].halted:
+                await ls.clock()
+            await ls.clock(run=0)
+            auto = rounds % 160 != 120
+            for t in range(2):
+                await ls.load(t, asm.assemble(f"sput race, RACE_ON{' | RACE_AUTO' * auto}\nsput do, x\nsput race, RACE_GOOD\nwait rise ui{4 + t}\nsput race, RACE_OFF\nl: jmp l").words[0])
+        rounds += 1
+        await ls.clock(run=0, ui=0)
+        for _ in range(3):
+            await ls.clock()
+        await ls.clock(run=3)
+        for _ in range(6):
+            await ls.clock()
+        when, edge, who = rng.randrange(2, 7), rng.randrange(6), rng.choice((0, 16, 32, 48))
+        for c in range(9):
+            if c == when and r.on and not r.locked and not any(n.drain for n in r.lane):
+                put(auto)
+            await ls.clock(ui=(c >= edge) | who)
+    dut._log.info(f"{ls.compared} clocks compared, {dict(sorted(seen.items()))}")
+    missing = [k for k in want if not seen[k]]
+    assert not missing, f"not exercised: {missing}"
+
+
+@cocotb.test()
 async def test_bridge_between_two_programs(dut):
     """Outside of a race: what thread 0 puts in comes out of thread 1 in the same order, with its marks, and every hole is announced by the word behind it."""
     rng = random.Random(f"bridge-{SHARD}")
@@ -843,6 +1089,7 @@ async def test_bridge_corners(dut):
         step(take, write, race_)
         seen["silence, with an object without room"] += bool(was[0] and (r.get("over") or r.get("trip")))
         seen["a win"] += bool(r.get("win") and was[1])
+        seen["an object without room begins with the win"] += bool(r.get("win") and not was[0] and bridge.cut)
         seen["words from before a race without a bridge"] += bool(race.on and not race.solo and take and was[2])
         seen["thread 0 reads the level during a race"] += bool(race.on and race.solo and was[2] and ls.emu.th[0].x == was[2])
     bridge.step = watch
@@ -878,6 +1125,10 @@ async def test_bridge_corners(dut):
                 mine = mine[:2 + 2 * 8] + off
             await play("\n".join(mine + ["sget x, bridge", "sput bridge, 1", "sget x, bridge", "h: jmp h"]),
                        "\n".join((["nop"] * 12 + off if who else ["nop"]) + ["mov x, 20", "w: djnz x, w", read]), 110)
+    # the bridge is full when the rules win, and in that clock the next object begins: its first byte has no room, so the others must not cross, although there is room for them soon
+    await play("sput race, RACE_ON | RACE_BRIDGE\n" + "sput do, 0x33\nsput do, 0x44\nsput race, RACE_GOOD\n" * 8 + "sput do, 0x55\n" + "nop\n" * 20 + "sput do, 0x66\nsput do, 0x77\nsput race, RACE_GOOD\nh: jmp h",
+               "mov x, 0\nl: sget y, bridge\nbbc y, 15, l\nmov z, y\nadd x, x, 1\njmp l", 160)
+    assert (ls.emu.th[1].x, ls.emu.th[1].z) == (16, 0x8144), "the eight objects of the winner, and nothing of the one without room"
     # thread 1 begins the race while thread 0 says nothing; and what it says about a bridge without beginning one does not matter
     for on, solo in (("RACE_ON | RACE_BRIDGE", 1), ("RACE_ON", 0), ("RACE_BRIDGE", 0)):
         await play("nop\n" * 6 + ("sput race, RACE_ON\n" if on == "RACE_BRIDGE" else "") + "halt", "nop\n" * 6 + f"sput race, {on}\nhalt", 12)
@@ -892,7 +1143,7 @@ async def test_bridge_corners(dut):
         seen["a word behind a race without a bridge"] += ls.emu.th[1].x == 0x815A
     dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
     assert seen["a word behind a race without a bridge"] == 3, "a mark, or no word at all"
-    missing = [k for k in ("the race ends with an object without room", "silence, with an object without room", "a win", "words from before a race without a bridge",
+    missing = [k for k in ("the race ends with an object without room", "silence, with an object without room", "a win", "an object without room begins with the win", "words from before a race without a bridge",
                            "thread 0 reads the level during a race", "thread 1 begins") if not seen[k]]
     assert not missing, f"not exercised: {missing}"
 

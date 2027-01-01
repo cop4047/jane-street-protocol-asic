@@ -49,6 +49,7 @@ PROOFS = {
     "hunter": Proof("crc_hunter", ["crc_hunter.sv"], ["hunter_props.sv"], cover=40),
     "stream": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),
     "stream_any": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=32, define="STREAM_ALONE"),      # the same proof; covers with any stimulus
+    "receiver": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "receiver_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the same line, from its other end
     "race": Proof("proto_race", ["proto_race.sv"], ["race_contract.sv", "race_props.sv"], cover=20, define="RACE_ALONE"),
     "bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
@@ -404,6 +405,14 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "uo6 and the bridge get different bytes": ("agree", "thread_bridge.sv", "if (take) mem[wp[3:0]] <= {hole, wd[7:0]};", "if (take) mem[wp[3:0]] <= {hole, wd[7:1], wd[0] ^ on};"),
     "words wait although their rules lead": ("agree", "thread_bridge.sv", "if ((lead || win) && !drop) vp <= cp_n;", "if (win && !drop) vp <= cp_n;"),
     "a verdict of the learner spoils slot 6": ("agree", "rule_dict.sv", "mem[480 +: 16] <= {4'd8, line};", "{mem[480 +: 16], mem[432 +: 16]} <= {2{4'd8, line}};"),
+    "a learned slot has no ticks": ("agree", "rule_dict.sv", "mem[464 +: 8]  <= unit_n;", "mem[464 +: 8]  <= (unit_n == 8'd16) ? 8'd0 : unit_n;"),
+    "a clocked verdict whose pin 3 is no frame signal is taken": ("agree", "proto_core.sv", "(learn_q[1:0] != 2'd1 || ", "(learn_q[1:0] != 2'd1 || (&roles[7:6] || roles[7:6] == 2'd2) || "),
+    # what a receiver on the line gets
+    "the stop bit is missing": ("receiver", "do_stream.sv", "bits <= 4'd9;", "bits <= 4'd8;"),
+    "the flags come before the slot": ("receiver", "do_stream.sv", "4'd3:    data = {5'd0, slot[src]};", "4'd3:    data = {mode[src], flags};", "4'd4:    data = {mode[src], flags};", "4'd4:    data = {5'd0, slot[src]};"),
+    "a frame says one byte more than it has": ("receiver", "do_stream.sv", "4'd7:    data = {3'd0, left};", "4'd7:    data = {3'd0, left + 5'd1};"),
+    "the crc of a frame leaves out the last byte of its payload": ("receiver", "do_stream.sv", "if (idx >= 4'd2) crc <=", "if (idx >= 4'd2 && !(idx == 4'd8 && left == 5'd1)) crc <="),
+    "the highest bit of a byte goes first": ("receiver", "do_stream.sv", "sh   <= {data, 1'b0};", "sh   <= {data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], 1'b0};"),
     "sck and mosi are exchanged": ("chip", CHIP + ".v", ".sck(in_lvl[5])", ".sck(in_lvl[6])", ".mosi(in_lvl[6])", ".mosi(in_lvl[5])"),
     "miso is on another pin": ("chip", CHIP + ".v", "{miso, uo[6:0]}", "{uo[6], miso, uo[5:0]}"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
@@ -460,7 +469,7 @@ def mutate(src, names, text_filter, jobs):
         if os.path.exists(os.path.join(src, file)) and (not names or set(names) & set(JUDGES[file])):
             for n, what, text in mt.mutants(file):
                 line = re.sub(r"//.*", "", text.split("\n")[n - 1])
-                if text_filter in what and (what.startswith("port ") or re.search(SCOPE.get(file, ""), line)):
+                if mt.wanted(text_filter, what) and (what.startswith("port ") or re.search(SCOPE.get(file, ""), line)):
                     work.append((file, n, what, text))
 
     def one(job):
@@ -511,7 +520,7 @@ def main():
     ap.add_argument("--mutate", action="store_true")
     ap.add_argument("--faults", action="store_true", help="the proofs have to notice every one of FAULTS")
     ap.add_argument("--engine", default="", help='for the proofs, as in a file of SymbiYosys: "smtbmc bitwuzla", "abc pdr"')
-    ap.add_argument("-k", default="")
+    ap.add_argument("-k", default="", help="only faults or changes with this text; for --mutate also a kind of tb/mutation_test.py: left-out, names, exchanged")
     ap.add_argument("-j", type=int, default=max(os.cpu_count() // 3, 1))
     a = ap.parse_args()
     ENGINE = a.engine

@@ -14,7 +14,10 @@ module agree_props (
     input wire [4:0]   b_wp, b_cp, b_vp, b_rp, s_wp, s_cp, s_rp,
     input wire [8:0]   b_mem [0:15],
     input wire [7:0]   s_mem [0:15],
-    input wire [511:0] rules
+    input wire [511:0] rules,
+    input wire         credible,             // of the learner
+    input wire [7:0]   unit_n,
+    input wire [15:0]  unit_d
 );
     wire [4:0] b_fresh = b_wp - b_cp, s_fresh = s_wp - s_cp, s_valid = s_cp - s_rp;          // bytes that no report has judged; those that one has called good
     wire [4:0] b_held = b_wp - b_rp, s_held = s_wp - s_rp;
@@ -46,6 +49,14 @@ module agree_props (
     always_ff @(posedge clk) {locked, filled, rules_were} <= {rst_n && race_on, install, rules};
     `IF_THEN(a_locked, locked, rules[447:0] == rules_were[447:0] && rules[479:472] == rules_were[479:472])
     `IF_THEN(a_slot_7, locked && !filled, rules[511:448] == rules_were[511:448])
+    // And what it fills in is a rule that programs can work by.  A slot without ticks stops whoever waits for one, and that was a bug of examples/bridge.s once: no verdict ever makes such a slot.
+    // (The way to a verdict is too long for a cover.  That these say something is shown by two of FAULTS in run.py.)
+    always_comb assume (!rst_n || !credible || (unit_n != 8'd0 && {8'd0, unit_n} <= unit_d));          // learner_props.sv: a_credible, a_unit
+    wire [63:0] learned = rules[511:448];
+    wire [1:0]  kind    = learned[41:40];
+    `IF_THEN(a_it_ticks, filled, learned[23:16] != 8'd0 && {8'd0, learned[23:16]} <= learned[15:0])
+    `IF_THEN(a_it_is_plain, filled, learned[47:42] == {4'd8, 2'd0} && !learned[60] && !learned[62] && learned[61] == (kind == 2'd1) && !(kind == 2'd1 && learned[63]))      // words of 8 bits, no line code, no CRC; a clocked one has its highest bit first, and neither its clock nor its data are inverted
+    `IF_THEN(a_it_is_framed, filled && kind == 2'd1, learned[33:32] == 2'd3 || learned[35:34] == 2'd3 || learned[37:36] == 2'd3 || learned[39:38] == 2'd3)      // and has a frame signal
     `REACH(c_written, !locked && started && rules != rules_were && race_on)
     `REACH(c_same, same && b_fresh == 5'd2 && b_mem[0][7:0] == 8'hA5)
 `endif
@@ -53,6 +64,6 @@ endmodule
 
 bind proto_core agree_props u_agree (.clk, .rst_n, .race_on, .solo, .install, .lead(lead[0]), .b_cut(u_bridge.cut), .s_cut(u_stream.cut[0]), .s_shed(u_stream.g_ring[0].shed),
     .b_wp(u_bridge.wp), .b_cp(u_bridge.cp), .b_vp(u_bridge.vp), .b_rp(u_bridge.rp), .s_wp(u_stream.g_ring[0].wp), .s_cp(u_stream.g_ring[0].cp), .s_rp(u_stream.g_ring[0].rp),
-    .b_mem(u_bridge.mem), .s_mem(u_stream.g_ring[0].mem), .rules(u_dict.mem));
+    .b_mem(u_bridge.mem), .s_mem(u_stream.g_ring[0].mem), .rules(u_dict.mem), .credible(u_learner.result[8]), .unit_n(u_learner.unit_n), .unit_d(u_learner.unit_d));
 
 `default_nettype wire

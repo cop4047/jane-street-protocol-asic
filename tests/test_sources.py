@@ -2,6 +2,7 @@
 
 Tiny Tapeout reads info.yaml, LibreLane src/config.json, the simulator tb/Makefile.  A file that one of them does not know is a chip that was never tested, or never built.
 """
+import ast
 import json
 import os
 import re
@@ -79,3 +80,12 @@ def test_the_area_limit_belongs_to_this_layout():
 
 def test_systemverilog_is_read_by_slang():
     assert config()["USE_SLANG"] is True
+
+
+def test_every_fault_and_every_reason_is_listed_once():
+    """In a dict the second of two entries with one title replaces the first without a word: a named fault was lost like that once."""
+    for path, name in (("formal/run.py", "FAULTS"), ("formal/run.py", "PROOFS"), ("tb/mutation_test.py", "EQUIVALENT")):
+        tree = ast.parse(read(path))
+        table, = (node.value for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name)
+        titles = [ast.dump(key) for key in table.keys if key]
+        assert len(titles) > 10 and len(titles) == len(set(titles)), (path, name, [t for t in titles if titles.count(t) > 1])

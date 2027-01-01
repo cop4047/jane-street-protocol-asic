@@ -59,6 +59,7 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | nothing leaves by a slot whose *n* or *d* is 0 | It has no ticks. The host can name another slot at any time |
 | | a change of the slot counts from the next frame on; behind a UART from the next word on | A UART has no frames, so the rest of an object leaves by the new slot |
 | | in the first two clocks the lines are not at rest yet, and each change to Manchester puts the line high for some 8 symbols, without a frame | The program sets the levels of its first slot; the high level is what ends a frame |
+| | if the host stops thread 1 inside a word, its lines stay as they were. At the next start the frame that was cut ends two clocks behind `RACE_SLOT`, and its clock can move in the same moment | A stop clears the thread, not its pins. The other side has to drop that frame |
 | | behind Manchester, a change to a UART or a clocked link puts the data line for one clock (17 ns) to the level of a 0 before it goes to rest | The change moves the pins at once, the program sets their levels in the next clock |
 | | Manchester goes out with a CRC, UART and clocked links without, whatever their rules say | As `race.s` receives them |
 | Relay | clock in up to 4 MHz (found: 5 MHz), the clock out has to be faster; between two frames time for two more bytes | 8 instructions between two bytes. With less time frames are lost as a whole, or leave with a wrong CRC |

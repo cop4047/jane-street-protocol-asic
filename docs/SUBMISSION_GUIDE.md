@@ -123,11 +123,11 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 |---|---|---|
 | Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone |
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
-| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | eleven kinds of attack, among them a hostile race, a hostile bridge, slots for the sending side that make no sense, and a dictionary full of rules that nobody has checked |
+| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | twelve kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 261 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 268 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
-| Would the tests? | `cd tb && make mutate-rtl` | one operator, one lane or one wire at a time; hours |
+| Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time; hours. `-k left-out` and the like select a kind |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
 
 What none of these can show is in docs/ARCHITECTURE_WHITEPAPER.md, section 7, and docs/VERIFICATION.md, "What is not covered". Above all: **no silicon, no real device on the pins**, and that the race finds the right rule is measured, not proven.

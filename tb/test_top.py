@@ -8,7 +8,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 
 import host
-from host import ID, IDLE, POP, PUSH, STATUS, WPROG, Host
+from host import CS_N, ID, IDLE, POP, PUSH, SCK, STATUS, WPROG, Host
 import asm
 from board import Listener, Relay, Rule, Talk, Tap, can_bits, i2c_read, i2c_write, uart_decode, words_of
 from do_parser import Parser
@@ -235,6 +235,36 @@ async def test_aborted_transactions(dut):
     s = await h.status(0)
     assert (s["tx"], s["rx"], s["flags"]) == (1, 0, 0)
     assert await h.read_program(0, 2) == [0x11111111, 0x22222222]
+
+
+@cocotb.test()
+async def test_sck_that_rises_with_chip_select(dut):
+    """The host ends a `pop` behind its command byte, and SCK rises in the same moment as CS#, for another chip on these wires.  docs/HOST.md: a byte leaves the FIFO when the host clocks out its
+    first bit, and nobody has.  Nor does an eighth bit that comes too late make a byte."""
+    h = await boot(dut)
+
+    async def both():
+        h.pins |= 1 << CS_N | 1 << SCK
+        h.drive()
+        await Timer(h.half, unit="ps")
+        h._pin(SCK, 0)
+        await Timer(h.gap, unit="ps")
+    await h.load(0, asm.assemble("mov x, 5\nl: push x\ndjnz x, l\nhalt").words[0])
+    await h.run(1)
+    for i in range(12):
+        await Timer(CLK_PS + i * CLK_PS // 12, unit="ps")      # at every phase of the core clock
+        await h.select()
+        assert await h.bits(POP << 4) & 8, "a byte has to be waiting"
+        await Timer(h.half, unit="ps")
+        await both()
+        assert (await h.status(0))["rx"] == 5, i
+        await h.select()
+        await h.bits(PUSH << 4)
+        await h.bits(0x55, 7)
+        await Timer(h.half, unit="ps")
+        await both()
+        assert (await h.status(0))["tx"] == 0, i
+    assert await h.pop(0, 6) == [5, 4, 3, 2, 1, 0]
 
 
 @cocotb.test()

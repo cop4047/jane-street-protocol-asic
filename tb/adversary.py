@@ -15,6 +15,8 @@ specification allows, and says what still has to be true.
                     leaves behind a storm has to be one that the device has sent, whole, in order and by the timing of the rule that holds then
     hostile_rules   eight rules that nobody has checked: random bits, sound rules with one wrong bit, half empty slots.  examples/race.s runs by them on a signal that fits none, until the host stops it at any
                     clock.  Whatever leads, uo6 has to stay readable and the dictionary has to stay as it is.  Then the host writes sound rules, without a reset, and the next race has to find them
+    hostile_stop    the host stops one thread or both of a race with the bridge at any clock, most often when it hurts: an object is half received, words wait, a frame is on uo6, the slot has just won.  Then
+                    both start again, without a reset.  Nothing of the life before may come out, neither on uo6 nor on the other side, and everything has to work as the first time
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
 
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
@@ -34,7 +36,7 @@ from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 
-from board import CLK, ILLEGAL, Bridge, I2cTarget, Race, Scenario, SpiTarget, Talk, Uart, bridge_rules, in_order, run_on_model, uart_decode, uart_wave, words_of
+from board import CLK, ILLEGAL, Bridge, I2cTarget, Listener, Race, Scenario, SpiTarget, Talk, Uart, bridge_rules, in_order, run_on_model, uart_decode, uart_wave, words_of
 from do_parser import Parser
 from fuzz import race as draw_race
 from rules import Rule
@@ -1021,6 +1023,108 @@ class HostileTarget(Bridge):
         assert missing <= most, f"{missing} are missing, and {most} were sent before the bridge was empty"
 
 
+class HostileStop(Bridge):
+    """One device, and a host that stops the chip again and again, without a reset and without loading anything.  What came out before the last start is not judged.  Behind it nothing may come out that the device
+    had sent before, and from the first object on that finds the rules found and the bridge empty all of them leave whole, in order and by the timing of their rule."""
+    MOMENTS = {"any": lambda s, e: True,
+               "half an object": lambda s, e: bool(e.race.bridge.new),
+               "words that wait for the win": lambda s, e: bool(e.race.bridge.good),
+               "words that thread 1 has not taken": lambda s, e: bool(e.race.bridge.visible),
+               "a frame on uo6": lambda s, e: e.race.frame is not None and e.race.head["idx"] > 3,
+               "the slot has just won": lambda s, e: e.race.leads[0] and not s.led}
+    SETUP = 3
+    SOON, LEADS = 2500, 12_000                   # clocks to wait for the moment; then any will do.  The second for what needs a slot that leads
+
+    def __init__(self, rules, talks, to, stops, seed=0, **kw):
+        """stops: [(clocks since the last start, moment, [(run bits, clocks)])].  The last run bits are 0: a thread that goes on alone is behind its `RACE_ON`, and docs/ISA.md wants both to start with the same command."""
+        super().__init__(rules, talks, [(to, 0)], seed, skip=math.inf, lost_ok=True, **kw)
+        assert all(steps and steps[-1][0] == 0 for *_, steps in stops)
+        self.stops, self.steps, self.met, self.led = deque(stops), deque(), Counter(), False
+        self.began, self.quiet_since, self.empty, self.lives = 0, None, None, 0
+        self.cp, self.slot_was, self.was_on, self.crossed = 0, None, 0, []
+        self.limit = int(self.end) + 100_000
+
+    def observe(self, e):
+        super().observe(e)
+        b, lane = e.race.bridge, e.race.lane[0]
+        if self.quiet_since is not None and self.c > self.quiet_since + 1:       # "Stopping either thread empties the bridge, a clock later", and the race ends
+            assert not e.race.on and not self.waits and not b.hole and not b.cut, f"clock {self.c}: a thread is stopped, and there are {self.waits} words in the bridge, marks {b.hole}{b.cut}, race {e.race.on}"
+            assert not e.uo_out & 0x40, f"clock {self.c}: no race, and uo6 is driven"
+        if e.race.on and not self.was_on:
+            assert not b.level, f"clock {self.c}: a race begins with {b.level} words in the bridge"
+            assert lane.slot == min(s for s in self.rules if s % 2 == 0) and not lane.score, f"clock {self.c}: a race begins in slot {lane.slot} with {lane.score} points"
+        new, fine, self.was_on = b.cp - self.cp & 31, b.visible + b.good, e.race.on
+        if self.slot_was == self.talks[0].slot and 0 < new <= len(fine) and e.race.on:        # an object has just been found good by the rules of the device
+            self.crossed.append((self.c, [byte for byte, *_ in fine[-new:]]))
+        self.cp, self.slot_was = b.cp, lane.slot if e.race.on else None
+        if self.empty is None and not self.stops and not self.steps and e.race.leads[0] and not self.waits:
+            self.empty = self.c
+
+    def host(self, e):
+        leads = e.race.leads[0]
+        if self.steps:
+            run, until = self.steps[0]
+            if self.c < until:
+                h = {}
+            else:
+                self.steps.popleft()
+                h = {"run": run}
+                if run == 3:                     # a new life.  What is judged begins here
+                    self.began, self.quiet_since, self.lives = self.c, None, 0
+                    self.line, self.out, self.slot, self.crossed = [], [], [], []
+        elif self.stops and self.c - self.began >= self.stops[0][0] and (self.now_is(self.stops[0][1], e) or self.c - self.began >= self.stops[0][0] + self.patience(self.stops[0][1])):
+            _, moment, steps = self.stops.popleft()
+            self.met[moment] += self.now_is(moment, e)
+            (first, clocks), t = steps[0], self.c
+            self.quiet_since, h = self.c, {"run": first}
+            for run, n in [*steps[1:], (3, 0)]:
+                t += clocks
+                self.steps.append((run, t))
+                clocks = n
+        else:
+            h = super().host(e)
+        self.led = leads
+        return h
+
+    def wires(self, uo, uio, oe):
+        """A stop leaves the pins of thread 1 as they were, so the frame that it has cut goes on until the program puts them at rest: three clocks behind `RACE_SLOT`.  From there on Listener judges every edge."""
+        inputs = super().wires(uo, uio, oe)
+        if self.now is not None and self.lives < self.SETUP:
+            self.lives, self.slot[-1] = self.lives + 1, None
+        elif self.now is not None and self.lives == self.SETUP:
+            self.lives += 1
+            ears = Listener(self.rules[self.now], self.slack)
+            levels = {role: ears.level(uo & 15, role) for role, pins in ears.pin.items() if pins}
+            assert levels == {"data": 1, **{r: v for r, v in (("frame", 1), ("clock", 0)) if r in levels}}, f"clock {self.c}: {levels} is not the level at rest"
+        return inputs
+
+    def now_is(self, moment, e):
+        return bool(self.MOMENTS[moment](self, e))
+
+    @classmethod
+    def patience(cls, moment):
+        return cls.SOON if moment in ("any", "half an object") else cls.LEADS
+
+    def finished(self):
+        return not self.stops and not self.steps and super().finished()
+
+    def check(self, e):
+        super().check(e)
+        (t,), (missing,) = self.talks, self.missing
+        size = (lambda o: 1) if all(self.rules[s].mode == "clocked" or self.rules[s].code == "manchester" for s in (t.slot, self.to[0][0])) else len
+        ends = [*t.starts[1:], t.end]
+        before = [o for o, end in zip(t.objects, ends) if end <= self.began]
+        late = [o for o, start in zip(t.objects, t.starts) if start <= self.empty]
+        self.judged = len(t.objects) - len(late)
+        assert missing >= sum(map(size, before)), f"{missing} are missing, but {sum(map(size, before))} were over before the last start: something has outlived it"
+        assert missing <= sum(map(size, late)), f"{missing} are missing, and {sum(map(size, late))} were sent before the bridge was empty"
+        if t.rule.mode == "clocked" or t.rule.crc:          # the words of a UART have no proof, so a start in the middle of one can make others of it
+            since = {tuple(o[i:]) for o, end in zip(t.objects, ends) if end > self.began for i in range(len(o) if t.rule.mode == "clocked" else 1)}
+            strange = [(c, data) for c, data in self.crossed if tuple(data) not in since]
+            assert self.crossed and not strange, f"{strange[:3]} of {len(self.crossed)} objects have crossed the bridge, and the device has not sent them since the last start"
+        assert t.missed >= sum(map(len, before)), f"uo6 has bytes from before the last start: {t.missed} are missing, {sum(map(len, before))} were over"
+
+
 class HostileRules(Race):
     """Two races on one chip, without a reset between them.  The rules of the first one are `junk`, eight slots of four words, and what is on the pins is `noise`: [(time, pin, level)].  Which slot leads then is
     a matter of chance, and nothing is said about it.  The second one is that of the arguments, and Race.check judges it as if the chip came out of a reset."""
@@ -1302,6 +1406,22 @@ def hostile_target(rng, seed, wide):
     return HostileTarget(junk, rules, [(slot, dict(objects=objects, gap=(60, 90), jitter=.3))], to, seed)
 
 
+def hostile_stop(rng, seed, wide):
+    rules, slot, to = bridge_rules(), rng.choice((0, 2, 4)), rng.choice((1, 3, 5, 7))
+    r, stops, t = rules[slot], [], 0
+    for _ in range(rng.randrange(2, 7 if wide else 4)):
+        moment = rng.choice(list(HostileStop.MOMENTS))
+        first = rng.randrange(200, 9000 if HostileStop.patience(moment) == HostileStop.SOON else 1000)
+        steps = [(rng.randrange(3), rng.choice((1, 2, 3, rng.randrange(1, 400)))) for _ in range(rng.randrange(1, 3))]
+        stops.append((first, moment, steps + [(0, rng.choice((1, 2, rng.randrange(1, 400))))]))
+        t += first + HostileStop.patience(moment) + sum(n for _, n in stops[-1][2])
+    end, objects, length = t + (60_000 if wide else 25_000), [], 0.0
+    while length < end:
+        objects.append([rng.getrandbits(r.bits) for _ in range(1 if slot == 0 else rng.randrange(1, 7))])
+        length += (len(objects[-1]) * (10 if slot == 0 else 2 * r.bits) + 40) * float(r.clocks)
+    return HostileStop(rules, [(slot, dict(objects=objects, gap=(60, 90), jitter=.3))], to, stops, seed)
+
+
 def stalled_host(rng, seed, wide):
     n = rng.randrange(6, 9)
     first = rng.randrange(n - 5)
@@ -1330,7 +1450,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target, hostile_stop)}
 
 
 def draw(kind, seed, wide=False):

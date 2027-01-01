@@ -475,6 +475,115 @@ def test_the_sending_side_takes_every_order():
     assert not missed, "not noticed"
 
 
+# ------------------------------------------------------------------ a host that stops: with these mistakes something outlives it
+def outlives(keep):
+    """What a race has left when a thread is stopped is there again when the next one begins."""
+    def broken(m):
+        step = emu_model.Race.step
+
+        def more(self, run, *a, **kw):
+            was = keep(self) if self.on else getattr(self, "kept", None)
+            result = step(self, run, *a, **kw)
+            if self.on and not getattr(self, "was_on", 0) and was:
+                was(self)
+            self.kept, self.was_on = was, self.on
+            return result
+        m.setattr(emu_model.Race, "step", more)
+    return broken
+
+
+def words_of_the_bridge(race):
+    words = list(race.bridge.visible)
+    return words and (lambda new: new.bridge.visible.extend(words))
+
+
+def bytes_for_uo6(race):
+    lane = race.lane[0]
+    data = list(lane.valid)
+    return data and (lambda new: new.lane[0].valid.extend(data))
+
+
+def the_score(race):
+    score = race.lane[0].score
+    return score and (lambda new: setattr(new.lane[0], "score", score))
+
+
+def an_object_that_waits(race):
+    words = list(race.bridge.good)
+    return words and (lambda new: new.bridge.good.extend(words))
+
+
+def crosses_later(m):
+    """A word of the life before is there again when its rules have the lane and the bridge is empty, and its bits are not those that the device sends next."""
+    step = emu_model.Race.step
+
+    def more(self, run, *a, **kw):
+        b, slot, on = self.bridge, self.lane[0].slot, self.on
+        if on and b.good + b.visible:
+            self.old = slot, b.good + b.visible
+        result = step(self, run, *a, **kw)
+        if not self.on:
+            self.late = getattr(self, "old", None)
+        elif on and getattr(self, "late", None) and self.lane[0].slot == self.late[0] and self.leads[0] and not b.level:
+            b.visible.extend((byte ^ 0x55, 1, 0) for byte, *_ in self.late[1][-1:])
+            self.late = None
+        return result
+    m.setattr(emu_model.Race, "step", more)
+
+
+def the_slot(race):
+    slot = race.lane[0].slot
+    return slot and (lambda new: setattr(new.lane[0], "slot", slot))
+
+
+def clears(*left):
+    """A stop empties the bridge but for these.  Without `cut`: these links never fill the bridge, so no object is without room.  formal/thread_bridge_props.sv and test_bridge_corners have that one."""
+    def broken(m):
+        clear = emu_model.Bridge.clear
+
+        def some(self):
+            kept = {k: getattr(self, k) for k in left if hasattr(self, k)}
+            clear(self)
+            vars(self).update(kept)
+        m.setattr(emu_model.Bridge, "clear", some)
+    return broken
+
+
+BROKEN_STOP = {
+    "a stop does not empty the bridge": clears("visible", "good", "new", "rp", "cut", "hole"),
+    "the mark of a hole outlives a stop": clears("hole"),
+    "an object that waits for the win outlives a stop": outlives(an_object_that_waits),
+    "an object that nobody has sent crosses": crosses_later,
+    "the slot outlives a stop": outlives(the_slot),
+    "one thread that stops does not end the race": lambda m: m.setattr(emu_model.Race, "step", (lambda step: lambda self, run, *a, **kw: step(self, [any(run)] * 2, *a, **kw))(emu_model.Race.step)),
+    "the words of the life before cross": outlives(words_of_the_bridge),
+    "the bytes of the life before leave on uo6": outlives(bytes_for_uo6),
+    "the score outlives a stop": outlives(the_score),
+}
+STOP_SEEDS = range(12)
+
+
+def stop_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_STOP[name](m)
+        s = adv.draw("hostile_stop", seed)
+        return why(s), getattr(s, "judged", 0), s.met
+
+
+def test_nothing_outlives_a_stop():
+    """The controls.  Every moment has to be met, and in most runs there have to be objects that the last life owes."""
+    jobs = [("", seed) for seed in STOP_SEEDS] + [(name, seed) for name in BROKEN_STOP for seed in STOP_SEEDS[:6]]
+    results = dict(zip(jobs, parallel(stop_fails, jobs)))
+    sound = [r for (name, _), r in results.items() if not name]
+    assert not [reason for reason, *_ in sound if reason], "it has to pass as it is, or a failure means nothing"
+    assert sum(judged >= 5 for _, judged, _ in sound) >= len(STOP_SEEDS) * 3 / 4, "nothing was sent behind the last start"
+    assert all(any(met[k] for *_, met in sound) for k in adv.HostileStop.MOMENTS), [met for *_, met in sound]
+    missed = [name for name in BROKEN_STOP if not any(results[name, s][0].startswith("AssertionError") for s in STOP_SEEDS[:6])]
+    assert not missed, "not noticed"
+
+
 def test_what_the_learner_makes_of_a_known_link():
     """It cannot see the order of the bits.  So a link whose lowest bit comes first, which a rule in the dictionary describes, can come out with its bits reversed behind a storm, from slot 7."""
     rule = Rule(20, ("clock", "data", "frame"), 4, "clocked")
@@ -519,6 +628,43 @@ def test_a_parser_that_skips_a_damaged_frame_is_noticed(monkeypatch):
     monkeypatch.setattr(do_parser.Parser, "_skip", skip)
     with pytest.raises(AssertionError, match="has cost a whole one"):
         test_the_parser_loses_no_whole_frame()
+
+
+LEN_BITS = range(5 * 8, 6 * 8)                 # of the bits behind AA 55
+
+
+def flipped(raw, bits):
+    """The frame with these bits wrong, counted from the first one of DO_ID, highest first: the order of the CRC."""
+    raw = bytearray(raw)
+    for i in bits:
+        raw[2 + i // 8] ^= 0x80 >> i % 8
+    return bytes(raw)
+
+
+def test_two_wrong_bits():
+    """Every pair, in frames with 0, 8, 9 and 16 bytes of payload, and what the parser makes of them.  The polynomial repeats after 127 bits, so two errors just so far apart cancel each other, and no others do.
+    Five of these pairs make a slot above 7 of it, which the parser refuses.
+    A frame with up to 8 bytes of payload is too short for that.  Wrong bits in LEN are left out: they move the place where the CRC is looked for, see `len bit` above."""
+    rng = random.Random(3)
+    for size in (0, 8, 9, 16):
+        raw = do_parser.DataObject(*(rng.getrandbits(n) for n in (8, 3, 8, 16)), bytes(rng.getrandbits(8) for _ in range(size))).to_bytes()
+        n = 8 * (len(raw) - 2)
+        places = [i for i in range(n) if i not in LEN_BITS]
+        assert do_parser.Parser().feed(raw), "the frame as it is"
+        through = {(a, b) for a in places for b in places if a < b and do_parser.Parser().feed(flipped(raw, (a, b)))}
+        assert through == {(a, a + 127) for a in places if a + 127 in places and a not in range(8, 13)}
+        assert len(through) == {0: 0, 8: 0, 9: 1, 16: 44}[size]
+
+
+def test_an_odd_number_of_wrong_bits_and_a_short_burst():
+    """1 or 3 wrong bits anywhere, and any damage within 8 bits in a row, never get through, also in the longest frame."""
+    rng, raw = random.Random(4), do_parser.DataObject(0x10, 3, 1, 0x1234, bytes(range(0xA0, 0xB0))).to_bytes()
+    n = 8 * (len(raw) - 2)
+    bursts = [[a + i for i in range(8) if pattern >> i & 1] for a in range(n - 7) for pattern in range(1, 256, 2)]
+    odd = [[i] for i in range(n)] + [rng.sample(range(n), 3) for _ in range(10_000)]
+    for bits in bursts + odd:
+        if not set(bits) & set(LEN_BITS):
+            assert not do_parser.Parser().feed(flipped(raw, bits)), bits
 
 
 def test_damage_is_what_it_says():

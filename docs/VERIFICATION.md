@@ -12,7 +12,7 @@ and the RTL on purpose.
 | `make protocols` | the programs of `examples/` on `proto_core`, 168 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
-| `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and one run of the random SPI traffic |
+| `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and four runs of the random SPI traffic |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
@@ -195,7 +195,7 @@ In the race it found twenty changes that the soak had not noticed. Eight make no
 bad word in the very clock in which the lane would have won, both lanes at 15 points in the same clock with different proof, a lane with a single slot, a race that is begun by one thread while the other one writes something
 else, a verdict of the learner that cannot be used, and one that comes while the last frame of a lane is still on the line. `test_race_corners` now makes each of them on purpose and fails if one has not happened.
 
-The programs, `make mutate`: 1,928 of 2,060 changes are noticed: 846 of the 915 in the five programs that came with J8, and 1,082 of 1,145 in the older ones, whose numbers are from before J8. The other 132, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons.
+The programs, `make mutate`: 1,928 of 2,060 changes are noticed: 846 of the 915 in the five programs that came with J8, and 1,082 of 1,145 in the older ones, all run again with the tests of today. The other 132, mostly constants with some margin, are in `EQUIVALENT` of `tb/mutate_examples.py` with their reasons. A change that is listed there and noticed all the same is an error, too: three were, and would have hidden a hole later.
 
 It also found a scenario of the race that had gone blind: frames whose end should look like a sync header did not, because the high level that ends them had not been counted. Without `mov isr, 0` in `race.s` everything still passed.
 Now the scenario fails without it.
@@ -258,6 +258,9 @@ The checks for setup and hold stop the run if one of the three corners fails, no
 ## What is not covered
 
 * **No simulation has real delays.** The gate-level tests ran on the netlist behind synthesis and on that of the routed layout, with clock tree, buffers and antenna cells. Both times with unit delays: they show that the tools have kept the function. That it is fast enough says static timing analysis with extracted wires, in the three corners of the PDK and with a derate of 5 %, not a simulation and not a measurement.
+* **In the fast corner the cells are at -40 °C and the SRAMs at -55 °C.** The PDK has no other library of the macro for 1.32 V. For setup that is as good as equal, with 10 ns left. For hold it is a little too kind: the SRAM wants its inputs held for
+  longer the slower it is. The smallest hold slack at an SRAM is 0.13 ns in this corner. With the library of the macro for 25 °C and 1.20 V beside the same fast cells it would be -0.05 ns, 0.18 ns less at most, and that is too strict. The truth lies in between: if the whole
+  difference came from the temperature, and evenly, these 15 degrees would cost 0.03 ns, and the smallest slack of the chip would stay the 0.07 ns between two flip-flops. That is an estimate. All these numbers are on top of 0.25 ns for the uncertainty of the clock.
 * **14 outputs drive more inputs than the cell library recommends**, 9 to 12 instead of 8. LibreLane reports it and goes on. It is a rule of thumb for what these outputs have to charge, and that is checked by itself: no output has too much
   capacitance, and no edge is too slow. The delay of these nets is in the timing analysis.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
@@ -266,4 +269,4 @@ The checks for setup and hold stop the run if one of the three corners fails, no
 * **No real devices.** The protocols are checked against models in Python, not against chips, transceivers or analysers.
 * **CAN is not a conforming node.** It has no error frames and no error counters, so it does not leave the bus when it is the one who is wrong.
 * **The race is not proved to be right, only likely.** Two sets of rules can fit the same words, and a UART has nothing but its stop bit. How often the wrong ones lead for a while was measured on random boards, not on recordings of real links.
-* **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units and the race (above), the proofs and the hostile tests, not the rest.
+* **No human second reviewer.** All of it has one author; a language model of another vendor has reviewed the signal units and the race (above), the proofs and the hostile tests, and has compared the documents with the sources, not the rest.

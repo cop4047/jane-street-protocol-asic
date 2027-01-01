@@ -45,8 +45,8 @@ pinout:
   uo[6]: "Protocol output 6 / data object UART TX during a race"
   uo[7]: "Host SPI MISO"
 
-  uio[0]: "Bidirectional protocol I/O 0 (e.g. I2C SDA / USB D+)"
-  uio[1]: "Bidirectional protocol I/O 1 (e.g. I2C SCL / USB D-)"
+  uio[0]: "Bidirectional protocol I/O 0 (e.g. I2C SDA / USB D-)"
+  uio[1]: "Bidirectional protocol I/O 1 (e.g. I2C SCL / USB D+)"
   uio[2]: "Bidirectional protocol I/O 2"
   uio[3]: "Bidirectional protocol I/O 3"
   uio[4]: "Bidirectional protocol I/O 4"

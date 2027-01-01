@@ -55,7 +55,7 @@ up to 32 bits, line codes (NRZI, Manchester, USB bit stuffing) inside the shift 
 | A second time base with a rate *n*/*d* | A measured rate is used without rounding | 49 flip-flops per thread |
 | Program store in four SRAM macros of the PDK (J9) | 4,160 flip-flops less, 0.27 mm², and a layout that can be routed | one port: a running thread needs it in every clock, so the host cannot write to its program |
 | Rules are data, and a race decides between them | One receiver of 63 instructions for every protocol of the dictionary and every pin assignment; it follows a change without a host | 0.096 mm² for dictionary, race and data objects; a wrong rule can lead for a while |
-| Run bits clear a thread; reset clears only what others can see | No reset tree to most registers | Stopping a thread leaves pins, flags and FIFOs as they are. Section 5.3 shows what follows from that |
+| Run bits clear a thread; reset clears what others can see, and the signal units | No reset tree to 1,198 of 2,622 flip-flops, most of them in the threads and the FIFOs | Stopping a thread leaves pins, flags and FIFOs as they are. Section 5.3 shows what follows from that |
 
 Size [synthesised]: 18,459 cells, 2,622 flip-flops and 4 SRAM macros, 0.354 mm², 29.3 % of the placement rows. Areas per module and the script that checks them: README.md.
 
@@ -401,6 +401,7 @@ The second model was asked again for changes that no proof would notice, and for
 | Devices that were too short to be found: the chip had the right rules, four words before the end. The first repair counted edges and forgot the points that a leader needs | fresh seeds, twice |
 | Races drawn against the advice of docs/FIRMWARE.md, and a second reading of that advice, which did not go far enough | a fresh seed; the same race with other slot numbers |
 | Two oracles that were wrong, the chip was right: a pulse of no length counted as an edge, and a break of three bits was not taken for the byte `FC`, which it is | the comparison with the model of the chip |
+| D+ and D- the wrong way round in the pinout of `info.yaml`, the page that a board is wired by. The devices of the tests read the program and not the data sheet | the second model, asked for statements that the sources contradict. `tests/test_sources.py` compares them now |
 
 The pattern is the same in most of them. Generated tests and proofs look right and pass; that is what they are optimised for. What helps is a second mechanism that expects them to fail.
 

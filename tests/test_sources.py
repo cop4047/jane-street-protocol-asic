@@ -77,6 +77,15 @@ def test_the_top_level_has_one_name():
     assert re.search(rf"^module {top}\b", read("src", f"{top}.v"), re.M)
 
 
+def test_the_data_sheet_names_the_pins_of_the_programs():
+    # D+ and D- were the wrong way round in the pinout: a board wired by it would have had no USB
+    names = dict(re.findall(r'(uio\[\d\]): *"(.*)"', read("info.yaml")))
+    for program, pins in {"usb_ls.s": {"DM": "USB D-", "DP": "USB D+"}, "i2c_controller.s": {"SDA": "I2C SDA", "SCL": "I2C SCL"}}.items():
+        for name, label in pins.items():
+            n = re.search(rf"^\s*\.equ\s+{name}\s+uio(\d)\b", read("examples", program), re.M)[1]
+            assert [pin for pin, text in names.items() if label in text] == [f"uio[{n}]"], label
+
+
 def test_the_layout_is_made_for_the_clock_of_the_chip():
     hz = int(re.search(r"clock_hz: *(\d+)", read("info.yaml"))[1])
     assert hz == 60_000_000                                             # the clock of the demo board, and that of every limit in docs/FIRMWARE.md

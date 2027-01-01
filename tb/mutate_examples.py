@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Do the scenarios of board.py need every instruction of examples/?  Each instruction is changed in several ways and the scenarios of that
-program have to fail on the golden model.  Prints the changes that nobody notices; exit code 1 if one is not in EQUIVALENT.
+program have to fail on the golden model.  Prints the changes that nobody notices; exit code 1 if one is not in EQUIVALENT,
+or if one of EQUIVALENT is noticed: its reason is wrong or out of date, and it would hide a hole later.
 
     python3 mutate_examples.py [part of a group name]
 """
@@ -63,7 +64,6 @@ ROOM = "the branch before it has looked: the FIFO is ready"
 NO_RX = "the receive pin is not used"
 START = "any phase will do, and the timer runs as soon as per is not 0"
 EQUIVALENT = {
-    ("uart", 0, 2, "immediate +1"): "1/256 clock",
     ("uart", 1, 2, "immediate +1"): "1/256 clock",
     ("auto_uart", 0, 1, "immediate +1"): NO_RX,
     ("auto_uart", 0, 5, "blocking or not"): ROOM,
@@ -107,14 +107,12 @@ EQUIVALENT = {
     ("usb_ls", 0, 9, "immediate +1"): NO_RX,
     ("usb_ls", 0, 35, "immediate +1"): NO_RX,
     ("usb_ls", 1, 1, "immediate +1"): "every edge restarts the timer",
-    ("usb_ls", 1, 1, "immediate -1"): "every edge restarts the timer",
     ("usb_ls", 1, 2, "nop"): FRAC,
     ("usb_ls", 1, 2, "immediate +1"): FRAC,
     ("usb_ls", 1, 2, "immediate -1"): FRAC,
     ("usb_ls", 1, 3, "nop"): START,
     ("usb_ls", 1, 3, "whole or half"): START,
     ("usb_ls", 1, 13, "immediate -1"): "bit 0 moves out before it is looked at",
-    ("usb_ls", 1, 28, "nop"): "then it waits two instructions later, and stuffing or CRC tell that bits are missing",
     ("usb_ls", 1, 30, "blocking or not"): ROOM,
     ("usb_ls", 1, 32, "blocking or not"): ROOM,
     ("usb_ls", 1, 53, "blocking or not"): ROOM,
@@ -239,10 +237,13 @@ def main(only=""):
     assert all(j in left for j in control), "a scenario fails without any change"
     jobs, left = [[j for j in js if j not in control] for js in (jobs, left)]
     new = [r for r in left if r not in EQUIVALENT]
+    stale = [k for k in EQUIVALENT if only in k[0] and k not in left]
     for r in left:
         print(f"{r[0]}, thread {r[1]}, {r[2]:2d} {text[r[:3]]}: {r[3]}" + (f"  [{EQUIVALENT[r]}]" if r in EQUIVALENT else "  NOT NOTICED"))
+    for k in stale:
+        print(f"{k[0]}, thread {k[1]}, {k[2]:2d}: {k[3]}  IN EQUIVALENT, BUT NOTICED")
     print(f"{len(jobs) - len(left)} of {len(jobs)} changes noticed, {len(left) - len(new)} known to make no difference")
-    return 1 if new else 0
+    return 1 if new or stale else 0
 
 
 if __name__ == "__main__":

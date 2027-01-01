@@ -12,7 +12,7 @@ and the RTL on purpose.
 | `make protocols` | the programs of `examples/` on `proto_core`, 168 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
-| `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and four runs of the random SPI traffic |
+| `make gates` | `build/netlist.v` with IHP's cell models, unit delays: the synthesised netlist, or the routed one. In GitHub Actions the job `netlist` runs it on the netlist that was made there | the tests of `make top`, and four runs of the random SPI traffic |
 | `make timing LAYOUT=dir` | the netlist of a finished layout with the delays of its wires and cells, in three corners | the same tests; and each setup, hold and recovery time and pulse width, at every flip-flop and SRAM |
 | `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
@@ -188,6 +188,12 @@ Static timing analysis sees every path, and a simulation only those that a test 
 
 Its limits: the middle one of the three numbers that the SDF file has for each delay, without the derate of the static analysis; the wires to the output pins, at most 0.04 ns, are left out; a pulse that is shorter than the delay of a wire or cell disappears in it. Where the library allows a signal to come after the clock edge, or a reset to
 end before it, Icarus counts 0, which is stricter. The layout is the one on which the numbers in README.md are based, not one from GitHub Actions.
+
+**The netlist of GitHub Actions** is the one that would be submitted, and until 1 January 2027 none of these tests had seen it. Now the job `netlist` in `.github/workflows/gds.yaml` takes it out of the artifact `tt_submission`, runs the tests of `make gates` on it, without the delays of the layout, and compares its slacks, area and
+wires with README.md. A failed test, or a failed check in the metrics, fails the run. Another number in the table is only reported, because another machine can place the cells a little differently. The annotation also gives the SHA-256 of the netlist, which says whether two layouts have the same one.
+
+Would that job notice a wrong netlist? Three were tried on a PC, each with one cell of the routed netlist changed. An XNOR in the place of an XOR failed all of the six tests that were run on it, an SRAM that is never written five of six. **An SRAM with the delay setting `A_DLY` at 0 passed all six.** IHP's model prints an error and calls `$stop`, which a simulation
+without a terminal survives. The same had been found in the RTL before, and was repaired only there. `tb/run.py` makes the model end the simulation now, and the netlist fails.
 
 ### Power
 

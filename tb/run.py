@@ -46,9 +46,12 @@ def connect_delayed(src, dst):
 
 
 def delay_inputs(src, dst):
-    """The same 10 ps in front of IHP's model of the program store, for the same reason: the cells change their outputs at the very edge that it samples."""
+    """The same 10 ps in front of IHP's model of the program store, for the same reason: the cells change their outputs at the very edge that it samples.
+    And if A_DLY is not 1, the model prints an error and calls $stop, which a simulation without a terminal survives: here that ends the run."""
     with open(src, encoding="utf-8") as f:
         text = f.read()
+    assert text.count("$stop;") == 2
+    text = text.replace("$stop;", "$fatal(1);")
     for port, width in (("A_MEN", ""), ("A_WEN", ""), ("A_REN", ""), ("A_ADDR", "[5:0] "), ("A_DIN", "[15:0] ")):
         text, n = re.subn(rf"\.{port}\({port}\)", f".{port}(late_{port})", text)
         assert n == 1, port

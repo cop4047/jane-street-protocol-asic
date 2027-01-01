@@ -3,9 +3,14 @@
 
     python3 scripts/layout_report.py runs/wokwi/final/metrics.json
 
+metrics.csv, which is also in the artifact `tt_submission`, has the same numbers and will do as well.
+
 Prints each number of the table, and what the run has where that is something else.  Ends with an error if a check of the run has failed, or if a number differs: another
 machine can place and route a little differently, so a difference is no fault of the chip, but then README.md is not about this run.
+
+With --annotate in front of the file, for the workflow: the same as an annotation of the run, and only a failed check is an error.
 """
+import csv
 import json
 import os
 import re
@@ -16,6 +21,21 @@ CORNERS = "nom_slow_1p08V_125C", "nom_typ_1p20V_25C", "nom_fast_1p32V_m40C"     
 # Each of these has to be 0.  design__power_grid_violation__count is not here: pdngen counts the macros before they are connected (src/config.json).
 ZERO = ("route__drc_errors", "antenna__violating__nets", "antenna__violating__pins", "design__lvs_error__count", "magic__illegal_overlap__count", "design__max_cap_violation__count",
         "design__max_slew_violation__count", "timing__setup_vio__count", "timing__hold_vio__count", "timing__unannotated_net_filtered__count")
+
+
+def load(path):
+    """Name of a metric: its number, from metrics.json or metrics.csv."""
+    with open(path, encoding="utf-8", newline="") as f:
+        if not path.endswith(".csv"):
+            return json.load(f)
+        def number(text):
+            for kind in int, float:
+                try:
+                    return kind(text)
+                except ValueError:
+                    pass
+            return text
+        return {name: number(value) for name, value in list(csv.reader(f))[1:]}
 
 
 def table(m):
@@ -50,10 +70,21 @@ def compare(m, readme):
     return lines, wrong
 
 
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    with open(sys.argv[1], encoding="utf-8") as f, open(README, encoding="utf-8") as g:
-        lines, wrong = compare(json.load(f), g.read())
+def main(args):
+    annotate = args[:1] == ["--annotate"]
+    if len(args) != 1 + annotate:
+        return __doc__
+    with open(README, encoding="utf-8") as f:
+        lines, wrong = compare(load(args[-1]), f.read())
     print("\n".join(lines))
-    sys.exit(f"{wrong} differences" if wrong else 0)
+    if annotate:
+        failed = [line for line in lines if line.startswith("FAILED")]
+        other = [line for line in lines if "<-- this run" in line]
+        text = failed + other or [f"all {len(lines)} rows of the table in README.md are those of this run"]
+        print(f"::{'error' if failed else 'notice'} title=Layout::" + "%0A".join(line.replace("%", "%25") for line in text))
+        return 1 if failed else 0
+    return f"{wrong} differences" if wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

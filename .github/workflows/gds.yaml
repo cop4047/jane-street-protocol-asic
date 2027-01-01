@@ -24,3 +24,41 @@ jobs:
     steps:
       - name: Run Tiny Tapeout Precheck
         uses: TinyTapeout/tt-gds-action/precheck@main
+
+  # The netlist that this run has made and that would be submitted, not one from a PC: loaded and run through its pins, and its layout compared with README.md.
+  # The results are in the annotations of the run, which can be read without a login.
+  netlist:
+    needs: gds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download the submission
+        uses: actions/download-artifact@v8
+        with:
+          name: tt_submission
+          path: build/submission
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install the simulator and the cell models
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq iverilog
+          pip install cocotb==2.1.0
+          scripts/fetch_cells.sh
+
+      # A number that differs from README.md is only reported, a failed check is an error.
+      - name: Compare the layout with README.md
+        run: python3 scripts/layout_report.py --annotate build/submission/tt_submission/stats/metrics.csv
+
+      - name: Simulate the netlist
+        shell: bash
+        run: |
+          cp build/submission/tt_submission/tt_um_cop4047_proto_emu.v build/netlist.v
+          make -C tb -k -j4 gates 2>&1 | tee build/gates.log
+          echo "::notice title=Netlist::$(grep -cE '^gates.*: 1 of 1 passed$' build/gates.log) tests passed on the netlist with sha256 $(sha256sum < build/netlist.v | cut -d' ' -f1)"

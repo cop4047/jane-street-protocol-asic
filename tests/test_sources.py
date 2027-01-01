@@ -153,6 +153,24 @@ def test_the_layout_table_is_that_of_the_layout():
         assert layout_report.compare({**run, key: value * 1.2 if value else 1}, read("README.md"))[1], key
 
 
+def test_the_report_for_the_workflow(tmp_path, capsys):
+    # the artifact that is submitted has the numbers as metrics.csv, with 1190930 as 1.19093E+6
+    run = {**dict.fromkeys(layout_report.ZERO, 0), **LAYOUT}
+
+    def report(*option, **other):
+        path = tmp_path / "metrics.csv"
+        path.write_text("Metric,Value\n" + "".join(f"{k},{f'{v:E}' if k == 'design__instance__area' else v}\n" for k, v in {**run, **other}.items()) + "a__name,sg13cmos5l\n")
+        result = layout_report.main([*option, str(path)])
+        return result, capsys.readouterr().out.splitlines()[-1]
+    assert report("--annotate") == (0, "::notice title=Layout::all 8 rows of the table in README.md are those of this run")
+    result, line = report("--annotate", route__wirelength=1800000)      # another layout: said, but no error
+    assert result == 0 and line.startswith("::notice title=Layout::Wires: ") and line.endswith("<-- this run: 1.80 m")
+    assert report(route__wirelength=1800000)[0] == "1 differences"
+    for key in layout_report.ZERO:                                      # a failed check is one
+        result, line = report("--annotate", **{key: 3})
+        assert result == 1 and line.startswith(f"::error title=Layout::FAILED: {key} is 3"), key
+
+
 def test_the_power_in_the_readme_is_that_of_the_table():
     text = read("docs", "VERIFICATION.md").replace("\r\n", "\n")
     rows = re.findall(r"^\| ([^|]+) \| [^|]* \| ([\d.]+) \| ([\d. to]+) \| ([\d.]+) \| ([\d.]+) \| ([\d. to]+) \|$", text[text.index("### Power\n"):text.index("## Changed RTL\n")], re.M)

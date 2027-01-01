@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Builds and runs one testbench in a directory of its own, so that several can run at the same time.
 
-    python3 run.py core|units|protocols|random|adversarial|top|link|gates|gates-link  all|name of a test  shard
+    python3 run.py core|units|protocols|random|adversarial|top|link|gates|gates-link|timing|timing-link  all|name of a test  shard
+
+timing: the routed netlist with the delays of its wires and cells (timing.py).  CORNER is slow, typ or fast.  Before that, once for each corner,
+    LAYOUT=directory `final` of a LibreLane run  python3 run.py timing-build
 """
 import os
 import re
+import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
 from cocotb_tools.runner import get_runner
+
+import timing
 
 TB = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TB)
@@ -51,28 +57,62 @@ def delay_inputs(src, dst):
     return dst
 
 
-def main(kind, part, shard):
+def build_timing(corner):
+    """All tests of a corner share one simulator: to put the delays into the netlist and compile it takes longer than some of them."""
+    work = os.path.join(ROOT, "build", "timing", corner)
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    with tempfile.TemporaryDirectory() as bin_:
+        timing.tools(bin_)
+        sources, free = timing.build(os.environ["LAYOUT"], corner, *(os.path.join(ROOT, "build", "pdk", f"sg13cmos5l_{f}.v") for f in ("stdcell", "udp")), SRAM, work)
+        get_runner("icarus").build(sources=sources, hdl_toplevel=CHIP, build_dir=work, build_args=["-gspecify"], timescale=("1ns", "1ps"), always=True, log_file=os.path.join(work, "build.log"))
+    with open(os.path.join(work, "synchronisers"), "w") as f:
+        f.write("".join(f"{name} {check}\n" for name, check in sorted(free.items())))
+    print(f"{corner}: {work}")
+
+
+def main(kind, part="all", shard="0"):
+    corner = os.environ.get("CORNER", "slow")
+    if kind == "timing-build":
+        return build_timing(corner)
+    timed = kind in ("timing", "timing-link")
     src = os.environ.get("RTL_DIR", os.path.join(ROOT, "src"))
     sources, defines = [*SRAM, *(os.path.join(src, f) for f in RTL)], {"FUNCTIONAL": 1}        # FUNCTIONAL: the models without their timing checks, which Icarus does not have
     if kind in ("gates", "gates-link"):
         sources = [os.path.join(ROOT, "build", *f) for f in (("pdk", "sg13cmos5l_udp.v"), ("pdk", "sg13cmos5l_stdcell.v"), ("netlist.v",))] + SRAM
+    gates = kind in ("gates", "gates-link", "timing", "timing-link")
     top, module = {"core": ("proto_core", "test_core"), "units": ("proto_core", "test_units"), "protocols": ("proto_core", "test_protocols"), "random": ("proto_core", "test_random"),
                    "adversarial": ("proto_core", "test_adversarial"),
-                   "link": (CHIP, "test_random"), "gates-link": (CHIP, "test_random")}.get(kind, (CHIP, "test_top"))
+                   "link": (CHIP, "test_random"), "gates-link": (CHIP, "test_random"), "timing-link": (CHIP, "test_random")}.get(kind, (CHIP, "test_top"))
     sys.path.insert(0, TB)
     os.environ["PYTHONPATH"] = os.pathsep.join([TB, os.environ.get("PYTHONPATH", "")])
     with tempfile.TemporaryDirectory(prefix=f"proto_{kind}_{shard}_") as work:      # on the Linux disk: /mnt/c is slow
         if kind in ("gates", "gates-link"):
             sources[1] = connect_delayed(sources[1], os.path.join(work, "cells.v"))
             sources[-1] = delay_inputs(sources[-1], os.path.join(work, "sram.v"))
-        r = get_runner("icarus")
-        r.build(sources=sources, hdl_toplevel=top, build_dir=work, defines=defines, build_args=["-g2012"], timescale=("1ns", "1ps"), always=True)
-        xml = r.test(hdl_toplevel=top, test_module=module, build_dir=work, test_dir=work, results_xml=os.path.join(work, "results.xml"),
-                     test_filter=None if part == "all" else part + "$", extra_env={"SHARD": shard, "GATES": str(int(kind in ("gates", "gates-link")))})
+        r, build, log = get_runner("icarus"), work, None
+        if timed:
+            timing.tools(work)
+            build, log = os.path.join(ROOT, "build", "timing", corner), os.path.join(work, "log")
+            r.build(sources=[os.path.join(build, "chip.v")], hdl_toplevel=top, build_dir=build, timescale=("1ns", "1ps"))      # compiles nothing, as the result is newer; test() wants it
+        else:
+            r.build(sources=sources, hdl_toplevel=top, build_dir=work, defines=defines, build_args=["-g2012"], timescale=("1ns", "1ps"), always=True)
+        xml = r.test(hdl_toplevel=top, test_module=module, build_dir=build, test_dir=work, results_xml=os.path.join(work, "results.xml"),
+                     log_file=log, test_filter=None if part == "all" else part + "$", extra_env={"SHARD": shard, "GATES": str(int(gates)), "TIMING": str(int(timed))})
         cases = [c for c in ET.parse(xml).getroot().iter("testcase") if c.find("skipped") is None]
         bad = [c.get("name") for c in cases if c.find("failure") is not None or c.find("error") is not None]
-    print(f"{kind} {part} {shard}: {len(cases) - len(bad)} of {len(cases)} passed" + (f", FAILED: {bad}" if bad else ""))
-    return 1 if bad or not cases else 0
+        missed, seen = [], ""
+        if log:
+            with open(log, encoding="utf-8") as f, open(os.path.join(build, "synchronisers"), encoding="utf-8") as g:
+                text, free = f.read(), dict(line.split() for line in g)
+            missed, at_sync, at_reset, in_store = timing.violations(text, free)
+            seen = f" ({corner}), {len(missed)} timing violations; allowed: {at_sync} at the synchronisers, {at_reset} when a reset began, {in_store} of them in a program store"
+            off = [float(n) for n in re.findall(r"outputs off after ([\d.]+) ns", text)]
+            seen += f"; outputs off at most {max(off)} ns after rst_n" if off else ""
+            if missed or bad:
+                print("\n".join(missed[:10]) + "\n" + text[-6000:])
+    print(f"{kind} {part} {shard}: {len(cases) - len(bad)} of {len(cases)} passed" + seen + (f", FAILED: {bad}" if bad else ""))
+    return 1 if bad or missed or not cases else 0
 
 
 if __name__ == "__main__":

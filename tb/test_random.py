@@ -15,7 +15,7 @@ import fuzz                                    # also puts toolchain/ and model/
 import asm
 from host import CS_N, ID, MOSI, POP, PUSH, RPROG, RUN, SCK, STATUS, WPROG
 from test_protocols import run_scenario
-from test_top import CLK_PS, GATES, boot, outputs
+from test_top import CLK_PS, GATES, boot, outputs_off
 
 SHARD = int(os.environ.get("SHARD", "0"))
 CLOCKS = int(os.environ.get("RANDOM_CLOCKS", "40000"))
@@ -209,8 +209,7 @@ class Link:
         rng, dut, m = self.rng, self.dut, self.m
         await Timer(rng.randrange(1, 9 * CLK_PS), unit="ps")
         dut.rst_n.value = 0
-        await Timer(1, unit="ns")
-        assert outputs(dut) == (0, 0, 0) and not int(dut.uo_out.value) >> 7, self.where("outputs in reset")
+        await outputs_off(dut, self.where(""))
         self.selected = rng.random() < .7
         self.h._pin(CS_N, 1 - self.selected)
         await Timer(rng.randrange(1, 5 * CLK_PS), unit="ps")

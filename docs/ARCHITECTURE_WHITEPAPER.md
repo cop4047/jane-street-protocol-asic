@@ -466,7 +466,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 
 ## 7. What this does not show
 
-* **No silicon.** The layout has no rule, LVS or timing errors in the three corners of the PDK (README.md), with 0.61 ns left in the slow one. That is an analysis with the models of the PDK, not a measurement. The gate-level tests use unit delays, on the synthesised netlist and on the routed one.
+* **No silicon.** The layout has no rule, LVS or timing errors in the three corners of the PDK (README.md), with 0.74 ns left in the slow one. That is an analysis with the models of the PDK, not a measurement. The gate-level tests use unit delays, on the synthesised netlist and on the routed one.
 * **Metastability** is not modelled. Inputs change at any phase, but a flip-flop always sees a clean level.
 * **There is a proof about every file of the RTL, but not of everything in it.** Of the learner only that its numbers are usable, not that its verdict is right. Of the race only that it follows its rules, not that these find the right slot: that is measured, on simulated signals. Of the CRC hunter that it never rules out the right CRC, not how soon it rules out the wrong ones. That a whole program is right is not proven for any program.
 * **Nine searches for faults that no proof notices have each found some.** A tenth, by reading alone and about J7 and J8, found none. A twelfth, once more by reading, named one that they do notice, and the last four, about three of the units, found no hole. Nothing says that the next one would not find more.

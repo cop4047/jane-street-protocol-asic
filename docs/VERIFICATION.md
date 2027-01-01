@@ -277,29 +277,30 @@ The record of the reviews with their mistakes, those of the AI tools included, i
 | Cells packed too closely, and vertical wires all on Metal2 | place and route |
 | 4.7 ns too slow at 125 °C and 1.08 V, though every step before the detailed router had said that there was time left: the PDK has no wire values for these steps, and the defaults are half of the real ones | extraction, and a fit of its wires (`scripts/wire_rc.py`) |
 | A setting of the clock tree that did nothing, with a comment that praised it | reading the critical path in the report, not the comment |
+| 18 edges at the SRAM inputs slower than the timing tables go, up to 0.82 ns of 0.60, which an earlier version of this document listed as a limit of the chip. The smallest buffer of the library drove two macros over 0.4 mm of wire. The last repair of slow edges had brought all of them below 0.35 ns by its own estimate, but then cells are moved and the wires are routed again, and 20 were above the limit. With a margin of 70 % instead of 40 % in that repair no edge is too slow in the finished layout, for 0.009 mm² | asking which cell drives the pin, for every pin in the list of warnings |
+| The repair of these edges alone left 0.02 ns of hold slack in the fast corner, where there had been 0.05. A chip that is too slow works with a slower clock, one that misses hold does not. The margin for hold is 0.1 ns now, and 0.07 are left | comparing all corners before and after, not only the number that was to become better |
 
-No simulation could have shown the last four rows.
+No simulation could have shown the last six rows.
 
-**The warnings of the layout run.** Zero errors is what the checks at the end say. The list of warnings has 2,182 lines as well, and each kind was followed to its reason:
+**The warnings of the layout run.** Zero errors is what the checks at the end say. The list of warnings has 2,179 lines as well, and each kind was followed to its reason:
 
 | Warning | Lines | What is behind it |
 |---|---:|---|
-| `EST-0026`, missing route to a pin | 2,002 | The repairs behind the global router estimate wires of nets that they have just changed. After the extraction no net is annotated in part, and the 39 drivers without any wire have nothing to drive: `ena` and 38 loads that balance the clock tree |
+| `EST-0026`, missing route to a pin | 2,002 | It says nothing about how many there are: OpenROAD stops printing after 1,000 in each of two steps. The repairs behind the global router estimate wires of nets that they have just changed. After the extraction no net is annotated in part, and the 39 drivers without any wire have nothing to drive: `ena` and 38 loads that balance the clock tree |
 | `DRT-0349`, `DRT-0418`: a LEF rule that the router skips, and 78 SRAM pins beside its grid | 170 | The router reaches these pins all the same. It ends with 0 violations, LVS finds every connection, and KLayout checks the finished layout with the rules of the foundry |
-| `RSZ-0062`, not all setup violations repaired | 1 | That step asks for 0.2 ns more than necessary and ended with 0.17, by its own estimate of the wires. With extracted wires all paths are met, with at least 0.61 ns |
+| `RSZ-0062`, not all setup violations repaired | 1 | That step asks for 0.2 ns more than necessary and ended with 0.19, by its own estimate of the wires. With extracted wires all paths are met, with at least 0.74 ns |
 | `RSZ-0104`, `ena` has one pin | 1 | Tiny Tapeout's enable, which is always 1 for a chip that is selected; the RTL does not use it |
-| From LibreLane's own checks | 8 | Three lines are the slow edges at the SRAMs, a real limit, see [below](#what-is-not-covered). Two say that the rule checks of KLayout and Magic are off in this run; KLayout's is in the precheck. The others are `ena` again, no limit for the length of a wire, and no given places for the supply in the analysis of the voltage drop |
+| From LibreLane's own checks | 5 | Two say that the rule checks of KLayout and Magic are off in this run; KLayout's is in the precheck. The others are `ena` again, no limit for the length of a wire, and no given places for the supply in the analysis of the voltage drop |
 
-The checks for setup and hold stop the run if one of the three corners fails, not only the typical one, so a run in GitHub Actions that ends well has met 60 MHz at 1.08 V and 125 °C. Edges that are too slow do not stop it.
+The checks for setup and hold stop the run if one of the three corners fails, not only the typical one, so a run in GitHub Actions that ends well has met 60 MHz at 1.08 V and 125 °C. Edges that are slower than the timing tables go stop it, too, by `MAX_SLEW_VIOLATION_CORNERS`; LibreLane only warns otherwise. This stop was tried on the layout before, with its 18 slow edges: it fails, and the layout of today passes.
 
-**Do the numbers belong to the configuration?** The run behind them was continued from an earlier one, whose first steps did not know the wire values yet. So these steps were run again from the files of this repository: the same netlist, and the same place for each of the 25,479 cells behind the global placement. All later steps had today's settings anyway.
+**Do the numbers belong to the configuration?** The run behind them was continued from earlier ones: what has changed since begins behind the first global routing, and only the steps from there on were run again. The first steps of the earliest one did not know the wire values yet. So these steps were run again from the files of this repository: the same netlist, and the same place for each of the 25,479 cells behind the global placement. All later steps had today's settings anyway.
 
 ## What is not covered
 
 * **No simulation has real delays.** The gate-level tests ran on the netlist behind synthesis and on that of the routed layout, with clock tree, buffers and antenna cells. Both times with unit delays: they show that the tools have kept the function. That it is fast enough says static timing analysis with extracted wires, in the three corners of the PDK and with a derate of 5 %, not a simulation and not a measurement.
-* **18 edges at the SRAM inputs are slower than the timing tables of the macro go**, in the slow corner: up to 0.82 ns, where the tables end at 0.60. In the typical corner it is 2 of them, `A_ADDR[4]` of both macros of thread 1, with 0.53 ns where the tables end at 0.48, and in the fast one none. LibreLane warns and goes on. The analysis extrapolates the setup time there, and the macro with the least time has 0.70 ns left in the slow corner.
-* **34 outputs drive more inputs than the cell library recommends**, 9 to 23 instead of 8. LibreLane reports it and goes on. It is a rule of thumb for what these outputs have to charge, and that is checked by itself: no output has too much
-  capacitance, and the only edges that are too slow are those at the SRAMs above. The delay of these nets is in the timing analysis.
+* **14 outputs drive more inputs than the cell library recommends**, 9 to 12 instead of 8. LibreLane reports it and goes on. It is a rule of thumb for what these outputs have to charge, and that is checked by itself: no output has too much
+  capacitance, and no edge is too slow. The delay of these nets is in the timing analysis.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
 * **Not everything is proven.** `make formal` covers every file of `src/`, for any program and any number of clocks, but of the learner it proves that its numbers are usable, not that they are right, and of the race that it keeps its rules, not that these find the right slot. Which properties there are, and what reviews found missing in them:
   ARCHITECTURE_WHITEPAPER.md, section 4.

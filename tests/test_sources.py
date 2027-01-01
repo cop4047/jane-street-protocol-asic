@@ -6,6 +6,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 
 import pytest
 
@@ -56,6 +57,19 @@ def test_every_source_file_is_listed_once(name):
     there = sorted(f for f in os.listdir(os.path.join(ROOT, "src")) if f.endswith((".v", ".sv")))
     assert len(there) > 10
     assert sorted(LISTS[name]()) == there
+
+
+def test_shell_scripts_can_be_run():
+    """README.md calls scripts/fetch_cells.sh by its name alone.  That needs the executable bit, which git keeps and a working copy on Windows does not show."""
+    def git(*args):
+        return subprocess.run(["git", "-c", "safe.directory=*", "ls-files", *args, "--", "*.sh"], cwd=ROOT, capture_output=True, text=True)
+    if git().returncode:
+        pytest.skip("not a git checkout")
+    scripts = git().stdout.splitlines()
+    assert "scripts/fetch_cells.sh" in scripts
+    assert [line.split()[0] for line in git("-s").stdout.splitlines()] == ["100755"] * len(scripts)
+    assert [line.split()[0] for line in git("--eol").stdout.splitlines()] == ["i/lf"] * len(scripts)        # with CR LF Linux does not find the interpreter
+    assert all(read(f).startswith("#!/") for f in scripts)
 
 
 def test_the_top_level_has_one_name():

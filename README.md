@@ -90,7 +90,7 @@ bit:    wait tick | out TX | djnz bit   ; eight data bits, one instruction
 | Rules name the role of each pin | One receiver of 63 instructions for every pin assignment | Rules, race and data objects together: 0.096 mm² |
 | A FIFO between the threads in which an object crosses whole or not at all | Protocol in, other protocol out, without a host, and nothing leaves that was not found good | 0.016 mm² |
 | Line codes and CRC inside `out` and `in` | Manchester, NRZI and bit stuffing are too fast for software at 60 MHz | 69 flip-flops per thread |
-| Program store in SRAM macros of the PDK, two of 64 × 16 per thread | It was more than half of the cell area as flip-flops, and is a sixth now | One port: the host cannot write to a running thread. The macros need a fixed place and power stripes of their own |
+| Program store in SRAM macros of the PDK, two of 64 × 16 per thread ([why these](docs/HOST.md#structure)) | It was more than half of the cell area as flip-flops, and is a sixth now | One port: the host cannot write to a running thread. The macros need a fixed place and power stripes of their own |
 
 The instruction set is in [docs/ISA.md](docs/ISA.md), the host link, the pins and the structure of the RTL in [docs/HOST.md](docs/HOST.md).
 
@@ -136,38 +136,38 @@ wires]
 
 ### Layout
 
-LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/workflows/gds.yaml` runs in GitHub Actions with Tiny Tapeout's action. The numbers are those of a run on a PC; the one in GitHub Actions has passed the same checks:
+LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/workflows/gds.yaml` runs in GitHub Actions with Tiny Tapeout's action. The numbers are those of a run on a PC; GitHub Actions runs the same checks:
 
 | | Result |
 |---|---:|
 | Rule errors of the detailed router, antenna errors | 0, 0 |
 | Tiny Tapeout's precheck, with the rule deck of the foundry in KLayout | passed, 0 errors |
 | LVS (Netgen), illegal overlaps (Magic), power grid | 0 errors, 0, all shapes connected |
-| Setup slack at 60 MHz with extracted wires: slow corner (1.08 V, 125 °C), typical, fast | 0.61 ns, 6.70 ns, 10.14 ns |
-| Hold slack in the same corners | 0.48 ns, 0.22 ns, 0.05 ns |
-| Area of cells and macros, with clock tree, repair and hold buffers | 0.498 mm², 41 % of the rows |
+| Setup slack at 60 MHz with extracted wires: slow corner (1.08 V, 125 °C), typical, fast | 0.74 ns, 6.72 ns, 10.15 ns |
+| Hold slack in the same corners, on top of 0.25 ns for the uncertainty of the clock | 0.54 ns, 0.23 ns, 0.07 ns |
+| Area of cells and macros, with clock tree, repair and hold buffers | 0.507 mm², 42 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions, three runs in a row, all passed ([`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491), [`f8fc271`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53062897280), [`e875f46`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53065908783)) | 33 to 44 min to the GDS, 9 to 10 min for the precheck |
-| Pins with slower edges than their timing tables go, all at the SRAMs: slow corner, typical, fast | 18, 2, 0, see [VERIFICATION](docs/VERIFICATION.md#what-is-not-covered) |
-| Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 34; 0 |
+| Time in GitHub Actions, six runs in a row, all passed, with the settings before the last change of the margins ([`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491), [`f8fc271`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53062897280), [`e875f46`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53065908783), [`4562d3c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53070512086), [`1a6c794`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53073507967), [`7f7be25`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53080044451)) | 33 to 44 min to the GDS, 7 to 10 min for the precheck |
+| Pins with slower edges than their timing tables go, in all corners | 0; the slowest at an SRAM has 0.35 ns of 0.60 |
+| Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
 | Power in the typical corner, estimated without recorded activity: most of it is the clock | 14.7 mW |
 
 What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF
 the tools took every wire for half as heavy as it is: no violation before the detailed router, 4.7 ns too slow behind it. `scripts/wire_rc.py` measures them on a routed layout.
 
-The layout has 0.144 mm² more in it than the synthesis above. `scripts/layout_area.py` compares the two netlists by what the cells are for:
+The layout has 0.153 mm² more in it than the synthesis above. `scripts/layout_area.py` compares the two netlists by what the cells are for:
 
 | mm² | Synthesis | Layout | Cells in the layout |
 |---|---:|---:|---:|
 | Logic | 0.165 | 0.182 | 16,296 |
 | Flip-flops | 0.128 | 0.128 | 2,622 |
 | SRAM macros | 0.061 | 0.061 | 4 |
-| Buffers for long wires and many inputs | 0.000 | 0.056 | 5,634 |
-| Hold buffers | 0.000 | 0.049 | 2,981 |
+| Buffers for long wires and many inputs | 0.000 | 0.065 | 6,103 |
+| Hold buffers | 0.000 | 0.049 | 3,020 |
 | Clock tree | 0.000 | 0.012 | 460 |
 | Cells for a constant 1 or 0 | 0.000 | 0.009 | 1,207 |
-| Antenna diodes | 0.000 | 0.002 | 276 |
-| Sum | 0.354 | 0.498 | 29,480 |
+| Antenna diodes | 0.000 | 0.001 | 172 |
+| Sum | 0.354 | 0.507 | 29,884 |
 
 Nearly three quarters of the difference are buffers, for wires and for hold. The logic is larger because LibreLane synthesises for speed (`DELAY 4`) and `area_report.py` does not. The cells for a constant are almost all at flip-flops that are not reset: the library has
 none without a reset pin, so 1,198 of these pins are tied to 1.

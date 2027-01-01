@@ -13,7 +13,9 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tb"))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import board  # noqa: E402
+import layout_report  # noqa: E402
 import mutate_examples  # noqa: E402
 import mutation_test  # noqa: E402
 
@@ -131,6 +133,37 @@ def test_the_prices_in_the_documents_are_those_of_the_area_table():
     total = int(re.search(r"\| \*\*Total\*\* \| \*\*(\d+)\*\*", isa)[1])
     assert len(bits) == 11 and sum(bits) == total
     assert total - bits[0] + flops["proto_host_spi"] + 2 == sum(flops.values())
+
+
+# From final/metrics.json of the layout that README.md describes: what scripts/layout_report.py reads and is not 0.  A new layout needs new numbers, here and there.
+LAYOUT = {
+    "timing__setup__ws__corner:nom_slow_1p08V_125C": 0.7443947891014732, "timing__setup__ws__corner:nom_typ_1p20V_25C": 6.716339674520348,
+    "timing__setup__ws__corner:nom_fast_1p32V_m40C": 10.150240935056503, "timing__hold__ws__corner:nom_slow_1p08V_125C": 0.538145765403873,
+    "timing__hold__ws__corner:nom_typ_1p20V_25C": 0.2302375022468139, "timing__hold__ws__corner:nom_fast_1p32V_m40C": 0.06626294145383044,
+    "design__instance__area": 1190930, "design__instance__area__class:fill_cell": 683572, "design__core__area": 1208170, "route__wirelength": 1707961,
+    "design__max_fanout_violation__count": 14,
+}
+
+
+def test_the_layout_table_is_that_of_the_layout():
+    run = {**dict.fromkeys(layout_report.ZERO, 0), **LAYOUT}
+    lines, wrong = layout_report.compare(run, read("README.md"))
+    assert not wrong, "\n".join(lines)
+    for key, value in run.items():                                      # and it is not blind: each number matters, and each failed check
+        assert layout_report.compare({**run, key: value * 1.2 if value else 1}, read("README.md"))[1], key
+
+
+def test_the_power_in_the_readme_is_that_of_the_table():
+    text = read("docs", "VERIFICATION.md").replace("\r\n", "\n")
+    rows = re.findall(r"^\| ([^|]+) \| [^|]* \| ([\d.]+) \| ([\d. to]+) \| ([\d.]+) \| ([\d.]+) \| ([\d. to]+) \|$", text[text.index("### Power\n"):text.index("## Changed RTL\n")], re.M)
+    total = {}
+    for name, flops, logic, clock, stores, both in rows:
+        for part, whole in zip(logic.split(" to "), both.split(" to "), strict=True):
+            assert abs(float(flops) + float(part) + float(clock) + float(stores) - float(whole)) < 0.021, name      # five numbers, each rounded
+            total[name, part] = float(whole)
+    idle = total.pop(("Only the clock, no thread runs", "0.00"))
+    assert len(rows) == 12 and idle / max(total.values()) > 0.8         # "more than four fifths"
+    assert f"| {min(total.values()) + 1e-9:.1f} to {max(total.values()):.1f} mW, {idle:.1f} of them for the clock alone |" in read("README.md")
 
 
 def test_systemverilog_is_read_by_slang():

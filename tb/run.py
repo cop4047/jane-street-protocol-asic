@@ -5,6 +5,7 @@
 
 timing: the routed netlist with the delays of its wires and cells (timing.py).  CORNER is slow, typ or fast.  Before that, once for each corner,
     LAYOUT=directory `final` of a LibreLane run  python3 run.py timing-build
+RECORD=file.vcd writes down every net while both threads run.
 """
 import os
 import re
@@ -65,7 +66,8 @@ def build_timing(corner):
     with tempfile.TemporaryDirectory() as bin_:
         timing.tools(bin_)
         sources, free = timing.build(os.environ["LAYOUT"], corner, *(os.path.join(ROOT, "build", "pdk", f"sg13cmos5l_{f}.v") for f in ("stdcell", "udp")), SRAM, work)
-        get_runner("icarus").build(sources=sources, hdl_toplevel=CHIP, build_dir=work, build_args=["-gspecify"], timescale=("1ns", "1ps"), always=True, log_file=os.path.join(work, "build.log"))
+        get_runner("icarus").build(sources=[*sources, os.path.join(TB, "record.v")], hdl_toplevel=CHIP, build_dir=work, build_args=["-gspecify", "-s", "record"],
+                                     timescale=("1ns", "1ps"), always=True, log_file=os.path.join(work, "build.log"))
     with open(os.path.join(work, "synchronisers"), "w") as f:
         f.write("".join(f"{name} {check}\n" for name, check in sorted(free.items())))
     print(f"{corner}: {work}")
@@ -98,7 +100,8 @@ def main(kind, part="all", shard="0"):
         else:
             r.build(sources=sources, hdl_toplevel=top, build_dir=work, defines=defines, build_args=["-g2012"], timescale=("1ns", "1ps"), always=True)
         xml = r.test(hdl_toplevel=top, test_module=module, build_dir=build, test_dir=work, results_xml=os.path.join(work, "results.xml"),
-                     log_file=log, test_filter=None if part == "all" else part + "$", extra_env={"SHARD": shard, "GATES": str(int(gates)), "TIMING": str(int(timed))})
+                     log_file=log, plusargs=[f"+record={os.environ['RECORD']}"] if timed and "RECORD" in os.environ else [],
+                     test_filter=None if part == "all" else part + "$", extra_env={"SHARD": shard, "GATES": str(int(gates)), "TIMING": str(int(timed))})
         cases = [c for c in ET.parse(xml).getroot().iter("testcase") if c.find("skipped") is None]
         bad = [c.get("name") for c in cases if c.find("failure") is not None or c.find("error") is not None]
         missed, seen = [], ""

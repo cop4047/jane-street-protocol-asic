@@ -76,8 +76,10 @@ def sby(p, mode, src, work, props=None):
     params = " ".join(f"-G {k}={v}" for k, v in p.params.items())
     names = " ".join(os.path.basename(f) for f in files if not f.endswith(".svh"))
     define = p.define + " " + (p.witness if mode == "cover" else "")
+    # An index beyond the end of a vector reads undefined bits.  AIGER has none, so they are made here, as inputs of any value, which is what smtbmc takes them for.
+    free = ["techmap t:$shiftx t:$shift t:$bmux", "setundef -anyseq"] if mode != "cover" and ENGINE.startswith(("abc", "aiger")) else []
     text = "\n".join(["[options]", f"mode {mode}", f"depth {depth}", f"timeout {TIMEOUT_S}", "[engines]", "btor btormc" if mode == "cover" else ENGINE,
-                      "[script]", f"read_slang --allow-use-before-declare {define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", "check -assert", "[files]", *files, ""])
+                      "[script]", f"read_slang --allow-use-before-declare {define} --top {p.top} {params} {names}", "chtype -map any_value $anyseq", f"prep -flatten -top {p.top}", *free, "check -assert", "[files]", *files, ""])
     os.makedirs(work, exist_ok=True)
     for f in (f for f in files if f.endswith("_c2.v")):            # slang keeps what stands in `celldefine as a box of its own
         with open(f, encoding="utf-8") as s, open(os.path.join(work, os.path.basename(f)), "w", encoding="utf-8") as d:
@@ -243,7 +245,7 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "three bad words are enough": ("race", "proto_race.sv", "(bad[l] && (&miss[l]))", "(bad[l] && miss[l][1])"),
     "the learner is asked after one lane": ("race", "proto_race.sv", "(&(done | (out & wrap) | none))", "(|(done | (out & wrap) | none))"),
     "what a slot was in the middle of counts as a try": ("race", "proto_race.sv", "else if (drained[l] || (out[l] && !begun[l])) begin", "else if (!begun[l]) begin"),
-    "a verdict replaces a leader": ("race", "proto_race.sv", "ln_done && ln_ok && !locked && !(|win)", "ln_done && ln_ok && !(|win)", "(learning && !locked && !(|win) && !install", "(learning && !(|win) && !install"),      # each of the two alone is enough
+    "a verdict replaces a leader": ("race", "proto_race.sv", "ln_done && ln_ok && !locked && !(|win)", "ln_done && ln_ok", "(learning && !locked && !(|win) && !install", "(learning && !install"),      # without `!locked` alone nothing changes: race_props.sv, a_learns_alone
     "a verdict that is not credible is taken": ("race", "proto_race.sv", "ln_done && ln_ok && !locked", "ln_done && !locked"),
     "bytes that are thrown away are a sign of life": ("race", "proto_race.sv", "(push[l] && !full);", "push[l];"),
     # the dictionary
@@ -360,13 +362,14 @@ def faults(src, names, jobs):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
             verdict, detail = sby(PROOFS[name], "prove", os.path.join(d, "src"), os.path.join(d, name))
-        return title, verdict in ("FAIL", "UNKNOWN"), f"{name}: {verdict} {detail[:200]}"
+        return title, verdict, f"{name}: {verdict} {detail[:200]}"
     with ThreadPoolExecutor(jobs) as pool:
         results = list(pool.map(one, [t for t, f in FAULTS.items() if not names or f[0] in names]))
-    for title, ok, text in results:
-        print(f"{'noticed' if ok else 'MISSED '} {title}: {text}")
-    bad = sum(not ok for _, ok, _ in results)
-    print(f"{len(results) - bad} noticed, {bad} missed")
+    for title, verdict, text in results:
+        print(f"{'noticed' if verdict in ('FAIL', 'UNKNOWN') else 'MISSED '} {title}: {text}")
+    lost = sum(verdict == "UNKNOWN" for _, verdict, _ in results)          # the proof is gone, but perhaps only from a state that the chip never reaches; "abc pdr" and `bmc` look for the way
+    bad = sum(verdict not in ("FAIL", "UNKNOWN") for _, verdict, _ in results)
+    print(f"{len(results) - bad} noticed, {lost} of them because the induction fails, {bad} missed")
     return 1 if bad else 0
 
 

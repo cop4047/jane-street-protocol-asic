@@ -163,8 +163,20 @@ This validates the contract. It says nothing about `thread_bridge`, which works 
 
 ### 4.5 A second solver
 
-Until this version everything rested on one solver, Yices. `run.py --engine "smtbmc bitwuzla"` repeats all proofs with another one, and with the same result. That protects against a mistake in a solver, not against one in the translation of the RTL, which both share, nor against one in the method.
-For the method there is `--engine "abc pdr"`, which does not use k-induction but looks for an invariant of its own, bit by bit. It confirmed `fifo_2`, `fifo_4`, `fifo_8`, `host`, `handshake` and `alu`. In 70 s it did not finish `fifo_16`, `timer`, `dpll` and the six bridges, and its translator refuses `core` and `learner`. That was before J7; the proofs that came with it have not been tried this way. So for all others there is one method.
+`run.py --engine "smtbmc bitwuzla"` repeats all 27 proofs and the nine controls with another solver than Yices, and with the same result, J8 and J9 included. That protects against a mistake in a solver, not against one in the translation of the RTL, which both share, nor against one in the method.
+
+For the method there is `--engine "abc pdr"`. It does not use k-induction but looks for an invariant of its own, bit by bit. Each proof had 25 minutes, twelve side by side on a shared machine:
+
+| | Proofs |
+|---|---|
+| Confirmed without induction, 18 | `fifo_2` … `fifo_16`, `handshake`, `alu`, `event`, `hunter`, `race`, `dict`, `imem`, `host`, and the six bridges |
+| Not finished, 9 | `timer`, `stream` (and `stream_any`, the same proof), `thread_bridge`, `dpll`, `learner`, `joint`, `core`, `chip` |
+
+For these nine there is one method. `--engine "aiger rIC3 -e ic3"`, another program of the same kind, did not finish them in 20 minutes either. Without `-e ic3` it does, but for `core`, where it was stopped because the memory of that machine ran short, 15 GB and shared: then it tries several methods at once, k-induction among them, so that is a third opinion about the solver and not a second one about the method.
+
+An earlier version said that the translator of ABC refuses `core` and `learner`. The reason was an index beyond the end of a vector, which reads undefined bits, and the format has none. `run.py` now makes inputs of them that can have any value. The solvers of the induction treat them in the same way, which was tried with a small circuit: neither "undefined is always 0" nor "always 1" can be proven.
+
+**The other method found a mistake in the list of faults**, section 4.6: one of them was no fault.
 
 ### 4.6 Do the proofs notice anything?
 
@@ -200,7 +212,10 @@ The third check is `run.py --faults`: mistakes with a name, such as "a halted th
 | 8. Second model, on the proofs of J7 and of the events | 14 | 13 |
 | 9. Second model, on the repairs of 8 | 9 | 9 |
 
-All but one are noticed now, and none of the new properties found a bug in the RTL. The exception is a reset of the output pins that waits for the clock. The translation for the solver makes every reset wait for the clock, so no proof here can tell the two apart; the test `identity_and_status_after_reset` can, and was tried on this fault. After search 5 this paper said that a sixth would probably find something, too. It did: the text claimed the wiring of `proto_core`, and nothing looked at the wires to the learner and the CRC hunter. Twelve faults in them passed, such as commands taken from the wrong thread. Nine more, in the ALU and in the branches, passed as well; only for the ALU did the paper say so. Search 7 found twelve more on the result of search 6. The worst of them: a gate on the wire between thread and FIFO that drops every byte `00`, without a word, although section 2.1 is about just that. Both sides were proven, and the checker sat on the wrong side of the gate. The reviewer found no such fault in `proto_fifo` and `proto_dpll`, whose proofs fix every output in every clock.
+"Breaks the proof" is less than it sounds. For 203 of the 209 the induction fails, and that can begin in a state that the chip never reaches. So each was searched for a way from the reset to a violation, with one or more of bounded model checking, `abc pdr` and rIC3, and four minutes or more for each try. 181 have one. For the other 28, most of them in `do_stream` and the learner, where such a way takes long, none was found in this time, and nothing says that there is one.
+**One fault had none because it was no fault.** "A verdict replaces a leader" left out `!locked` in two places of `proto_race`, and `abc pdr` *proved* the changed race. The learner is never asked while somebody leads, and a winner ends the question, so the two conditions say nothing new. The fault now lets the question outlive a winner as well, which has a counterexample, and the reason is a property, `a_learns_alone`. `run.py --faults` says how many faults it notices only because the induction fails.
+
+All but one of the faults of these searches are noticed now, and none of the new properties found a bug in the RTL. The exception is a reset of the output pins that waits for the clock. The translation for the solver makes every reset wait for the clock, so no proof here can tell the two apart; the test `identity_and_status_after_reset` can, and was tried on this fault. After search 5 this paper said that a sixth would probably find something, too. It did: the text claimed the wiring of `proto_core`, and nothing looked at the wires to the learner and the CRC hunter. Twelve faults in them passed, such as commands taken from the wrong thread. Nine more, in the ALU and in the branches, passed as well; only for the ALU did the paper say so. Search 7 found twelve more on the result of search 6. The worst of them: a gate on the wire between thread and FIFO that drops every byte `00`, without a word, although section 2.1 is about just that. Both sides were proven, and the checker sat on the wrong side of the gate. The reviewer found no such fault in `proto_fifo` and `proto_dpll`, whose proofs fix every output in every clock.
 What the proofs are worth is what their properties say, and not the number of them. Search 3 shows how such a gap looks: the paper said "a thread that waits stands still", and what was proven was that its
 `pc` does. A waiting `djnz` could count, and a waiting instruction could move its pins.
 
@@ -395,6 +410,7 @@ The second model was asked again for changes that no proof would notice, and for
 | Twelve copies of an adder in one proof: it noticed all faults, and could not be finished on the right RTL | running it on the right RTL. The ALU has a proof of its own now |
 | An assumption that hid two mutants, which were then explained away | taking the assumption out |
 | A comment, "in the proof of `proto_core` all of it is an assertion", about a file that no proof of `proto_core` loaded | the second model |
+| Another "mistake" for `--faults` that changes nothing, and was counted as noticed, because the induction failed in a state that is never reached | a method without induction, which proved the changed RTL |
 | Properties that say "only if" where the document says "if and only if" | the second model, and once more the mutation of the RTL |
 | A "mistake" for `--faults` that changes nothing: a condition that another one contains | it was missed, and looking for the reason |
 | Damage to a stream of frames that could not be told from the next good frame, so that a right parser was called wrong | a fresh seed |
@@ -412,7 +428,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 * **There is a proof about every file of the RTL, but not of everything in it.** Of the learner only that its numbers are usable, not that its verdict is right. Of the race only that it follows its rules, not that these find the right slot: that is measured, on simulated signals. Of the CRC hunter that it never rules out the right CRC, not how soon it rules out the wrong ones. That a whole program is right is not proven for any program.
 * **Nine searches for faults that no proof notices have each found some.** A tenth, about the changes of J8 only, found none. Nothing says that an eleventh would not.
 * **The checkers and the model are read from the same ISA.md.** A mistake in that document is a mistake in all of them.
-* **Assumptions of the tools:** Yosys and its SystemVerilog frontend translate the RTL for every proof, and no second frontend has checked that. The solvers are two, the methods two only for some proofs: section 4.5.
+* **Assumptions of the tools:** Yosys and its SystemVerilog frontend translate the RTL for every proof, and no second frontend has checked that. The solvers are two, the methods two only for 18 of the 27 proofs: section 4.5.
 * **The learner has met hostile lines on one pin only,** as the rate finder of `auto_uart.s`. Its verdict about several pins (clock, pairs, frames) is tested in `tb/test_units.py`, with sound signals and jitter.
 * **Real devices** have not been connected to anything.
 
@@ -423,6 +439,7 @@ python3 formal/run.py                          # all proofs; OSS CAD Suite on th
 python3 formal/run.py core --src DIR           # one proof, on another copy of the RTL
 python3 formal/run.py --faults                 # 209 known mistakes, each has to break its proof
 python3 formal/run.py --engine "smtbmc bitwuzla"    # the same with another solver
+python3 formal/run.py race --engine "abc pdr"  # one proof without induction; section 4.5 says for which ones that ends
 python3 formal/run.py --mutate timer           # do the proofs notice changes?
 cd tb && make -j8 adversarial                  # hostile stimuli, RTL and model in lockstep
 python3 tb/adversary.py 200 1000               # many more of them, model only

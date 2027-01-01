@@ -84,10 +84,10 @@ bit:    wait tick | out TX | djnz bit   ; eight data bits, one instruction
 | The *next* address goes to the program store | A taken branch costs no clock | Condition, next address and store have to fit in one clock |
 | A free-running timer with a fraction of 1/256 clock | Bit times do not depend on the code and do not drift | 25 flip-flops per thread |
 | A second time base with a rational rate, *n*/*d* | A measured rate can be used without rounding, and an edge puts the phase right in one clock | 49 flip-flops per thread |
-| Learner and CRC hunter beside the threads | They see all pins in every clock, while both threads work | 0.06 mm² |
+| Learner and CRC hunter beside the threads | They see all pins in every clock, while both threads work | 0.054 mm², with the learner's own time base |
 | Two receivers race on the same signal | An answer after some words instead of after trying one rule at a time, and a second opinion that goes on behind the leader | While it lasts, both threads are busy |
 | A lane gets other rules by a restart of its thread | One mechanism for everything a program could be waiting for, and nothing old is left | Its program reads its rules first, about 12 clocks |
-| Rules name the role of each pin | One receiver of 63 instructions for every pin assignment | Rules, race and data objects together: 0.095 mm² |
+| Rules name the role of each pin | One receiver of 63 instructions for every pin assignment | Rules, race and data objects together: 0.096 mm² |
 | A FIFO between the threads in which an object crosses whole or not at all | Protocol in, other protocol out, without a host, and nothing leaves that was not found good | 0.016 mm² |
 | Line codes and CRC inside `out` and `in` | Manchester, NRZI and bit stuffing are too fast for software at 60 MHz | 69 flip-flops per thread |
 | Program store in SRAM macros of the PDK, two of 64 × 16 per thread | It was more than half of the cell area as flip-flops, and is a sixth now | One port: the host cannot write to a running thread. The macros need a fixed place and power stripes of their own |
@@ -101,18 +101,19 @@ wires]
 
 | | Result | Limit |
 |---|---:|---:|
-| Cells | 18,459 | 31,000 |
+| Cells | 18,459 | 22,000 |
 | Flip-flops | 2,622 | exactly 2,622 |
 | Latches | 0 | 0 |
 | SRAM macros | 4 | exactly 4 |
 | Area of cells and macros | 0.354 mm² | |
 | Share of the 8x4 block, 1.225 mm² | 28.9 % | |
-| Share of its placement rows, 1.208 mm² | 29.3 % | 60 % |
+| Share of its placement rows, 1.208 mm² | 29.3 % | 34 % |
 | Longest path, slow corner, without wires | 8.84 ns | 12.5 ns |
 | The same with the clock-to-output and setup times of a program store | 14.34 ns | 16.7 ns |
 
 * The size of the block and its rows is that of the template in
   [tt-support-tools](https://github.com/TinyTapeout/tt-support-tools/blob/199a5c0a961cfa33a6c7e1b92a4194939b6a84e7/tech/ihp-sg13cmos5l/tile_sizes.yaml).
+* 34 % is where the placer would run out of room: it spreads the cells to a density of 40 %, because at 50 % the wires did not fit, and at this density it has room for 19 % more cells than there are, buffers included. That the wires of a chip of that size would fit is not shown.
 * The number of flip-flops is calculated from the parameters, module by module, and has to be met exactly: a register that nobody meant to have, or one that was optimised away, fails the check.
 * 12.5 ns is three quarters of the clock period. The path is the estimate of ABC, without setup and clock-to-output times. The last line adds those of the SRAM, 5.5 ns together, as if the longest path began and ended there.
 * With flip-flops as program store it was 29,985 cells, 6,782 flip-flops and 0.627 mm².
@@ -146,13 +147,30 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Hold slack in the same corners | 0.48 ns, 0.22 ns, 0.05 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.498 mm², 41 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions ([run of `aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491)) | 43 min to the GDS, 10 min for the precheck |
+| Time in GitHub Actions, three runs in a row, all passed ([`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491), [`f8fc271`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53062897280), [`e875f46`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53065908783)) | 33 to 44 min to the GDS, 9 to 10 min for the precheck |
 | Pins with slower edges than their timing tables go, all at the SRAMs: slow corner, typical, fast | 18, 2, 0, see [VERIFICATION](docs/VERIFICATION.md#what-is-not-covered) |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 34; 0 |
 | Power in the typical corner, estimated without recorded activity: most of it is the clock | 14.7 mW |
 
 What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF
 the tools took every wire for half as heavy as it is: no violation before the detailed router, 4.7 ns too slow behind it. `scripts/wire_rc.py` measures them on a routed layout.
+
+The layout has 0.144 mm² more in it than the synthesis above. `scripts/layout_area.py` compares the two netlists by what the cells are for:
+
+| mm² | Synthesis | Layout | Cells in the layout |
+|---|---:|---:|---:|
+| Logic | 0.165 | 0.182 | 16,296 |
+| Flip-flops | 0.128 | 0.128 | 2,622 |
+| SRAM macros | 0.061 | 0.061 | 4 |
+| Buffers for long wires and many inputs | 0.000 | 0.056 | 5,634 |
+| Hold buffers | 0.000 | 0.049 | 2,981 |
+| Clock tree | 0.000 | 0.012 | 460 |
+| Cells for a constant 1 or 0 | 0.000 | 0.009 | 1,207 |
+| Antenna diodes | 0.000 | 0.002 | 276 |
+| Sum | 0.354 | 0.498 | 29,480 |
+
+Nearly three quarters of the difference are buffers, for wires and for hold. The logic is larger because LibreLane synthesises for speed (`DELAY 4`) and `area_report.py` does not. The cells for a constant are almost all at flip-flops that are not reset: the library has
+none without a reset pin, so 1,198 of these pins are tied to 1.
 
 ## How do you know that it works?
 
@@ -208,5 +226,5 @@ cd tb && make -j16 gates
 | `toolchain/`, `model/` | assembler, cycle-accurate golden model |
 | `formal/` | proofs, bound to the RTL: `python3 formal/run.py` |
 | `tb/`, `tests/` | cocotb testbenches and device models, tests of the Python code |
-| `scripts/` | the demo, synthesis, area check, cell library |
+| `scripts/` | the demo, synthesis, area check, cell library, numbers from a finished layout |
 | `docs/` | instruction set, host link, programs, verification; [SUBMISSION_GUIDE.md](docs/SUBMISSION_GUIDE.md): what is shown, how to check it, what is missing |

@@ -21,7 +21,7 @@ and the RTL on purpose.
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed; signals of the other thread or lane; every wire between two modules, tied to 0 and to 1 | the RTL tests have to notice |
 
-`python3 -m pytest tests` covers the assembler, the model and the programs on the model.
+`python3 -m pytest tests` covers the assembler, the model and the programs on the model, and that Tiny Tapeout, LibreLane, the simulator and the synthesis scripts are given the same source files.
 
 The proofs, the hostile stimuli and what they have shown: [ARCHITECTURE_WHITEPAPER.md](ARCHITECTURE_WHITEPAPER.md).
 
@@ -271,6 +271,20 @@ The record of the reviews with their mistakes, those of the AI tools included, i
 | A setting of the clock tree that did nothing, with a comment that praised it | reading the critical path in the report, not the comment |
 
 No simulation could have shown the last four rows.
+
+**The warnings of the layout run.** Zero errors is what the checks at the end say. The list of warnings has 2,182 lines as well, and each kind was followed to its reason:
+
+| Warning | Lines | What is behind it |
+|---|---:|---|
+| `EST-0026`, missing route to a pin | 2,002 | The repairs behind the global router estimate wires of nets that they have just changed. After the extraction no net is annotated in part, and the 39 drivers without any wire have nothing to drive: `ena` and 38 loads that balance the clock tree |
+| `DRT-0349`, `DRT-0418`: a LEF rule that the router skips, and 78 SRAM pins beside its grid | 170 | The router reaches these pins all the same. It ends with 0 violations, LVS finds every connection, and KLayout checks the finished layout with the rules of the foundry |
+| `RSZ-0062`, not all setup violations repaired | 1 | That step asks for 0.2 ns more than necessary and ended with 0.17, by its own estimate of the wires. With extracted wires all paths are met, with at least 0.61 ns |
+| `RSZ-0104`, `ena` has one pin | 1 | Tiny Tapeout's enable, which is always 1 for a chip that is selected; the RTL does not use it |
+| From LibreLane's own checks | 8 | Three lines are the slow edges at the SRAMs, a real limit, see [below](#what-is-not-covered). Two say that the rule checks of KLayout and Magic are off in this run; KLayout's is in the precheck. The others are `ena` again, no limit for the length of a wire, and no given places for the supply in the analysis of the voltage drop |
+
+The checks for setup and hold stop the run if one of the three corners fails, not only the typical one, so a run in GitHub Actions that ends well has met 60 MHz at 1.08 V and 125 °C. Edges that are too slow do not stop it.
+
+**Do the numbers belong to the configuration?** The run behind them was continued from an earlier one, whose first steps did not know the wire values yet. So these steps were run again from the files of this repository: the same netlist, and the same place for each of the 25,479 cells behind the global placement. All later steps had today's settings anyway.
 
 ## What is not covered
 

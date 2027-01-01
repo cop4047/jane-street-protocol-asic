@@ -1,0 +1,81 @@
+"""The same source files and the same clock in info.yaml, src/config.json, the testbench and the synthesis scripts.
+
+Tiny Tapeout reads info.yaml, LibreLane src/config.json, the simulator tb/Makefile.  A file that one of them does not know is a chip that was never tested, or never built.
+"""
+import json
+import os
+import re
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def read(*path):
+    with open(os.path.join(ROOT, *path), encoding="utf8") as f:
+        return f.read()
+
+
+def config():
+    # LibreLane takes the last of several equal keys, as Python does; only the comments ("//") are there more than once
+    def pairs(items):
+        keys = [k for k, _ in items if k != "//"]
+        assert len(keys) == len(set(keys)), "a setting is there twice"
+        return dict(items)
+    return json.loads(read("src", "config.json"), object_pairs_hook=pairs)
+
+
+def in_info():
+    block = re.search(r"^  source_files:\n((?:    .*\n)+)", read("info.yaml").replace("\r\n", "\n"), re.M)[1]
+    return re.findall(r'- "?([^"\s]+)', block)
+
+
+def in_makefile():
+    text = read("tb", "Makefile").replace("\r\n", "\n")
+    assert len(re.findall(r"^\s*(?:override )?RTL\s*[:+?]*=", text, re.M)) == 1, "the list is changed in a second place"
+    block = re.search(r"^RTL := \$\(addprefix \$\(ROOT\)/src/,((?:.*\\\n)*.*)\)$", text, re.M)[1]
+    return [f for f in block.split() if f != "\\"]
+
+
+def in_script(name):
+    lines = [line.split("#")[0] for line in read("scripts", name).splitlines()]
+    return [f for line in lines if line.startswith("read_verilog") and "-lib" not in line for f in re.findall(r"(?:^|\s)src/(\S+)", line)]
+
+
+LISTS = {
+    "info.yaml": in_info,
+    "src/config.json": lambda: [re.fullmatch(r"dir::(.+)", f)[1] for f in config()["VERILOG_FILES"]],
+    "tb/Makefile": in_makefile,
+    **{f"scripts/{s}": lambda s=s: in_script(s) for s in ("synth_yosys.ys", "synth_modules.ys", "synth_timing.ys")},
+}
+
+
+@pytest.mark.parametrize("name", LISTS)
+def test_every_source_file_is_listed_once(name):
+    there = sorted(f for f in os.listdir(os.path.join(ROOT, "src")) if f.endswith((".v", ".sv")))
+    assert len(there) > 10
+    assert sorted(LISTS[name]()) == there
+
+
+def test_the_top_level_has_one_name():
+    top = re.search(r'top_module: *"(\w+)"', read("info.yaml"))[1]
+    assert config()["DESIGN_NAME"] == top
+    assert re.search(rf"^module {top}\b", read("src", f"{top}.v"), re.M)
+
+
+def test_the_layout_is_made_for_the_clock_of_the_chip():
+    hz = int(re.search(r"clock_hz: *(\d+)", read("info.yaml"))[1])
+    assert hz == 60_000_000                                             # the clock of the demo board, and that of every limit in docs/FIRMWARE.md
+    period = 1e9 / hz
+    assert period - 0.01 < config()["CLOCK_PERIOD"] <= period           # never slower than promised
+    assert config()["CLOCK_PORT"] == "clk"                              # with another pin no path has a clock, and the timing analysis finds nothing wrong
+
+
+def test_the_area_limit_belongs_to_this_layout():
+    # scripts/area_report.py: the block, and the 34 % of its rows that fit at this density.  Whoever changes one of them has to work out the limit again.
+    assert re.search(r'tiles: *"(\w+)"', read("info.yaml"))[1] == "8x4"
+    assert config()["PL_TARGET_DENSITY_PCT"] == 40
+
+
+def test_systemverilog_is_read_by_slang():
+    assert config()["USE_SLANG"] is True

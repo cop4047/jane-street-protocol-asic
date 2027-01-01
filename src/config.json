@@ -29,7 +29,7 @@
   "GRT_LAYER_ADJUSTMENTS": [0, 0.7, 0.3, 0.1, 0],
 
   "//": "======== 60 MHz in the slow corner, 1.08 V and 125 C ========",
-  "//": "kOhm and pF per um, fitted to the extracted wires of a routed layout of this chip (scripts/wire_rc.py).  The PDK has no values, and with those of its LEF, 0.09 fF per um",
+  "//": "kOhm and pF per um, fitted to the extracted wires of a routed layout of this chip (scripts/wire_rc.py).  Metal1 has the values of the LEF: no signal is routed there.  The PDK has no others, and with 0.09 fF per um",
   "//": "and not 0.17, all steps before the extraction believed that there was time left: 0 violations before the detailed router, -4.7 ns behind it.",
   "LAYERS_RC": {
     "*": {

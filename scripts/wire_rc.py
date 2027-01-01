@@ -4,7 +4,7 @@
     openroad -exit -python scripts/wire_rc.py lengths ROUTED.odb LENGTHS.json      # length and vias of every net
     python3 scripts/wire_rc.py fit LENGTHS.json EXTRACTED.spef
 
-Least squares over all signal nets with more than 5 um of wire: C = sum of length x cap of the layer, R = sum of length x res of the layer + vias x res of a via.
+Least squares over all signal nets with more than 5 um of wire, all of it on these layers (the capacitance of the vias is in that of the wires): C = sum of length x cap of the layer, R = sum of length x res of the layer + vias x res of a via.
 """
 import json
 import re
@@ -44,6 +44,7 @@ def spef(path):
     names, nets, net, part = {}, {}, None, None
     with open(path) as f:
         for line in f:
+            assert not line.startswith(("*C_UNIT", "*R_UNIT")) or line.split()[1:] in (["1", "PF"], ["1", "OHM"]), line
             if line.startswith("*D_NET"):
                 _, net, cap = line.split()
                 net = names[net]
@@ -72,7 +73,7 @@ def least_squares(rows, values):
 def fit(path, extracted):
     with open(path) as f:
         nets = json.load(f)
-    used = [(nets[n], c, r) for n, (c, r) in spef(extracted).items() if n in nets and sum(nets[n][0].values()) > 5]
+    used = [(nets[n], c, r) for n, (c, r) in spef(extracted).items() if n in nets and sum(nets[n][0].values()) > 5 and set(nets[n][0]) <= set(LAYERS)]
     um = [[w.get(layer, 0) for layer in LAYERS] for (w, _), _, _ in used]
     cap = least_squares(um, [c for _, c, _ in used])
     res = least_squares([row + [v] for row, ((_, v), _, _) in zip(um, used)], [r for _, _, r in used])

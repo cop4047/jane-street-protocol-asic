@@ -230,11 +230,11 @@ The record of the reviews with their mistakes, those of the AI tools included, i
 | Found | By |
 |---|---|
 | A write enable that also fires in reset would have passed every test, and a reset would have cost a program. `test_programs_survive_a_reset` fails with it now | the reviewer, asked for changes that would pass |
-| The delay setting `A_DLY` of the macros could be 0. The behavioural model does not care, the silicon would. A test and a property ask for 1 now | generated changes of `proto_imem.sv` |
+| The delay setting `A_DLY` of the macros could be 0. IHP's model prints an error and calls `$stop`, which a simulation without a terminal survives, so all tests passed. A test and a property ask for 1 now | generated changes of `proto_imem.sv` |
 | One of the known faults for the proofs quoted a line that no longer existed, so it had stopped to break anything | a check that every fault still finds its place |
-| 33 power stripes "shorted" by the macros: 16 bars of Metal4 in their abstract view (LEF) have no metal behind them in the GDS. `scripts/sram_lef.py` takes these out, and the check stays on | the power grid check after routing |
+| 33 power stripes "shorted" by the macros: 16 bars of Metal4 in their abstract view (LEF) have no Metal4 behind them in the GDS. `scripts/sram_lef.py` checks that and takes them out, and the check of the grid stays on. In the finished layout only the power stripes cross these places | the power grid check after routing |
 | Cells packed too closely, and vertical wires all on Metal2 | place and route |
-| 4.7 ns too slow at 125 °C and 1.08 V, though every step before the detailed router had said that there was time left: the PDK has no wire values for these steps, and the defaults are half of the real ones | extraction, compared with the estimate net by net (`scripts/wire_rc.py`) |
+| 4.7 ns too slow at 125 °C and 1.08 V, though every step before the detailed router had said that there was time left: the PDK has no wire values for these steps, and the defaults are half of the real ones | extraction, and a fit of its wires (`scripts/wire_rc.py`) |
 | A setting of the clock tree that did nothing, with a comment that praised it | reading the critical path in the report, not the comment |
 
 No simulation could have shown the last four rows.

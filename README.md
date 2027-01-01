@@ -135,16 +135,18 @@ wires]
 
 ### Layout
 
-LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/workflows/gds.yaml` runs in GitHub Actions with Tiny Tapeout's action:
+LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/workflows/gds.yaml` runs in GitHub Actions with Tiny Tapeout's action. The numbers are those of a run on a PC; the one in GitHub Actions has passed the same checks:
 
 | | Result |
 |---|---:|
 | Rule errors of the detailed router, antenna errors | 0, 0 |
+| Tiny Tapeout's precheck, with the rule deck of the foundry in KLayout | passed, 0 errors |
 | LVS (Netgen), illegal overlaps (Magic), power grid | 0 errors, 0, all shapes connected |
 | Setup slack at 60 MHz with extracted wires: slow corner (1.08 V, 125 °C), typical, fast | 0.61 ns, 6.70 ns, 10.14 ns |
 | Hold slack in the same corners | 0.48 ns, 0.22 ns, 0.05 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.498 mm², 41 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
+| Time in GitHub Actions ([run of `aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491)) | 43 min to the GDS, 10 min for the precheck |
 | Pins with slower edges than their timing tables go, all at the SRAMs in the slow corner | 18, see [VERIFICATION](docs/VERIFICATION.md#what-is-not-covered) |
 
 What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF

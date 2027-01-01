@@ -186,6 +186,7 @@ module race_props (
     `IF_THEN(a_asks, auto && live && nobody && win == 2'b00 && !learning && (valid & ~now) == 8'd0 && void_ == 2'b00, ln_arm)
     `ALWAYS(a_installs, install == (learning && live && ln_done && ln_ok && nobody && win == 2'b00 && !drain[1]))
     `IF_NEXT(a_learning, live, !on || learning == ($past(ln_arm) || ($past(learning) && $past(nobody) && $past(win == 2'b00) && !$past(install) && !$past(ln_done && !ln_ok))))
+    `IF_THEN(a_learns_alone, learning, nobody)                       // it is not asked while somebody leads, and a winner ends the question: `!locked` in `install` and `learning` is there twice
     `IF_NEXT(a_flip, live, !on || flip == ($past(flip) ^ $past(install)))      // "the data of every second verdict are inverted"
     `IF_THEN(a_flip_first, !on, !flip && !learning && done == 2'b00)
     // a lap, which makes a_asked inductive: every slot from `first` up to the one before this has been tried

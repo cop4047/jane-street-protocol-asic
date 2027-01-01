@@ -14,7 +14,7 @@ and the RTL on purpose.
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | `build/netlist.v` with IHP's cell models, unit delays: the synthesised netlist, or the routed one. In GitHub Actions the job `netlist` runs it on the netlist that was made there | the tests of `make top`, and four runs of the random SPI traffic |
 | `make timing LAYOUT=dir` | the netlist of a finished layout with the delays of its wires and cells, in three corners | the same tests; and each setup, hold and recovery time and pulse width, at every flip-flop and SRAM |
-| `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power and `scripts/ir_drop.tcl` the voltage drop |
+| `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power and `scripts/ir_drop.tcl` the voltage drop. With `KEEP=1` the edges themselves stay, for `scripts/peak_drop.py` |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
@@ -209,27 +209,31 @@ without a terminal survives. The same had been found in the RTL before, and was 
 
 ### Power
 
-The 14.7 mW that README.md gave until now were the number that LibreLane prints. It had been said there that no activity was recorded for it, but not what that means: OpenSTA assumes that each input changes every ten clocks, and concludes that
-behind them hardly anything moves. Without any edge but those of the clock it is 13.7 mW, so that estimate was a chip that has little to do. Now the edges come from the simulation with the delays of the layout, from the clock in which both threads run to the end of the test:
+The 14.7 mW that README.md gave first were the number that LibreLane prints. OpenSTA assumes for it that each input changes every ten clocks, and concludes that behind them hardly anything moves. Here the edges come from the simulation with the delays of the layout, from the clock in which both threads run to the end of the test:
 
 | mW, typical corner, 60 MHz | Clocks | Flip-flops | Logic | Clock tree | Program stores | Sum |
 |---|---:|---:|---:|---:|---:|---:|
-| Only the clock, no thread runs | – | 7.99 | 0.00 | 4.44 | 1.28 | 13.71 |
-| UART | 1,594 | 8.43 | 0.13 | 4.44 | 2.65 | 15.65 |
-| USB | 4,438 | 8.46 | 0.14 | 4.44 | 2.65 | 15.68 |
-| JTAG | 1,498 | 8.45 | 0.20 | 4.44 | 2.65 | 15.74 |
-| I2C | 4,534 | 8.45 | 0.21 | 4.44 | 2.65 | 15.74 |
-| SPI, the four modes | 1,590 each | 8.47 | 0.21 to 0.25 | 4.44 | 2.65 | 15.76 to 15.80 |
-| CAN | 4,686 | 8.48 | 0.29 | 4.44 | 2.65 | 15.85 |
-| Race | 11,407 | 8.53 | 0.49 | 4.44 | 2.65 | 16.10 |
-| PS/2, and a halted thread | 4,398 | 8.45 | 0.85 | 4.44 | 2.66 | 16.39 |
-| Bridge | 6,924 | 8.58 | 0.92 | 4.44 | 2.65 | 16.59 |
-| Relay | 6,146 | 8.48 | 1.06 | 4.44 | 2.65 | 16.63 |
-| Ethernet | 2,587 | 8.52 | 1.41 | 4.44 | 2.65 | 17.01 |
+| Only the clock, no thread runs | – | 3.49 | 0.00 | 4.44 | 2.65 | 10.57 |
+| UART | 1,594 | 3.46 | 0.14 | 4.44 | 2.65 | 10.69 |
+| USB | 4,438 | 3.49 | 0.16 | 4.44 | 2.65 | 10.73 |
+| JTAG | 1,498 | 3.48 | 0.25 | 4.44 | 2.65 | 10.81 |
+| I2C | 4,534 | 3.48 | 0.28 | 4.44 | 2.65 | 10.85 |
+| SPI, the four modes | 1,590 each | 3.50 | 0.26 to 0.33 | 4.44 | 2.65 | 10.84 to 10.90 |
+| CAN | 4,686 | 3.50 | 0.36 | 4.44 | 2.65 | 10.95 |
+| Race | 11,407 | 3.56 | 0.66 | 4.44 | 2.65 | 11.31 |
+| PS/2, and a halted thread | 4,398 | 3.48 | 1.18 | 4.44 | 2.66 | 11.75 |
+| Bridge | 6,924 | 3.61 | 1.26 | 4.44 | 2.65 | 11.96 |
+| Relay | 6,146 | 3.51 | 1.61 | 4.44 | 2.65 | 12.20 |
+| Ethernet | 2,587 | 3.54 | 1.73 | 4.44 | 2.65 | 12.36 |
 
-* **More than four fifths are the clock**, whatever the chip does: the clock tree, and what 2,622 flip-flops and four SRAMs take for each edge of it. No clock is ever switched off. The library has cells for that, and this chip does not use them.
-* **The first try was wrong, and looked right.** `read_vcd` of OpenSTA took the recording without a complaint and gave 14.56 mW. It had found 43 of the nets, the ports. `scripts/power.tcl` therefore stops if a single net of the layout is not in the record. For one net the result
-  was calculated by hand: half of 0.037 pF, times 1.2 V squared, times 790,000 edges per second, are 21 nW, as in the report.
+* **More than four fifths are the clock**, whatever the chip does: the clock tree, and what 2,622 flip-flops and four SRAMs take for each edge of it. No clock is ever switched off. The library has cells for that, and this chip does not use them. The SRAMs are read in every clock, also while no thread runs.
+* **Until 1 January 2027 this table said 13.7 to 17.0 mW, and it was wrong.** OpenSTA had been given the right edges, and two things in its sums were not right for this chip:
+  * *The flip-flops were counted about twice, 5 mW too much.* The library gives the energy of a clock edge at a flip-flop for each state of D, Q and RESET_B, and once more without a state, for states that are not in the list. All are, but OpenSTA adds the one without a state always: 0.051 pJ
+    for each clock, where the library has 0.021 for a flip-flop that stays at 0. `read_states` in `scripts/record.tcl` now gives it the condition that it has by the rules of the format, none of the others. Without OpenSTA, from the tables of the library and the recorded levels of D and Q, the clock pins of all flip-flops come to 3.49 mW with the edges of Ethernet.
+  * *What lies behind the program stores was left out, up to 0.6 mW.* OpenSTA follows activities from the inputs and the flip-flops on, but not from the outputs of an SRAM. For 1,084 cells that change during Ethernet it reported no edge, although it had been told of them. Their power is calculated from the energy of one edge now and added.
+  * The row without a thread had a fault of its own: with nothing known about their enable pins, the SRAMs got half of their power. It has the levels recorded during Ethernet now, and no edge but those of the clock.
+* **The first try had been wrong, too, and looked right.** `read_vcd` of OpenSTA took the recording without a complaint. It had found 43 of the nets, the ports. `scripts/power.tcl` therefore stops if a single net of the layout is not in the record. For one net the result
+  was calculated by hand: half of 0.037 pF, times 1.2 V squared, times 790,000 edges per second, are 21 nW, as in the report. That check was right and not enough: it was about a wire, and the faults were in the flip-flops and in what had been left out.
 * Not in these numbers: the pads, what the pins drive, and other corners. The tests are short, and made to find errors, not to be typical traffic. Registers that a program never writes stand still, as on a chip.
 
 ### Voltage drop
@@ -239,23 +243,42 @@ holds each stripe at its full voltage from end to end. What is left is the resis
 
 `scripts/ir_drop.tcl` lets the current in at one end of each stripe only. Where the chip around the tile really connects them was not looked up, and no place is worse for a whole stripe than one of its ends. The currents are those of the power table above, from the same records:
 
-| mV, typical corner, 60 MHz | Current enters | VPWR, worst cell | VGND, worst cell | Both, at most | Both at an SRAM, at most |
+| mV, average, typical corner, 60 MHz | Current enters | VPWR, worst cell | VGND, worst cell | Both, at most | Both at an SRAM, at most |
 |---|---|---:|---:|---:|---:|
-| Only the clock | everywhere | 0.19 | 0.22 | 0.41 | 0.00 |
-| Only the clock | at the bottom | 3.63 | 3.58 | 7.21 | 0.51 |
-| Only the clock | at the top | 3.67 | 3.94 | 7.61 | 5.78 |
-| Relay | at the bottom | 3.97 | 3.93 | 7.90 | 0.62 |
-| Relay | at the top | 4.42 | 4.73 | 9.15 | 7.52 |
-| Ethernet, the most power | everywhere | 0.20 | 0.23 | 0.43 | 0.00 |
-| Ethernet, the most power | at the bottom | 3.95 | 4.14 | 8.09 | 0.66 |
-| Ethernet, the most power | at the top | 4.58 | 4.89 | 9.47 | 7.74 |
+| Only the clock | everywhere | 0.15 | 0.13 | 0.28 | 0.00 |
+| Only the clock | at the bottom | 2.34 | 2.31 | 4.65 | 0.39 |
+| Only the clock | at the top | 2.79 | 2.99 | 5.78 | 5.15 |
+| Relay | at the bottom | 2.60 | 2.65 | 5.25 | 0.46 |
+| Relay | at the top | 3.20 | 3.42 | 6.62 | 5.88 |
+| Ethernet, the most power | everywhere | 0.15 | 0.15 | 0.30 | 0.00 |
+| Ethernet, the most power | at the bottom | 2.84 | 2.92 | 5.76 | 0.48 |
+| Ethernet, the most power | at the top | 3.31 | 3.54 | 6.85 | 6.01 |
 
-* **At most 9.5 mV of 1.2 V, 0.8 %.** The two worst cells are not the same one, so the sum is an upper limit. The static analysis of the slow corner calculates with 1.08 V, 120 mV less than the nominal voltage. The tile takes less than a tenth of that; the rest is for the chip around it, the package and the board.
-* **The busiest piece of a stripe carries 0.34 mA**, and the LEF of the PDK allows 4.2 mA for its 2.1 µm. For a rail it is 0.06 mA of 0.44.
-* **The busiest way down from a stripe to a rail carries 0.017 mA**, the most of Ethernet, relay and bridge with the supply at either end. Such ways lead from Metal4 through Metal3 and Metal2 to Metal1 at 5,057 places for VPWR and 4,938 for VGND, each with five cuts in every layer of vias.
+* **On average at most 6.9 mV of 1.2 V, 0.6 %.** The two worst cells are not the same one, so the sum is an upper limit. This table said up to 9.5 mV until the [power](#power) was corrected.
+* **The busiest piece of a stripe carries 0.25 mA**, and the LEF of the PDK allows 4.2 mA for its 2.1 µm. For a rail it is 0.03 mA of 0.44.
+* **The busiest way down from a stripe to a rail carries 0.014 mA**, the most of Ethernet and relay with the supply at either end. Such ways lead from Metal4 through Metal3 and Metal2 to Metal1 at 5,057 places for VPWR and 4,938 for VGND, each with five cuts in every layer of vias.
   One cut may carry 0.4 mA for 11 years at 105 °C, says the process specification of the PDK (SG13CMOS5L, revision 0.2, section 3.5), so one of the five would be enough. The LEF has the same 0.4, but without a unit. The contacts in the cells and the vias in the SRAMs are not in this.
-* **By hand:** 13.71 mW at 1.2 V are 11.4 mA, 0.194 mA for each stripe of VPWR. A stripe is 704 µm long and 2.1 or 2.81 µm wide, with 0.103 Ω per square that is 28.4 Ω on average. If the current is taken evenly along it, the mean loss is a third of the product, 1.83 mV. The analysis has 1.89 mV from the bottom and 1.81 mV from the top.
-* These are averages over many clocks. Behind a clock edge the current is higher for a moment, and the drop with it; that peak was not calculated. Nor were the wires inside the SRAMs, the switches and wires of the chip around the tile, or the other corners.
+* **By hand:** 10.57 mW at 1.2 V are 8.8 mA, 0.149 mA for each stripe of VPWR. A stripe is 704 µm long and 2.1 or 2.81 µm wide, with 0.103 Ω per square that is 28.4 Ω on average. If the current is taken evenly along it, the mean loss is a third of the product, 1.41 mV. The analysis has 1.23 mV from the bottom and 1.47 mV from the top.
+
+**Right behind a clock edge it is fifteen times as much.** Nearly all of the current is the clock's, and the buffers at the end of its tree and the 2,622 flip-flops take their charge almost at once: 0.6 A for some 50 ps, about 0.9 ns behind the edge at the pin, where the average is 10 mA. What holds the voltage up then are the 53,155 decap cells
+that the layout tools put into the gaps. `scripts/peak_drop.py` calculates both nets together through one clock, with every resistance of the stripes, vias and rails, these cells between the nets, and the charge that each cell takes at each edge of the recorded simulation. The clock is the one of Ethernet in which the logic has its highest peak:
+
+| mV, VPWR and VGND together at the worst cell | Current enters | Highest |
+|---|---|---:|
+| 10 fF per µm² of gate in the decap cells, all charge of the clock nets at the rising edge | at the top | 103 |
+| the same | at the bottom | 88 |
+| the same | at both ends | 67 |
+| 12.1 fF, which is the thickest oxide of the process specification | at the top | 94 |
+| half of the charge of the clock nets at the falling edge | at the top | 73 |
+| both of these | at both ends | 43 |
+| no decap cells at all | at the top | 516 |
+
+* **So for a moment the tile can take most of the 120 mV** by which the 1.08 V of the slow corner are below the nominal voltage. Until 1 January 2027 it said here that it takes less than a tenth, from the average alone.
+* It is short, and the same in each clock: in the relay, in the clock in which its logic has the highest peak, it is within 0.1 mV of the one of Ethernet. The worst cells are buffers of the clock tree while they switch. The mean of all cells comes to 33 mV at most, 1.1 ns behind the peak the worst cell is at 25 mV, the falling edge of the clock makes a second peak of half the height, and over the whole clock the mean of the cells is 4.2 mV. A long path waits through all of the clock, so for setup the mean counts, and that is small.
+  For hold it is the difference between two neighbours in the clock tree during these picoseconds. What it does to the 0.07 ns of slack there was not calculated. There are 0.25 ns for the uncertainty of the clock on top of that slack.
+* **The decap cells are needed.** LibreLane puts them in by itself. Nothing in this flow checks how much they help, and it does not report this peak.
+* **Is the solver right?** With the average currents it has to give the voltages of OpenROAD at every supply pin, to 0.02 mV, or it stops. The charge of the clock tree, counted edge by edge, is 4.259 mW, where OpenSTA has 4.261 for the same cells. With steps of 5 ps instead of 10 the peak is 102 mV and not 103.
+* Left out: the capacitance of cells that stand still, of the wells and in the SRAMs, which would make it less, and everything outside the tile, which would make it more. The ends of the stripes are held at their voltage. Typical corner only, and nothing of this has been measured.
 
 ## Changed RTL
 
@@ -363,7 +386,7 @@ The checks for setup and hold stop the run if one of the three corners fails, no
 * **In the fast corner the cells are at -40 °C and the SRAMs at -55 °C.** The PDK has no other library of the macro for 1.32 V. For setup that is as good as equal, with 10 ns left. For hold it is a little too kind: the SRAM wants its inputs held for
   longer the slower it is. The smallest hold slack at an SRAM is 0.13 ns in this corner. With the library of the macro for 25 °C and 1.20 V beside the same fast cells it would be -0.05 ns, 0.18 ns less at most, and that is too strict. The truth lies in between: if the whole
   difference came from the temperature, and evenly, these 15 degrees would cost 0.03 ns, and the smallest slack of the chip would stay the 0.07 ns between two flip-flops. That is an estimate. All these numbers are on top of 0.25 ns for the uncertainty of the clock.
-* **The peak of the voltage drop** behind a clock edge is not known, only the [average](#voltage-drop).
+* **What the peak of the voltage drop does to hold.** Behind each clock edge the supply of the tile sinks by up to 0.1 V for a moment ([above](#voltage-drop)). The timing analysis has one voltage for all cells, and how much two neighbours in the clock tree differ then was not calculated.
 * **14 outputs drive more inputs than the cell library recommends**, 9 to 12 instead of 8. LibreLane reports it and goes on. It is a rule of thumb for what these outputs have to charge, and that is checked by itself: no output has too much
   capacitance, and no edge is too slow. The delay of these nets is in the timing analysis.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.

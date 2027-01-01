@@ -4,6 +4,7 @@ Tiny Tapeout reads info.yaml, LibreLane src/config.json, the simulator tb/Makefi
 """
 import importlib.util
 import json
+import math
 import os
 import re
 import struct
@@ -249,8 +250,11 @@ def test_the_voltage_drop_in_the_readme_is_that_of_the_table():
     for name, feed, power, ground, both, sram in rows:
         assert abs(float(power) + float(ground) - float(both)) < 0.001 and float(sram) < float(both), (name, feed)
         assert (float(both) < 0.5) == (feed == "everywhere"), (name, feed)          # what LibreLane assumes hides the stripes
-    worst = f"{max(float(row[4]) for row in rows):.1f} mV of 1.2 V"
-    assert f"**At most {worst}, " in text and f"| at most {worst} |" in read("README.md")
+    worst = f"{math.ceil(max(float(row[4]) for row in rows) * 10) / 10} mV of 1.2 V"
+    assert f"**On average at most {worst}, " in text and f"| at most {worst} |" in read("README.md")
+    peaks = [int(mv) for mv in re.findall(r"^\| [^|]+ \| at (?:the top|the bottom|both ends) \| (\d+) \|$", text, re.M)]
+    assert len(peaks) == 7 and f"| {peaks[0]} mV for some 50 ps |" in read("README.md")         # the first is the one without kind assumptions
+    assert max(peaks) == peaks[-1] and min(peaks) == peaks[5]                                    # no decap cells; everything in favour of the chip
 
 
 def test_the_workflows_name_the_process_of_the_chip():

@@ -147,11 +147,12 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Hold slack in the same corners, on top of 0.25 ns for the uncertainty of the clock ([the SRAMs in the fast corner](docs/VERIFICATION.md#what-is-not-covered)) | 0.54 ns, 0.23 ns, 0.07 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.507 mm², 42 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions, twenty-one runs in a row from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) on, all passed, the last fifteen with the margins of today: [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599), [`6b90e53`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53100188333), [`166978d`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53102770645), [`d3fcc12`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53105770684), [`fd016e4`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53118335121), [`39345ad`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53149866713), [`7c7f35b`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53155924183), [`94e7d61`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53159721792), [`f20088e`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53163350346), [`e8a367d`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53173006698), [`3f65c88`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53175523162), [`055e8d0`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53185517720), [`cf528f2`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53189837378), [`dab06c3`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53194660963), [`8cfda43`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53199069485) | 27 to 44 min to the GDS, 6 to 10 min for the precheck, 3 to 5 min for the tests on the netlist |
+| Time in GitHub Actions; [every run](https://github.com/cop4047/jane-street-protocol-asic/actions/workflows/gds.yaml) from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) to [`9363456`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53204565982) has passed, 22 in a row, the last 16, from [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599) on, with the margins of today | 27 to 44 min to the GDS, 6 to 10 min for the precheck, 3 to 5 min for the tests on the netlist |
 | Pins with slower edges than their timing tables go, in all corners | 0; the slowest at an SRAM has 0.35 ns of 0.60 |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
-| Power in the typical corner while both threads run, with every edge of a simulation counted ([each program](docs/VERIFICATION.md#power)) | 15.7 to 17.0 mW, 13.7 of them for the clock alone |
-| Average voltage drop in the power stripes and rails, if each stripe got its current at one end only ([how](docs/VERIFICATION.md#voltage-drop)) | at most 9.5 mV of 1.2 V |
+| Power in the typical corner while both threads run, with every edge of a simulation counted ([each program](docs/VERIFICATION.md#power)) | 10.7 to 12.4 mW, 10.6 of them for the clock alone |
+| Average voltage drop in the power stripes and rails, if each stripe got its current at one end only ([how](docs/VERIFICATION.md#voltage-drop)) | at most 6.9 mV of 1.2 V |
+| The same right behind a clock edge, with the decap cells of the layout | 103 mV for some 50 ps |
 
 `python3 scripts/layout_report.py runs/wokwi/final/metrics.json` compares this table with a run. In GitHub Actions the job `netlist` does that for the layout made there, compares the places of the cells and the wires with `scripts/layout_hash.py`, and runs the tests of `make gates` on its netlist; the three results are annotations of the run. A second workflow, `.github/workflows/docs.yaml`, checks `info.yaml` and `docs/info.md` and builds the page of the datasheet from them.
 
@@ -221,7 +222,7 @@ scripts/fetch_cells.sh                                    # IHP's cell library, 
 python3 scripts/area_report.py
 cd tb && make -j16 gates
 make -j16 timing LAYOUT=.../runs/wokwi/final              # with the delays of a finished layout, and the OSS CAD Suite
-make -j14 record LAYOUT=.../runs/wokwi/final              # the edges of every net, for the power and the voltage drop: scripts/power.tcl, scripts/ir_drop.tcl
+make -j14 record LAYOUT=.../runs/wokwi/final              # the edges of every net, for the power and the voltage drop: scripts/power.tcl, scripts/ir_drop.tcl, scripts/peak_drop.py
 ```
 
 | Directory | Content |

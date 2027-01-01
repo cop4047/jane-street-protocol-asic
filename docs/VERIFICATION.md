@@ -12,8 +12,9 @@ and the RTL on purpose.
 | `make protocols` | the programs of `examples/` on `proto_core`, 169 scenarios | the same, and the devices of `board.py`, which decode the wires and check their timing |
 | `make random` | random boards on `proto_core`; random SPI traffic on the pins of the chip | the same; `HostModel` in `test_random.py`, for every byte that comes back |
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
-| `make gates` | the synthesised netlist with IHP's cell models, unit delays | the tests of `make top`, and four runs of the random SPI traffic |
+| `make gates` | `build/netlist.v` with IHP's cell models, unit delays: the synthesised netlist, or the routed one. In GitHub Actions the job `netlist` runs it on the netlist that was made there | the tests of `make top`, and four runs of the random SPI traffic |
 | `make timing LAYOUT=dir` | the netlist of a finished layout with the delays of its wires and cells, in three corners | the same tests; and each setup, hold and recovery time and pulse width, at every flip-flop and SRAM |
+| `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, also for the side that sends, a host that stops and starts again at bad moments, rules that are replaced while a program reads them, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
@@ -205,6 +206,37 @@ Static timing analysis sees every path, and a simulation only those that a test 
 
 Its limits: the middle one of the three numbers that the SDF file has for each delay, without the derate of the static analysis; the wires to the output pins, at most 0.04 ns, are left out; a pulse that is shorter than the delay of a wire or cell disappears in it. Where the library allows a signal to come after the clock edge, or a reset to
 end before it, Icarus counts 0, which is stricter. The layout is the one on which the numbers in README.md are based, not one from GitHub Actions.
+
+**The netlist of GitHub Actions** is the one that would be submitted, and until 1 January 2027 none of these tests had seen it. Now the job `netlist` in `.github/workflows/gds.yaml` takes it out of the artifact `tt_submission`, runs the tests of `make gates` on it, without the delays of the layout, and compares its slacks, area and
+wires with README.md. A failed test, or a failed check in the metrics, fails the run. Another number in the table is only reported, because another machine can place the cells a little differently. The annotation also gives the SHA-256 of the netlist, which says whether two layouts have the same one.
+
+Would that job notice a wrong netlist? Three were tried on a PC, each with one cell of the routed netlist changed. An XNOR in the place of an XOR failed all of the six tests that were run on it, an SRAM that is never written five of six. **An SRAM with the delay setting `A_DLY` at 0 passed all six.** IHP's model prints an error and calls `$stop`, which a simulation
+without a terminal survives. The same had been found in the RTL before, and was repaired only there. `tb/run.py` makes the model end the simulation now, and the netlist fails.
+
+### Power
+
+The 14.7 mW that README.md gave until now were the number that LibreLane prints. It had been said there that no activity was recorded for it, but not what that means: OpenSTA assumes that each input changes every ten clocks, and concludes that
+behind them hardly anything moves. Without any edge but those of the clock it is 13.7 mW, so that estimate was a chip that has little to do. Now the edges come from the simulation with the delays of the layout, from the clock in which both threads run to the end of the test:
+
+| mW, typical corner, 60 MHz | Clocks | Flip-flops | Logic | Clock tree | Program stores | Sum |
+|---|---:|---:|---:|---:|---:|---:|
+| Only the clock, no thread runs | – | 7.99 | 0.00 | 4.44 | 1.28 | 13.71 |
+| UART | 1,594 | 8.43 | 0.13 | 4.44 | 2.65 | 15.65 |
+| USB | 4,438 | 8.46 | 0.14 | 4.44 | 2.65 | 15.68 |
+| JTAG | 1,498 | 8.45 | 0.20 | 4.44 | 2.65 | 15.74 |
+| I2C | 4,534 | 8.45 | 0.21 | 4.44 | 2.65 | 15.74 |
+| SPI, the four modes | 1,590 each | 8.47 | 0.21 to 0.25 | 4.44 | 2.65 | 15.76 to 15.80 |
+| CAN | 4,686 | 8.48 | 0.29 | 4.44 | 2.65 | 15.85 |
+| Race | 11,407 | 8.53 | 0.49 | 4.44 | 2.65 | 16.10 |
+| PS/2, and a halted thread | 4,398 | 8.45 | 0.85 | 4.44 | 2.66 | 16.39 |
+| Bridge | 6,924 | 8.58 | 0.92 | 4.44 | 2.65 | 16.59 |
+| Relay | 6,146 | 8.48 | 1.06 | 4.44 | 2.65 | 16.63 |
+| Ethernet | 2,587 | 8.52 | 1.41 | 4.44 | 2.65 | 17.01 |
+
+* **More than four fifths are the clock**, whatever the chip does: the clock tree, and what 2,622 flip-flops and four SRAMs take for each edge of it. No clock is ever switched off. The library has cells for that, and this chip does not use them.
+* **The first try was wrong, and looked right.** `read_vcd` of OpenSTA took the recording without a complaint and gave 14.56 mW. It had found 43 of the nets, the ports. `scripts/power.tcl` therefore stops if a single net of the layout is not in the record. For one net the result
+  was calculated by hand: half of 0.037 pF, times 1.2 V squared, times 790,000 edges per second, are 21 nW, as in the report.
+* Not in these numbers: the pads, what the pins drive, and other corners. The tests are short, and made to find errors, not to be typical traffic. Registers that a program never writes stand still, as on a chip.
 
 ## Changed RTL
 

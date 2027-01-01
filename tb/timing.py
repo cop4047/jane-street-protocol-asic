@@ -192,7 +192,8 @@ def tools(work):
     bin_, libs = os.path.join(work, "bin"), os.path.join(work, "lib")
     os.mkdir(bin_), os.mkdir(libs)
     os.symlink(os.path.join(lib, "libvvp.so.1"), os.path.join(libs, "libvvp.so.1"))
-    for name, text in ("iverilog", f'exec "{suite}/bin/iverilog" "$@"'), ("vvp", f'LD_LIBRARY_PATH="{libs}" exec stdbuf -oL "{vvp}" -M "{lib}/ivl" "$@"'):
+    record = " -vcd" if "RECORD" in os.environ else ""                   # the last word counts, and cocotb has said -none
+    for name, text in ("iverilog", f'exec "{suite}/bin/iverilog" "$@"'), ("vvp", f'LD_LIBRARY_PATH="{libs}" exec stdbuf -oL "{vvp}" -M "{lib}/ivl" "$@"{record}'):
         with open(os.path.join(bin_, name), "w") as f:
             f.write(f"#!/bin/sh\n{text}\n")
         os.chmod(os.path.join(bin_, name), stat.S_IRWXU)

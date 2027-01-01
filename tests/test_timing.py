@@ -6,6 +6,8 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tb"))
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import activity  # noqa: E402
 import timing  # noqa: E402
 
 SDF = r"""(DELAYFILE
@@ -144,3 +146,54 @@ def test_which_violations_are_allowed():
     assert timing.violations(line("_3_", 200, "$recrem recovery"), free) == ([], 1, 0, 0)
     with pytest.raises(AssertionError):                                                            # a line that cannot be read must not count as none
         timing.violations(line("_2_", 50).replace(", /x/chip.v:1553, scope", ", /x/ch  3.00ns INFO"), free)
+
+
+def test_the_edges_of_a_record_are_counted():
+    """scripts/activity.py, for the power of the layout: a record of 10 ns that begins at 100 ns."""
+    vcd = r"""$timescale
+	1ps
+$end
+$scope module chip $end
+$var wire 1 ! clk $end
+$var wire 1 { \u.q[3] $end
+$var wire 1 { also_q $end
+$var wire 4 # port [3:0] $end
+$var wire 1 % late7 $end
+$var wire 1 & never $end
+$var wire 1 ' unsure $end
+$upscope $end
+$enddefinitions $end
+#100000
+$dumpvars
+0!
+1{
+b1 #
+0%
+x&
+0'
+$end
+#102000
+1!
+1%
+x'
+#103000
+0{
+b1010 #
+0'
+#105000
+0!
+x'
+1'
+#109000
+1!
+bx #
+#110000
+$dumpoff
+x!
+x{
+"""
+    length, nets = activity.read(vcd.splitlines(keepends=True))
+    assert length == 10
+    assert nets == {"clk": [3, 0.4], "u.q[3]": [1, 0.3], "also_q": [1, 0.3],          # the same wire by two names
+                    "port[0]": [1, 0.3], "port[1]": [1, 0.7], "port[2]": [0, 0], "port[3]": [1, 0.7],      # "b1" is 0001; what becomes X has kept its level
+                    "never": [0, 0], "unsure": [1, 0.5]}                                 # 0, X, 0, X, 1: one edge

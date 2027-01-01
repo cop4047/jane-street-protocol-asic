@@ -129,6 +129,26 @@ module dict_props (
             end
             `IF_THEN(a_residue, crc && frame[11:10] == 2'(p), poly == P && width == 5'(W) && rest_ == (frame[8] ? left : 16'd0))
         end
+        // What a CRC of a rule is worth on the line.  Two frames that differ leave two registers, and because the step is linear (a_linear), their difference goes its own way: it takes a step for each bit, with the bits in which
+        // the frames differ.  A burst, wrong bits that are all within `width` bits in a row, makes a difference that is not 0 (a_burst), and right bits never make it 0 again, however many follow (a_stays).
+        // So no receiver that works by such a rule takes a frame with one wrong bit or one burst for a good one, for a message of ANY length.  The step from one bit to all of them is made here by
+        // hand, and that the threads take this step is in event_props.sv.  The polynomial is the one that the slot gives: a_poly.  Wrong bits that move the end of the frame are another matter.
+        logic [15:0] differs, burst_any;
+        any_value #(.WIDTH(16)) u_differs (.Y(differs));
+        any_value #(.WIDTH(16)) u_burst (.Y(burst_any));
+        wire  [15:0] burst = burst_any & ones, apart = differs & ones;
+        logic [15:0] gap_;
+        always_comb begin
+            gap_ = '0;
+            for (int i = 0; i < 16; i++)
+                if (5'(i) < width) gap_ = (gap_ >> 1) ^ ((gap_[0] ^ burst[i]) ? poly : 16'd0);
+        end
+        logic [15:0] one_, two_;
+        logic        one_bit, two_bit;
+        any_value #(.WIDTH(34)) u_two (.Y({one_, two_, one_bit, two_bit}));
+        `ALWAYS(a_linear, (((one_ ^ two_) >> 1) ^ ((one_[0] ^ two_[0] ^ one_bit ^ two_bit) ? poly : 16'd0)) == (((one_ >> 1) ^ ((one_[0] ^ one_bit) ? poly : 16'd0)) ^ ((two_ >> 1) ^ ((two_[0] ^ two_bit) ? poly : 16'd0))))
+        `IF_THEN(a_burst, burst != 16'd0, gap_ != 16'd0)
+        `IF_THEN(a_stays, apart != 16'd0, ((apart >> 1) ^ (apart[0] ? poly : 16'd0)) != 16'd0)
         `ALWAYS(a_width, ones == 16'((17'd1 << width) - 17'd1) && poly[width - 5'd1] && (poly & ~ones) == 16'd0)        // the highest power of the polynomial is where the CRC ends
         `IF_THEN(a_none, a[l] > 4'd13, q[l] == 16'd0)
     end

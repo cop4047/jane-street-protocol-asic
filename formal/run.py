@@ -50,8 +50,10 @@ PROOFS = {
     "stream": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),
     "stream_any": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=32, define="STREAM_ALONE"),      # the same proof; covers with any stimulus
     "receiver": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "receiver_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the same line, from its other end
+    "order": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "order_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the times of its frames
     "race": Proof("proto_race", ["proto_race.sv"], ["race_contract.sv", "race_props.sv"], cover=20, define="RACE_ALONE"),
     "bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
+    "taker": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "taker_props.sv"], cover=30, define="BRIDGE_ALONE", engine="smtbmc bitwuzla"),      # the same words, from the far end
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
     "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
@@ -413,6 +415,14 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a frame says one byte more than it has": ("receiver", "do_stream.sv", "4'd7:    data = {3'd0, left};", "4'd7:    data = {3'd0, left + 5'd1};"),
     "the crc of a frame leaves out the last byte of its payload": ("receiver", "do_stream.sv", "if (idx >= 4'd2) crc <=", "if (idx >= 4'd2 && !(idx == 4'd8 && left == 5'd1)) crc <="),
     "the highest bit of a byte goes first": ("receiver", "do_stream.sv", "sh   <= {data, 1'b0};", "sh   <= {data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], 1'b0};"),
+    # the order of the times, what thread 1 collects, and what a CRC is worth
+    "the last frame tells the time of an object": ("order", "do_stream.sv", "if (win[l] || trip[l] || (works[l]", "if (win[l] || (works[l]"),
+    "a slot that has won tells the time of its first object": ("order", "do_stream.sv", "if (win[l] || trip[l] || (works[l]", "if ((win[l] && !want[l]) || trip[l] || (works[l]"),
+    "a new leader goes in front of one that has lost": ("order", "do_stream.sv", "assign pick = drain[!leader] ? !leader : leader;", "assign pick = (lead[leader] && want[leader]) ? leader : drain[!leader] ? !leader : leader;"),
+    "the byte in front of the CRC is not the end": ("taker", "thread_bridge.sv", "if (whole) last[end_n[3:0]] <= 1'b1;", "if (whole) last[wp[3:0] - 4'd1] <= 1'b1;"),
+    "an old end mark stays in the bridge": ("taker", "thread_bridge.sv", "if (take)  last[wp[3:0]]    <= !on && wd[8];", "if (take && !on) last[wp[3:0]] <= wd[8];"),
+    "thread 1 gets the CRC": ("taker", "thread_bridge.sv", "if ((lead || win) && !drop) vp <= cp_n;", "if ((lead || win) && !drop) vp <= (on && good && whole) ? wp : cp_n;"),
+    "a CRC of 16 bits forgets its first wrong bit": ("dict", "rule_dict.sv", "{16'h8408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in", "{16'h0408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in"),
     "sck and mosi are exchanged": ("chip", CHIP + ".v", ".sck(in_lvl[5])", ".sck(in_lvl[6])", ".mosi(in_lvl[6])", ".mosi(in_lvl[5])"),
     "miso is on another pin": ("chip", CHIP + ".v", "{miso, uo[6:0]}", "{uo[6], miso, uo[5:0]}"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),

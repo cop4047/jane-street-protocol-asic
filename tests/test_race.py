@@ -1,20 +1,27 @@
 """Rules, race and data objects: toolchain/rules.py and toolchain/do_parser.py against values written out by hand, and the decisions of the race on the model.
 The protocols on the pins are in tb/board.py; test_examples.py runs those."""
+import inspect
 import io
 import json
 import os
+import random
 import sys
+import textwrap
 from fractions import Fraction
 
 import pytest
 
 import asm
 import do_parser
+import emu_model
 import isa
 import rules
 from do_parser import DataObject, Parser, crc8
 from emu_model import CrcHunter, Emu, Learner, Race, Rules
 from rules import Rule
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tb"))
+from board import race_hot, run_on_model, uart_decode  # noqa: E402
 
 GOOD, PROOF, BAD, ON, OFF, SLOT, AUTO = (1 << i for i in range(7))
 
@@ -487,6 +494,90 @@ def test_a_leader_whose_objects_find_no_space_keeps_the_lead():
         assert not lane.cut and not lane.idle
         b(edge=True, n=3)
         assert b.leader() == 1 and len(lane.valid) == 16
+
+
+def times_of(seed, clocks=100_000):
+    """Lanes that win, lose and wait for the line at any time, through several races, and what a host makes of the times: ([the frames of each race], in how many clocks the line was free while two lanes
+    waited for it with different times, microseconds since the reset).
+    The chip has run for nearly 65 ms before, so the 16 bits of TS overflow somewhere."""
+    rng = random.Random(f"times-{seed}")
+    race, learner, lines, waited = Race(Rules()), Learner(), [[]], 0
+    for slot, rule in {0: WEAK, 1: SURE, 2: SURE, 3: WEAK}.items():
+        race.rules.slots[slot] = rule.words()
+    race.cycles = 60 * 65536 - rng.randrange(clocks)
+    race.step((1, 1), False, [ON, None], [None, None], rng.randrange(1, 5), learner)
+    good = [1, 1]
+    for _ in range(clocks):
+        cmd, push = [None, None], [None, None]
+        for t in range(2):
+            if rng.random() < .003:
+                good[t] = rng.choice((0, .5, .95, 1))
+            if race.lane[t].drain or rng.random() < .8:        # a thread that waits for its last frame says nothing
+                continue
+            if (race.lane[t].new or race.lane[t].cut) and rng.random() < .6:
+                cmd[t] = GOOD if rng.random() < good[t] else BAD
+            else:
+                push[t] = rng.getrandbits(8)
+        if not race.on:
+            cmd, push = [ON, None], [None, None]
+            lines.append([])
+        elif rng.random() < .0001:
+            cmd[0] = OFF
+        race.step((1, 1), False, cmd, push, None, learner)
+        lines[-1].append(race.tx)
+        old, new = race.lane[1 - race.leader], race.lane[race.leader]
+        waited += bool(race.frame is None and old.drain and (new.drain or race.leads[race.leader]) and old.ts != new.ts)
+    parser = Parser()                          # the one of a host, which hears all races one after the other
+    frames = []
+    for line in lines:
+        data = uart_decode(line[line.index(1):], race.baud + 1)[0] if 0 in line and 1 in line else b""
+        frames.append(parser.feed(bytes(data)))
+    return [f for f in frames if f], waited, race.cycles // 60
+
+
+def goes_back(races, clocks=100_000):
+    """The first step back of the times, or None.  For the parser it is one of nearly 65 ms ahead, and the whole run is much shorter than that."""
+    frames = [f for r in races for f in r]
+    assert len(frames) > 50, "too little has happened"
+    return next((f"{b} behind {a}" for a, b in zip(frames, frames[1:]) if b.time - a.time > clocks // 60 + 1), None)
+
+
+def in_the_step(old, new):
+    """Race.step of the model with one line changed."""
+    source = textwrap.dedent(inspect.getsource(Race.step))
+    assert source.count(old) == 1, old
+    names = {}
+    exec(source.replace(old, new), vars(emu_model), names)
+    return names["step"]
+
+
+def test_the_times_never_go_back():
+    """toolchain/do_parser.py adds up the steps of TS, so one microsecond back is 65 ms ahead, for good.  For the RTL: formal/order_props.sv."""
+    results = [times_of(seed) for seed in range(4)]
+    assert sum(waited for _, waited, _ in results) > 3, "two lanes never waited for the line at the same time: one that has lost, and one that has won later"
+    assert any(a.ts > b.ts for races, *_ in results for r in races for a, b in zip(r, r[1:])), "no overflow"
+    assert [goes_back(races) for races, *_ in results] == [None] * 4
+
+
+TOO_OLD = ('self.head["left"], self.head["stamp"], self.head["flags"] = snapshot[fix]', 'old = self.head["stamp"]; self.head["left"], self.head["stamp"], self.head["flags"] = snapshot[fix]; '
+           'self.head["stamp"] = old - 1 & M16 if self.head["flags"] & 2 else self.head["stamp"]')
+
+
+@pytest.mark.parametrize("old, new", [
+    ("pick = other if self.lane[other].drain else self.leader", "pick = other if self.lane[other].drain and not (leads[self.leader] and self.lane[self.leader].want) else self.leader"),
+    TOO_OLD,
+    ("n.ts, n.miss = now, 0", "n.miss = 0")], ids=["a new leader goes first", "a last frame is a microsecond too old", "a slot that has won tells the time of its first object"])
+def test_a_time_that_goes_back_is_noticed(old, new, monkeypatch):
+    monkeypatch.setattr(Race, "step", in_the_step(old, new))
+    assert any(goes_back(times_of(seed)[0]) for seed in range(4))
+
+
+def test_every_race_is_asked_for_its_times(monkeypatch):
+    """The same look at the clock is in Race.check of tb/board.py, so every scenario with a race has it, also on the RTL."""
+    run_on_model(race_hot(0, 4000))
+    monkeypatch.setattr(Race, "step", in_the_step(*TOO_OLD))
+    with pytest.raises(AssertionError, match="the time goes back on uo6"):
+        run_on_model(race_hot(0, 4000))
 
 
 def test_an_empty_lane_does_not_hold_up_the_learner():

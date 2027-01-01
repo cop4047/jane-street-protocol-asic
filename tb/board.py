@@ -1679,6 +1679,8 @@ class Race(Scenario):
 
     def check(self, e):
         frames, leading = self.frames(), None
+        # A frame that is older than the one in front of it, by a microsecond, puts the clock of the parser 65 ms ahead: then it is later than the chip itself.  formal/order_props.sv
+        assert not frames or frames[-1].time <= e.race.now_long, f"the time goes back on uo6: {[f.ts for f in frames]}"
         reigns = []                            # what came out between a won and a lost lead
         for f in frames:
             if f.won:

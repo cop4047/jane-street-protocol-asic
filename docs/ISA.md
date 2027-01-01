@@ -438,6 +438,7 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
 | 7:6 | redundancy mode of the rules |
 
 * TS counts microseconds at 60 MHz, modulo 2^16: the time of the good report of the first object since the last frame; in a first or last frame, when the slot has won or lost (lost, if it is both).
+  From one frame to the next TS never goes back, also if they are of two lanes or of two races. So a host can add up the steps modulo 2^16, as `toolchain/do_parser.py` does, as long as less than 65 ms lie between two frames.
 * Each lane collects its bytes in a ring of 16 while it does not lead. What it received before it won is sent, up to 14 bytes. Bytes that a report has called bad are never sent.
 * An object may have 14 bytes, with its CRC. If there are 14 in the ring already, a new one pushes out the oldest. From the SLOT byte of a frame to its end nothing is pushed out: then there is room for 16, and what does not fit is lost, together with the rest of
   its object. Bit 3 tells of both.

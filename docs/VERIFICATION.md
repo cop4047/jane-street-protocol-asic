@@ -241,6 +241,10 @@ flags of a frame, the count of damaged frames, a frame with an impossible `LEN` 
 * The demo takes one frame apart, byte by byte, and calculates its CRC once more. These bytes have to be in what the chip has sent, not only in what the parser makes of it.
 * Of 131 changes of the parser 9 are left: the size of a read, how often the output is flushed, a default value, `frozen`, and a search that goes on two bytes behind an `AA 55` and not one, where no other `AA 55` can begin.
 
+**The clock of the host.** The parser turns the 16 bits of TS into a time that goes on, by adding up the steps. So one frame that is a single microsecond older than the one in front of it costs 65 ms, for good. Nobody had looked at that: the only check of the times, in `hostile_race`, allowed three microseconds. The RTL was right. Now `order` proves it, `test_the_times_never_go_back` plays
+lanes that win, lose and wait for the line at any time over several races and the overflow, every scenario with a race compares the clock of the parser with that of the chip, and so does the demo. The controls send a new leader in front of a lane that has lost, make a last frame one microsecond too old, and give a slot that has won the time of its first object.
+Two of these checks were blind at first. The soak stood still as soon as an object had found no room, because its lanes then had nothing left to report. And the control of the proof passed with the wrong order, because it let one lane win in the clock in which the other one lost: then both have the same time, and there is no wrong order.
+
 ## AI-assisted verification, and what is new in the architecture
 
 **Who did what.** A person set the goals, owns the result and has to defend it. An AI coding agent (Claude) wrote most of the RTL, the model, the tests and the proofs from task descriptions. A second model from another vendor (Gemini, through the `agy`

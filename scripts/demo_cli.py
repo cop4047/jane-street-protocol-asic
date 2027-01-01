@@ -223,7 +223,8 @@ def stream(seed, out, capture=None):
         talks.append(Talk(rng, rule, [[rng.getrandbits(rule.bits) for _ in range(size)] for _ in range(n)], t, jitter=.3, gap=(0, 0) if slot == SLOT_LEARNED else (4, 12)))
         t = talks[-1].end + 3000
     chip.attach(talks)
-    chip.step(int(t) + 20_000 - chip.c)
+    end = int(t) + 20_000
+    chip.step(end - chip.c)
     at = chip.uo6.index(1)
     data, _ = uart_decode(chip.uo6[at:], BAUD)
     if capture:
@@ -243,6 +244,12 @@ def stream(seed, out, capture=None):
         ok = False
     first = next((f for f in frames if f.payload), None)
     ok &= first is not None and anatomy(first, bytes(data), out)
+    # The parser adds up the steps of a clock of 16 bits.  A frame that is older than the one in front of it would put it 65 ms ahead, later than it is when the chip stops
+    steps = [b.time - a.time for a, b in zip(frames, frames[1:])]
+    right = bool(frames) and frames[-1].time <= end // 60
+    ok &= right
+    out(f"Their times never go back: from {frames[0].time} to {frames[-1].time} us, the longest step {max(steps, default=0)} us" + ("" if right else f"    WRONG, the chip has run for {end // 60} us") if frames else "no frame    WRONG",
+        kind="times", first=frames[0].time if frames else None, last=frames[-1].time if frames else None, longest=max(steps, default=0), ok=right)
     payload = sum(len(f.payload) for f in frames)
     out(f"{len(frames)} frames, {len(data)} bytes on the line, {payload} of them payload; {sum(f.lost for f in frames)} frames say that bytes were lost\n",
         kind="totals", frames=len(frames), bytes=len(data), payload=payload, lost=sum(f.lost for f in frames))

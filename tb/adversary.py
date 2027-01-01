@@ -923,6 +923,7 @@ class HostileRace(Race):
             us = f.ts + 65536 * math.floor((slot + slack - f.ts) / 65536)
             least = (out[-1] if out else 0) if f.won else before
             assert us >= least - slack, f"{f} is sent at {slot:.0f} us, and the one in front of it at {before:.0f}"
+            assert not out or us >= out[-1], f"{f} is older than the frame in front of it, {out[-1]} us"       # without any slack: the parser takes one microsecond back for 65 ms ahead
             out.append(us)
             before = slot
         return out

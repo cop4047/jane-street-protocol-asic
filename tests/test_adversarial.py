@@ -319,6 +319,20 @@ BROKEN = {
 }
 
 
+def test_a_microsecond_back_behind_a_storm_is_noticed(monkeypatch):
+    """The other limits for the times have a slack of three microseconds.  This one has none."""
+    step = emu_model.Race.step
+
+    def older(self, *a, **kw):
+        was, before = self.head["idx"], self.head["stamp"]
+        result = step(self, *a, **kw)
+        if was == 3 and self.head["idx"] == 4 and self.head["flags"] & 2:
+            self.head["stamp"] = before - 1 & 0xFFFF
+        return result
+    monkeypatch.setattr(emu_model.Race, "step", older)
+    assert "is older than the frame in front of it" in raced(0)
+
+
 @pytest.mark.parametrize("name", BROKEN)
 def test_a_broken_race_is_noticed(name):
     assert any(parallel(race_fails, [(name, seed) for seed in range(16)])), name

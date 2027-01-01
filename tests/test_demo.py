@@ -176,6 +176,17 @@ def test_a_byte_that_is_lost_or_wrong_is_an_error(slot, replay):
     assert code == 1 and wrong(said) == [slot]
 
 
+def test_a_time_that_goes_back_is_an_error(replay):
+    """By one microsecond, in one frame, with a CRC that fits.  Nothing else is wrong with it."""
+    def older(data):
+        frames = Parser().feed(data)
+        k = next(i for i, f in enumerate(frames) if i and f.payload)
+        frames[k] = DataObject(frames[k].do_id, frames[k].slot, frames[k].flags, frames[k - 1].ts - 1 & 0xFFFF, frames[k].payload)
+        return b"".join(f.to_bytes() for f in frames)
+    code, said = replay(older)
+    assert code == 1 and wrong(said) == ["times"]
+
+
 @pytest.mark.parametrize("change", (lambda w: [round(w[0] * 1.02), *w[1:]], lambda w: [w[0], w[1] ^ 0x100, *w[2:]]), ids=["rate", "DO_ID"])
 def test_a_wrong_slot_7_is_an_error(change, replay):
     code, said = replay(slot7=change)

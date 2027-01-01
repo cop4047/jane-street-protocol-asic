@@ -14,7 +14,7 @@ and the RTL on purpose.
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | `build/netlist.v` with IHP's cell models, unit delays: the synthesised netlist, or the routed one. In GitHub Actions the job `netlist` runs it on the netlist that was made there | the tests of `make top`, and four runs of the random SPI traffic |
 | `make timing LAYOUT=dir` | the netlist of a finished layout with the delays of its wires and cells, in three corners | the same tests; and each setup, hold and recovery time and pulse width, at every flip-flop and SRAM |
-| `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power |
+| `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power and `scripts/ir_drop.tcl` the voltage drop |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
@@ -232,6 +232,29 @@ behind them hardly anything moves. Without any edge but those of the clock it is
   was calculated by hand: half of 0.037 pF, times 1.2 V squared, times 790,000 edges per second, are 21 nW, as in the report.
 * Not in these numbers: the pads, what the pins drive, and other corners. The tests are short, and made to find errors, not to be typical traffic. Registers that a program never writes stand still, as on a chip.
 
+### Voltage drop
+
+The tile has no power grid, only 59 vertical stripes of Metal4 for VPWR and 57 for VGND, and J9 drew 41 of each across the SRAMs by a script of its own. LibreLane reports that they lose 0.2 mV. But it is not told where the supply comes in, and then OpenROAD
+holds each stripe at its full voltage from end to end. What is left is the resistance of the rails in the rows of cells. So that number says nothing about the stripes.
+
+`scripts/ir_drop.tcl` lets the current in at one end of each stripe only. Where the chip around the tile really connects them was not looked up, and no place is worse for a whole stripe than one of its ends. The currents are those of the power table above, from the same records:
+
+| mV, typical corner, 60 MHz | Current enters | VPWR, worst cell | VGND, worst cell | Both, at most | Both at an SRAM, at most |
+|---|---|---:|---:|---:|---:|
+| Only the clock | everywhere | 0.19 | 0.22 | 0.41 | 0.00 |
+| Only the clock | at the bottom | 3.63 | 3.58 | 7.21 | 0.51 |
+| Only the clock | at the top | 3.67 | 3.94 | 7.61 | 5.78 |
+| Relay | at the bottom | 3.97 | 3.93 | 7.90 | 0.62 |
+| Relay | at the top | 4.42 | 4.73 | 9.15 | 7.52 |
+| Ethernet, the most power | everywhere | 0.20 | 0.23 | 0.43 | 0.00 |
+| Ethernet, the most power | at the bottom | 3.95 | 4.14 | 8.09 | 0.66 |
+| Ethernet, the most power | at the top | 4.58 | 4.89 | 9.47 | 7.74 |
+
+* **At most 9.5 mV of 1.2 V, 0.8 %.** The two worst cells are not the same one, so the sum is an upper limit. The static analysis of the slow corner calculates with 1.08 V, 120 mV less than the nominal voltage. The tile takes less than a tenth of that; the rest is for the chip around it, the package and the board.
+* **The busiest piece of a stripe carries 0.34 mA**, and the LEF of the PDK allows 4.2 mA for its 2.1 µm. For a rail it is 0.06 mA of 0.44. The vias were not compared with their limit.
+* **By hand:** 13.71 mW at 1.2 V are 11.4 mA, 0.194 mA for each stripe of VPWR. A stripe is 704 µm long and 2.1 or 2.81 µm wide, with 0.103 Ω per square that is 28.4 Ω on average. If the current is taken evenly along it, the mean loss is a third of the product, 1.83 mV. The analysis has 1.89 mV from the bottom and 1.81 mV from the top.
+* These are averages over many clocks. Behind a clock edge the current is higher for a moment, and the drop with it; that peak was not calculated. Nor were the wires inside the SRAMs, the switches and wires of the chip around the tile, or the other corners.
+
 ## Changed RTL
 
 `tb/mutation_test.py` is adapted from the mutation test of the fpga-pipeline library. There the bugs are chosen by hand, which finds the holes that one suspects. Here the changes are generated: every `&&`, `||`, `==`,
@@ -325,7 +348,7 @@ No simulation could have shown the last six rows.
 | `DRT-0349`, `DRT-0418`: a LEF rule that the router skips, and 78 SRAM pins beside its grid | 170 | The router reaches these pins all the same. It ends with 0 violations, LVS finds every connection, and KLayout checks the finished layout with the rules of the foundry |
 | `RSZ-0062`, not all setup violations repaired | 1 | That step asks for 0.2 ns more than necessary and ended with 0.19, by its own estimate of the wires. With extracted wires all paths are met, with at least 0.74 ns |
 | `RSZ-0104`, `ena` has one pin | 1 | Tiny Tapeout's enable, which is always 1 for a chip that is selected; the RTL does not use it |
-| From LibreLane's own checks | 5 | Two say that the rule checks of KLayout and Magic are off in this run; KLayout's is in the precheck. The others are `ena` again, no limit for the length of a wire, and no given places for the supply in the analysis of the voltage drop |
+| From LibreLane's own checks | 5 | Two say that the rule checks of KLayout and Magic are off in this run; KLayout's is in the precheck. The others are `ena` again, no limit for the length of a wire, and no given places for the supply in the analysis of the voltage drop, which hides nearly all of it ([with places](#voltage-drop)) |
 
 The checks for setup and hold stop the run if one of the three corners fails, not only the typical one, so a run in GitHub Actions that ends well has met 60 MHz at 1.08 V and 125 °C. Edges that are slower than the timing tables go stop it, too, by `MAX_SLEW_VIOLATION_CORNERS`; LibreLane only warns otherwise. This stop was tried on the layout before, with its 18 slow edges: it fails, and the layout of today passes.
 
@@ -338,6 +361,7 @@ The checks for setup and hold stop the run if one of the three corners fails, no
 * **In the fast corner the cells are at -40 °C and the SRAMs at -55 °C.** The PDK has no other library of the macro for 1.32 V. For setup that is as good as equal, with 10 ns left. For hold it is a little too kind: the SRAM wants its inputs held for
   longer the slower it is. The smallest hold slack at an SRAM is 0.13 ns in this corner. With the library of the macro for 25 °C and 1.20 V beside the same fast cells it would be -0.05 ns, 0.18 ns less at most, and that is too strict. The truth lies in between: if the whole
   difference came from the temperature, and evenly, these 15 degrees would cost 0.03 ns, and the smallest slack of the chip would stay the 0.07 ns between two flip-flops. That is an estimate. All these numbers are on top of 0.25 ns for the uncertainty of the clock.
+* **The peak of the voltage drop** behind a clock edge is not known, only the [average](#voltage-drop).
 * **14 outputs drive more inputs than the cell library recommends**, 9 to 12 instead of 8. LibreLane reports it and goes on. It is a rule of thumb for what these outputs have to charge, and that is checked by itself: no output has too much
   capacitance, and no edge is too slow. The delay of these nets is in the timing analysis.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.

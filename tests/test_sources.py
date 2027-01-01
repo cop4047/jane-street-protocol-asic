@@ -241,6 +241,18 @@ def test_the_power_in_the_readme_is_that_of_the_table():
     assert f"| {min(total.values()) + 1e-9:.1f} to {max(total.values()):.1f} mW, {idle:.1f} of them for the clock alone |" in read("README.md")
 
 
+def test_the_voltage_drop_in_the_readme_is_that_of_the_table():
+    text = read("docs", "VERIFICATION.md").replace("\r\n", "\n")
+    text = text[text.index("### Voltage drop\n"):text.index("## Changed RTL\n")]
+    rows = re.findall(r"^\| ([^|]+) \| (everywhere|at the bottom|at the top) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+) \|$", text, re.M)
+    assert len(rows) == 8
+    for name, feed, power, ground, both, sram in rows:
+        assert abs(float(power) + float(ground) - float(both)) < 0.001 and float(sram) < float(both), (name, feed)
+        assert (float(both) < 0.5) == (feed == "everywhere"), (name, feed)          # what LibreLane assumes hides the stripes
+    worst = f"{max(float(row[4]) for row in rows):.1f} mV of 1.2 V"
+    assert f"**At most {worst}, " in text and f"| at most {worst} |" in read("README.md")
+
+
 def test_the_workflows_name_the_process_of_the_chip():
     # Without `pdk` the action for the layout stops, but the one for the datasheet goes on with the tiles of another process
     steps = []

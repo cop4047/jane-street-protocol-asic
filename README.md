@@ -151,6 +151,7 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Pins with slower edges than their timing tables go, in all corners | 0; the slowest at an SRAM has 0.35 ns of 0.60 |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
 | Power in the typical corner while both threads run, with every edge of a simulation counted ([each program](docs/VERIFICATION.md#power)) | 15.7 to 17.0 mW, 13.7 of them for the clock alone |
+| Average voltage drop in the power stripes and rails, if each stripe got its current at one end only ([how](docs/VERIFICATION.md#voltage-drop)) | at most 9.5 mV of 1.2 V |
 
 `python3 scripts/layout_report.py runs/wokwi/final/metrics.json` compares this table with a run. In GitHub Actions the job `netlist` does that for the layout made there, compares the places of the cells and the wires with `scripts/layout_hash.py`, and runs the tests of `make gates` on its netlist; the three results are annotations of the run. A second workflow, `.github/workflows/docs.yaml`, checks `info.yaml` and `docs/info.md` and builds the page of the datasheet from them.
 
@@ -220,7 +221,7 @@ scripts/fetch_cells.sh                                    # IHP's cell library, 
 python3 scripts/area_report.py
 cd tb && make -j16 gates
 make -j16 timing LAYOUT=.../runs/wokwi/final              # with the delays of a finished layout, and the OSS CAD Suite
-make -j14 record LAYOUT=.../runs/wokwi/final              # the edges of every net, for the power: scripts/power.tcl
+make -j14 record LAYOUT=.../runs/wokwi/final              # the edges of every net, for the power and the voltage drop: scripts/power.tcl, scripts/ir_drop.tcl
 ```
 
 | Directory | Content |

@@ -2,7 +2,7 @@ project:
   title:        "Programmable Dual-Thread Serial Protocol Emulator"
   author:       "Alexander Ross (cop4047)"
   discord:      ""
-  description:  "Dual-thread pin-timing VLIW protocol processor supporting UART, SPI, I2C, 10BASE-T Ethernet, and Low-Speed USB via SPI-loaded microcode, with a race between two rule sets for signals that are unknown or change."
+  description:  "Dual-thread pin-timing VLIW protocol processor supporting UART, SPI, I2C, 10BASE-T Ethernet, Low-Speed USB, CAN, JTAG, and PS/2 via SPI-loaded microcode, with a race between two rule sets for signals that are unknown or change."
   language:     "SystemVerilog"
   clock_hz:     60000000
   tiles:        "8x4"

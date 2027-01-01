@@ -205,10 +205,14 @@ Static timing analysis sees every path, and a simulation only those that a test 
   docs/HOST.md asks for that now. In the flip-flops the same race does no harm: those that have a reset are cleared by it, and the others are written before they are read.
 
 Its limits: the middle one of the three numbers that the SDF file has for each delay, without the derate of the static analysis; the wires to the output pins, at most 0.04 ns, are left out; a pulse that is shorter than the delay of a wire or cell disappears in it. Where the library allows a signal to come after the clock edge, or a reset to
-end before it, Icarus counts 0, which is stricter. The layout is the one on which the numbers in README.md are based, not one from GitHub Actions.
+end before it, Icarus counts 0, which is stricter. The layout is the one on which the numbers in README.md are based. It was made on a PC; what it shares with the one from GitHub Actions comes next.
 
 **The netlist of GitHub Actions** is the one that would be submitted, and until 1 January 2027 none of these tests had seen it. Now the job `netlist` in `.github/workflows/gds.yaml` takes it out of the artifact `tt_submission`, runs the tests of `make gates` on it, without the delays of the layout, and compares its slacks, area and
 wires with README.md. A failed test, or a failed check in the metrics, fails the run. Another number in the table is only reported, because another machine can place the cells a little differently. The annotation also gives the SHA-256 of the netlist, which says whether two layouts have the same one.
+
+In the first run with this job, [`f20088e`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53163350346), all 37 tests passed in a job of 4 minutes, all eight rows of the table that are compared were equal, and the netlist had the SHA-256
+`6d1e901b39d47fcb5e01df8991cd2b4c6a0d4dc4698f6619095e656df5c5e9df`. That is also the one of the layout on the PC, with every buffer and every filler cell that the layout tools have added. So the tests above, those with delays included, ran on the netlist
+that GitHub Actions makes. The delays and the power below come from the wires of the PC's layout. The places of the cells and the wires themselves were not compared, only their sums in the table.
 
 Would that job notice a wrong netlist? Three were tried on a PC, each with one cell of the routed netlist changed. An XNOR in the place of an XOR failed all of the six tests that were run on it, an SRAM that is never written five of six. **An SRAM with the delay setting `A_DLY` at 0 passed all six.** IHP's model prints an error and calls `$stop`, which a simulation
 without a terminal survives. The same had been found in the RTL before, and was repaired only there. `tb/run.py` makes the model end the simulation now, and the netlist fails.

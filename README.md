@@ -136,7 +136,7 @@ wires]
 
 ### Layout
 
-LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/workflows/gds.yaml` runs in GitHub Actions with Tiny Tapeout's action. The numbers are those of a run on a PC; GitHub Actions runs the same checks:
+LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/workflows/gds.yaml` runs in GitHub Actions with Tiny Tapeout's action. The numbers are those of a run on a PC. GitHub Actions runs the same checks, and in [`f20088e`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53163350346) it has made the same netlist, byte for byte, and all rows that are compared were equal ([how that was compared](docs/VERIFICATION.md#with-the-delays-of-the-layout)):
 
 | | Result |
 |---|---:|
@@ -147,12 +147,12 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Hold slack in the same corners, on top of 0.25 ns for the uncertainty of the clock ([the SRAMs in the fast corner](docs/VERIFICATION.md#what-is-not-covered)) | 0.54 ns, 0.23 ns, 0.07 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.507 mm², 42 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions, thirteen runs in a row from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) on, all passed, the last seven with the margins of today: [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599), [`6b90e53`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53100188333), [`166978d`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53102770645), [`d3fcc12`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53105770684), [`fd016e4`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53118335121), [`39345ad`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53149866713), [`7c7f35b`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53155924183) | 27 to 44 min to the GDS, 6 to 10 min for the precheck |
+| Time in GitHub Actions, fifteen runs in a row from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) on, all passed, the last nine with the margins of today: [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599), [`6b90e53`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53100188333), [`166978d`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53102770645), [`d3fcc12`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53105770684), [`fd016e4`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53118335121), [`39345ad`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53149866713), [`7c7f35b`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53155924183), [`94e7d61`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53159721792), [`f20088e`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53163350346) | 27 to 44 min to the GDS, 6 to 10 min for the precheck, 4 min for the tests on the netlist |
 | Pins with slower edges than their timing tables go, in all corners | 0; the slowest at an SRAM has 0.35 ns of 0.60 |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
 | Power in the typical corner while both threads run, with every edge of a simulation counted ([each program](docs/VERIFICATION.md#power)) | 15.7 to 17.0 mW, 13.7 of them for the clock alone |
 
-`python3 scripts/layout_report.py runs/wokwi/final/metrics.json` compares this table with a run. In GitHub Actions the job `netlist` does that for the layout made there, and runs the tests of `make gates` on its netlist; both results are annotations of the run.
+`python3 scripts/layout_report.py runs/wokwi/final/metrics.json` compares this table with a run. In GitHub Actions the job `netlist` does that for the layout made there, and runs the tests of `make gates` on its netlist; both results are annotations of the run. A second workflow, `.github/workflows/docs.yaml`, checks `info.yaml` and `docs/info.md` and builds the page of the datasheet from them.
 
 What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF
 the tools took every wire for half as heavy as it is: no violation before the detailed router, 4.7 ns too slow behind it. `scripts/wire_rc.py` measures them on a routed layout.

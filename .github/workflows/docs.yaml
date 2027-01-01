@@ -1,0 +1,20 @@
+name: docs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  # The page of the datasheet, from info.yaml and docs/info.md.  As in Tiny Tapeout's template it is a workflow of its own: a mistake there shows before the layout is finished.
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # Without `pdk` the action compares the size of the block with the tiles of sky130A.
+      - name: Check info.yaml and build the datasheet
+        uses: TinyTapeout/tt-gds-action/docs@main
+        with:
+          pdk: ihp-sg13cmos5l

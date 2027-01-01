@@ -100,5 +100,32 @@ def test_the_area_limit_belongs_to_this_layout():
     assert config()["PL_TARGET_DENSITY_PCT"] == 40
 
 
+def test_the_prices_in_the_documents_are_those_of_the_area_table():
+    # docs/ISA.md had 0.07 mm² for the learner and its neighbours where the modules have 0.061
+    rows = re.findall(r"^\| `(\w+)`[^|]*\| (\d)[^|]*\| ([\d,]+) \| (\d+) \| ([\d.]+) \|", read("README.md"), re.M)
+    flops = {name: int(n) for name, _, _, n, _ in rows}
+    area = {name: float(a) for name, *_, a in rows}
+    assert len(rows) == 13 and sum(flops.values()) == 2622              # README.md has both synchronisers in one row
+    race = area["rule_dict"] + area["proto_race"] + area["do_stream"]
+    learner = area["proto_learner"] + area["crc_hunter"]
+    for path, text, value in (
+            ("README.md", "A second datapath, ", area["proto_thread"] / 2),
+            ("README.md", "while both threads work | ", learner + area["proto_dpll"] / 3),
+            ("README.md", "data objects together: ", race),
+            ("README.md", "not found good | ", area["thread_bridge"]),
+            ("docs/ISA.md", "About 580 flip-flops, ", learner + area["proto_dpll"]),
+            ("docs/ISA.md", "182 flip-flops, ", area["thread_bridge"]),
+            ("docs/ARCHITECTURE_WHITEPAPER.md", "A second datapath, ", area["proto_thread"] / 2),
+            ("docs/ARCHITECTURE_WHITEPAPER.md", "without a host | ", race)):
+        said, = re.findall(re.escape(text) + r"([\d.]+) mm²", read(*path.split("/")))
+        assert abs(float(said) - value) < 0.001, (path, text, said, round(value, 4))
+    # the state counted in docs/ISA.md, without the program stores, and what is not in that list: the host link and the reset synchroniser
+    isa = read("docs", "ISA.md")
+    bits = [int(n) for n in re.findall(r"^\| [^|]+ \| (\d+) \|$", isa[isa.index("| Item | Bits |"):isa.index("| **Total**")], re.M)]
+    total = int(re.search(r"\| \*\*Total\*\* \| \*\*(\d+)\*\*", isa)[1])
+    assert len(bits) == 11 and sum(bits) == total
+    assert total - bits[0] + flops["proto_host_spi"] + 2 == sum(flops.values())
+
+
 def test_systemverilog_is_read_by_slang():
     assert config()["USE_SLANG"] is True

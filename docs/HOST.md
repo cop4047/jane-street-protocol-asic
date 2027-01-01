@@ -98,6 +98,17 @@ the FPGA attributes and the FIFO's head register were dropped.
 | Bytes are buffered before their rules have won | Nothing has to be received again after the decision | 16 bytes per lane |
 | The run bit clears a thread, `rst_n` clears only what drives pins, flags, FIFO pointers and the host link | Outputs go off in reset even without a clock; no reset tree to the threads and the program store | After reset a thread needs one clock, in which its run bit is 0 anyway |
 
+**Which SRAM.** The obvious macro for 64 words of 32 bits with one port does not exist: with one port and 64 words, the PDK has only 16 and 64 bits. These would have been possible, for one thread:
+
+| Macros of the PDK (commit as in `scripts/fetch_cells.sh`) | Area | Access time, slow corner | |
+|---|---:|---:|---|
+| Two `RM_IHPSG13_1P_64x16_c2` | 30,481 µm² | 5.2 ns | used |
+| One `RM_IHPSG13_1P_256x32_c2_bm_bist` | 49,488 µm² | 5.3 ns | three quarters of the words would be of no use |
+| One `RM_IHPSG13_2P_64x32_c2` | 52,621 µm² | 5.4 ns | with a second port the host could read and write the program of a running thread |
+
+Areas and times are those of the PDK's library files; the time is from the clock to a rising output, for a slew of 0.35 ns and a load of 0.034 pF, and the difference between the macros hardly changes over the whole table. The second port would cost 0.044 mm² for both threads, and 0.2 ns in every path that begins at a
+store. What it would give, no program here needs: a thread is stopped, loaded in 0.14 ms at 15 MHz, and started again from its first instruction, with its registers cleared. Only the first row has been through the layout.
+
 ## Size and speed
 
 `scripts/area_report.py` on the IHP sg13cmos5l cells (typical corner) [synthesis, not placed: no clock tree, hold buffers or wires]:

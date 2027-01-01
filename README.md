@@ -90,7 +90,7 @@ bit:    wait tick | out TX | djnz bit   ; eight data bits, one instruction
 | Rules name the role of each pin | One receiver of 63 instructions for every pin assignment | Rules, race and data objects together: 0.096 mm² |
 | A FIFO between the threads in which an object crosses whole or not at all | Protocol in, other protocol out, without a host, and nothing leaves that was not found good | 0.016 mm² |
 | Line codes and CRC inside `out` and `in` | Manchester, NRZI and bit stuffing are too fast for software at 60 MHz | 69 flip-flops per thread |
-| Program store in SRAM macros of the PDK, two of 64 × 16 per thread | It was more than half of the cell area as flip-flops, and is a sixth now | One port: the host cannot write to a running thread. The macros need a fixed place and power stripes of their own |
+| Program store in SRAM macros of the PDK, two of 64 × 16 per thread ([why these](docs/HOST.md#structure)) | It was more than half of the cell area as flip-flops, and is a sixth now | One port: the host cannot write to a running thread. The macros need a fixed place and power stripes of their own |
 
 The instruction set is in [docs/ISA.md](docs/ISA.md), the host link, the pins and the structure of the RTL in [docs/HOST.md](docs/HOST.md).
 
@@ -147,7 +147,7 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Hold slack in the same corners | 0.48 ns, 0.22 ns, 0.05 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.498 mm², 41 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions, three runs in a row, all passed ([`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491), [`f8fc271`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53062897280), [`e875f46`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53065908783)) | 33 to 44 min to the GDS, 9 to 10 min for the precheck |
+| Time in GitHub Actions, five runs in a row, all passed ([`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491), [`f8fc271`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53062897280), [`e875f46`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53065908783), [`4562d3c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53070512086), [`1a6c794`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53073507967)) | 33 to 44 min to the GDS, 7 to 10 min for the precheck |
 | Pins with slower edges than their timing tables go, all at the SRAMs: slow corner, typical, fast | 18, 2, 0, see [VERIFICATION](docs/VERIFICATION.md#what-is-not-covered) |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 34; 0 |
 | Power in the typical corner, estimated without recorded activity: most of it is the clock | 14.7 mW |

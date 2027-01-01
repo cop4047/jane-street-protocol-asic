@@ -154,6 +154,23 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF
 the tools took every wire for half as heavy as it is: no violation before the detailed router, 4.7 ns too slow behind it. `scripts/wire_rc.py` measures them on a routed layout.
 
+The layout has 0.144 mm² more in it than the synthesis above. `scripts/layout_area.py` compares the two netlists by what the cells are for:
+
+| mm² | Synthesis | Layout | Cells in the layout |
+|---|---:|---:|---:|
+| Logic | 0.165 | 0.182 | 16,296 |
+| Flip-flops | 0.128 | 0.128 | 2,622 |
+| SRAM macros | 0.061 | 0.061 | 4 |
+| Buffers for long wires and many inputs | 0.000 | 0.056 | 5,634 |
+| Hold buffers | 0.000 | 0.049 | 2,981 |
+| Clock tree | 0.000 | 0.012 | 460 |
+| Cells for a constant 1 or 0 | 0.000 | 0.009 | 1,207 |
+| Antenna diodes | 0.000 | 0.002 | 276 |
+| Sum | 0.354 | 0.498 | 29,480 |
+
+Nearly three quarters of the difference are buffers, for wires and for hold. The logic is larger because LibreLane synthesises for speed (`DELAY 4`) and `area_report.py` does not. The cells for a constant are almost all at flip-flops that are not reset: the library has
+none without a reset pin, so 1,198 of these pins are tied to 1.
+
 ## How do you know that it works?
 
 The RTL is compared with a cycle-accurate model in Python, all registers in every clock. Device models check the protocols on the wires. And the tests are tested, by breaking the
@@ -207,5 +224,5 @@ cd tb && make -j16 gates
 | `toolchain/`, `model/` | assembler, cycle-accurate golden model |
 | `formal/` | proofs, bound to the RTL: `python3 formal/run.py` |
 | `tb/`, `tests/` | cocotb testbenches and device models, tests of the Python code |
-| `scripts/` | synthesis, area check, cell library |
+| `scripts/` | synthesis, area check, cell library, numbers from a finished layout |
 | `docs/` | instruction set, host link, programs, verification |

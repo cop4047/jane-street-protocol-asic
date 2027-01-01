@@ -137,6 +137,18 @@ module thread_bridge_props (
     `IF_THEN(a_between, owes, place <= fine || (broken && place == held))        // in front of an object, or behind what is left of a broken one
     `IF_THEN(a_told, owes && gone && place == 5'd0, q[15:14] == 2'b11)
 
+    // ------------------------------------------------------------------ "Look at the level first if a word must not be lost": outside of a race, after any look, as many words find room as were free then, whatever thread 1 does
+    logic       pick_look;
+    any_value u_look (.Y(pick_look));
+    logic [4:0] free_;                       // of these so many are still to come
+    wire  [4:0] free_now = pick_look ? 5'd16 - level : free_;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)         free_ <= '0;
+        else if (on || clr) free_ <= '0;
+        else                free_ <= free_now - 5'(we && free_now != 5'd0);
+    `IF_THEN(a_look, !on && we && free_now != 5'd0, room)
+    `IF_THEN(a_free, !on, 6'(free_) + 6'(held) <= 6'd16)
+
     `REACH(c_out, follow && raced && gone && ahead == 5'd0 && final_ && !first && val == 8'hA5)
     `REACH(c_crc, crosses && crc_len == 2'd2 && follow && ahead == fine_n)
     `REACH(c_wins, live && win && !lead && fine != seen && seen != 5'd0)
@@ -146,6 +158,7 @@ module thread_bridge_props (
     `REACH(c_too_long, live && good && came == 6'd17 && space == 5'd16 && !crosses && lead)     // one byte more than an empty bridge has room for
     `REACH(c_refused, live && refused && !broken)
     `REACH(c_same, !on && refused && gone)
+    `REACH(c_look, !on && we && free_ == 5'd1 && !pick_look && held == 5'd15)
     `REACH(c_hole, owes && gone && place == 5'd0 && !on && fresh == 5'd0 && $past(on, 2))
     `REACH(c_over, on && off && broken)
 endmodule

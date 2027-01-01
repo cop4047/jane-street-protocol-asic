@@ -20,6 +20,16 @@ module dict_props (
     wire ok = rst_n;
     always_comb if (!started) assume (!rst_n);
 
+    function automatic int places(input logic [15:0] p);                      // so many places behind a wrong bit another one makes up for it
+        logic [15:0] c;
+        c = p;
+        places = 1;
+        while (c != 16'd1 && places < 65536) begin
+            c = (c >> 1) ^ (c[0] ? p : 16'd0);
+            places++;
+        end
+    endfunction
+
     logic [4:0]  pick, who;                  // slot and word
     any_value #(.WIDTH(5)) u_pick (.Y(pick));
     always_ff @(posedge clk) if (!started) who <= pick;
@@ -150,6 +160,20 @@ module dict_props (
         `IF_THEN(a_burst, burst != 16'd0, gap_ != 16'd0)
         `IF_THEN(a_stays, apart != 16'd0, ((apart >> 1) ^ (apart[0] ? poly : 16'd0)) != 16'd0)
         `ALWAYS(a_width, ones == 16'((17'd1 << width) - 17'd1) && poly[width - 5'd1] && (poly & ~ones) == 16'd0)        // the highest power of the polynomial is where the CRC ends
+        // Two more kinds of damage, for the same difference.  An odd number of wrong bits, wherever they are: with a polynomial that x + 1 divides, a step adds its bit to the parity of the difference (a_odd), so behind an odd
+        // number of them it is not 0.  The CRC-5 is the one that does not have that.  Two wrong bits: the first one leaves `poly`, and the second one makes it 0 only where the right bits between them have made a 1 of it
+        // (a_cancel).  How long that takes is a property of the polynomial alone, and is counted in g_two while the proof is built.
+        logic wrong;
+        any_value u_wrong (.Y(wrong));
+        wire [15:0] apart_n = (apart >> 1) ^ ((apart[0] ^ wrong) ? poly : 16'd0);
+        `IF_THEN(a_odd, frame[11:10] != 2'd0, ^apart_n == ^apart ^ wrong)
+        `IF_THEN(a_cancel, wrong, (apart_n == 16'd0) == (apart == 16'd1))
+        for (genvar p = 0; p < 4; p++) begin : g_two
+            localparam int          BITS = p == 0 ? 31 : p == 1 ? 127 : p == 2 ? 127 : 32767;      // two wrong bits that are fewer places apart are always found
+            localparam logic [15:0] P    = p == 0 ? 16'h0014 : p == 1 ? 16'h00E0 : p == 2 ? 16'h4CD1 : 16'h8408;
+            localparam int          SAME = places(P);
+            `IF_THEN(a_two, frame[11:10] == 2'(p), poly == P && SAME == BITS)
+        end
         `IF_THEN(a_none, a[l] > 4'd13, q[l] == 16'd0)
     end
     `REACH(c_both, word == 16'h1234 && we == 2'b11 && slot[0] != slot[1])

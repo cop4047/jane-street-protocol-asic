@@ -239,6 +239,9 @@ flags of a frame, the count of damaged frames, a frame with an impossible `LEN` 
 
 * The demo judges a recorded race again and again, each time with one thing wrong in what the chip has said: a byte outside of the frames, a damaged frame, a loss, wrong data in one slot, a wrong rate or DO_ID in slot 7. It has to name just that. Unchanged, the same recording passes.
 * The demo takes one frame apart, byte by byte, and calculates its CRC once more. These bytes have to be in what the chip has sent, not only in what the parser makes of it.
+* **The demo had been tried with a handful of seeds.** With 24 others six ended with "SOMETHING IS WRONG". The chip had done what docs/ISA.md says: a wrong rule led for a moment, so every slot was tried once more before the learner was asked, and by then the unknown UART had said nearly all of its 500 bytes. It says 1,000 now. The check is
+  the same, the last quarter of them has to arrive, which are 250 bytes now and not 125. These six, seed 1 and 17 new ones pass. Seed 104, with which none of the 500 had arrived, is in `tests/test_demo.py`.
+  The list of the leads showed another fault: a slot that led again after its device had gone was not called a false lead, because it had a device once. Seed 105 has one, and the demo says so now.
 * Of 131 changes of the parser 9 are left: the size of a read, how often the output is flushed, a default value, `frozen`, and a search that goes on two bytes behind an `AA 55` and not one, where no other `AA 55` can begin.
 
 **The clock of the host.** The parser turns the 16 bits of TS into a time that goes on, by adding up the steps. So one frame that is a single microsecond older than the one in front of it costs 65 ms, for good. Nobody had looked at that: the only check of the times, in `hostile_race`, allowed three microseconds. The RTL was right. Now `order` proves it, `test_the_times_never_go_back` plays

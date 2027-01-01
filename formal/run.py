@@ -51,6 +51,8 @@ PROOFS = {
     "stream_any": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv"], cover=32, define="STREAM_ALONE"),      # the same proof; covers with any stimulus
     "receiver": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "receiver_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the same line, from its other end
     "order": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "order_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # the times of its frames
+    "told": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "told_props.sv"], cover=122, define="STREAM_ALONE", witness="WITNESS", search=False),      # its holes, as the host sees them
+    "resync": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "resync_props.sv"], cover=60, define="STREAM_ALONE", search=False),      # a serial port that is not told when a race ends
     "race": Proof("proto_race", ["proto_race.sv"], ["race_contract.sv", "race_props.sv"], cover=20, define="RACE_ALONE"),
     "bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
     "taker": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "taker_props.sv"], cover=30, define="BRIDGE_ALONE", engine="smtbmc bitwuzla"),      # the same words, from the far end
@@ -425,6 +427,11 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a CRC of 16 bits forgets its first wrong bit": ("dict", "rule_dict.sv", "{16'h8408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in", "{16'h0408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in"),
     "sck and mosi are exchanged": ("chip", CHIP + ".v", ".sck(in_lvl[5])", ".sck(in_lvl[6])", ".mosi(in_lvl[6])", ".mosi(in_lvl[5])"),
     "miso is on another pin": ("chip", CHIP + ".v", "{miso, uo[6:0]}", "{uo[6], miso, uo[5:0]}"),
+    # what a host and a program can rely on
+    "a frame of the other lane pays the debt": ("told", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || miss || (lost[l] && !fix);"),
+    "a frame that breaks off leaves the line low": ("resync", "do_stream.sv", "busy <= 1'b0;\n            sh   <= '1;", "busy <= 1'b0;"),
+    "the last free word is not free while one leaves": ("bridge", "thread_bridge.sv", "wire         room  = !level[4];", "wire         room  = !level[4] && !(taken && (&level[3:0]));"),
+    "a CRC-15 lets an odd number of wrong bits pass": ("dict", "rule_dict.sv", "{16'h8408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in", "{16'h8408, 16'h4CC1, 16'h00E0, 16'h0014};      // as in"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }
 

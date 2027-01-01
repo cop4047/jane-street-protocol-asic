@@ -443,7 +443,8 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
 * An object may have 14 bytes, with its CRC. If there are 14 in the ring already, a new one pushes out the oldest. From the SLOT byte of a frame to its end nothing is pushed out: then there is room for 16, and what does not fit is lost, together with the rest of
   its object. Bit 3 tells of both.
 * A frame has 9 bytes besides its payload. Its contents are fixed when SLOT begins; objects that arrive later go together into the next one.
-* If the race ends, a frame that is being sent breaks off. The parser finds the next one.
+* If the race ends, a frame that is being sent breaks off. The parser finds the next one. A serial port is in step again after ten bits of rest behind the beginning of the next race, wherever it was; a first frame that comes earlier can be lost. Nothing in the chip sees to this rest.
+* Outside of a race `uo6` is an output of the programs: 0 after a reset, and `rules.s`, `race.s` and `bridge.s` do not set it. A serial port takes that for a break, or for bytes without a stop bit. A host ignores them, or a program says `hi uo6` before.
 
 ## 8. The bridge between the threads
 

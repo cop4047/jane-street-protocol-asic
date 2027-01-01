@@ -17,7 +17,7 @@ A chip for pins, not for protocols: two small processors whose instructions are 
 
 With the bridge between the two threads the same objects go out again in another protocol (`thread_bridge`, section 8, `examples/bridge.s`). A rule that makes no sense cannot stop the sending side: that was a bug until an attack found it, docs/VERIFICATION.md.
 
-## Try it: a minute, no hardware
+## Try it: a minute or two, no hardware
 
 Python 3 is enough, without a package.
 
@@ -66,8 +66,8 @@ Four devices follow each other on the same pins: a UART, a clocked link, Manches
 UART, 2.146 Mbit/s               slot 1 leads: the last 60 of 60 bytes are right, 0 went by while it searched
 clocked link, SCK 3.06 MHz       slot 0 leads: the last 140 of 160 bytes are right, 20 went by while it searched
 Manchester, 2.556 Mbit/s         slot 2 leads: the last 174 of 180 bytes are right, 6 went by while it searched
-unknown UART, 1.638 Mbit/s       slot 7 leads: the last 332 of 500 bytes are right, 168 went by while it searched
-slot 7 now says 1ee8 77d8 8020 0000: 36.630 clocks per bit, the device has 36.633 (-0.01 %)
+unknown UART, 1.638 Mbit/s       slot 7 leads: the last 832 of 1000 bytes are right, 168 went by while it searched
+slot 7 now says 1ee9 77d8 8020 0000: 36.634 clocks per bit, the device has 36.633 (+0.00 %)
 ```
 
 Then it takes one frame apart, from the bytes that the line has carried:
@@ -82,8 +82,8 @@ One of these frames on the wire, 17 bytes, each with a start and a stop bit:
     LEN      08                                              bytes of payload, at most 16
     payload  4e 0b c0 54 47 4a 53 2a                         what the device has said
     CRC-8    aa                                              0x07 over DO_ID to payload; calculated here: aa
-Their times never go back: from 64 to 5419 us, the longest step 997 us
-284 frames, 3264 bytes on the line, 708 of them payload; 0 frames say that bytes were lost
+Their times never go back: from 64 to 8466 us, the longest step 997 us
+566 frames, 6302 bytes on the line, 1208 of them payload; 0 frames say that bytes were lost
 ```
 
 The demo calculates this CRC itself, not with the parser, and fails if it differs. It also fails if a time goes back: `TS` has 16 bits, a host adds up the steps, and one microsecond back would be 65 ms ahead. That it never does is proven, too (`order`).
@@ -93,7 +93,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 **What the demo does not hide**
 
 * The search costs bytes. They are counted in the lines above. Behind the first frame of a lead none are lost for lack of space, and the demo fails if one is.
-* A wrong rule can lead for a while. Two UARTs differ in nothing but their stop bits. The demo lists such leads ("false lead") if they happen.
+* A wrong rule can lead for a while. Two UARTs differ in nothing but their stop bits. The demo lists such leads ("false lead") if they happen. One in front of the unknown UART is expensive: every slot is tried once more before the learner is asked, and with 24 seeds 309 to 607 of its 1,000 bytes went by, and 159 to 269 without such a lead. `--seed 104` shows one, `--seed 105` one of a rule whose device has gone.
 * The signals that the learner measures have no pauses inside the data other than whole bits. Pauses that are not whole bits make the measured rate up to 5 % wrong, and it takes longer or does not settle: docs/ARCHITECTURE_WHITEPAPER.md, section 5.4, 5.
 * All limits of the programs, with reasons: docs/FIRMWARE.md.
 
@@ -126,8 +126,8 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
 | Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | twelve kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| What do the three units promise, in short? | `python3 formal/run.py order receiver taker dict` | the far ends: what a host reads on `uo6`, in the order of time; what thread 1 collects from the bridge; what a rule means to a receiver and a sender, and which damage its CRC always finds |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 275 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| What do the three units promise, in short? | `python3 formal/run.py order receiver told resync taker dict` | the far ends: what a host reads on `uo6`, in the order of time, where something is missing, and that its serial port finds back into step; what thread 1 collects from the bridge; what a rule means to a receiver and a sender, and which damage its CRC always finds |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 279 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time; hours. `-k left-out` and the like select a kind |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
@@ -144,6 +144,8 @@ No chip exists, so nobody has done this. It follows from docs/HOST.md.
 4. Load `examples/rules.s`, start thread 0 (`50 01`), push nine bytes for each rule, the slot and the eight that `toolchain/rules.py` makes. Stop it again (`50 00`).
 5. Load both threads of `examples/race.s`, start them in the same clock (`50 03`), connect the signal to `ui0` to `ui3` and a serial port at the rate given to `rules.s` to `uo6`.
 6. `python3 toolchain/do_parser.py` reads what that port has recorded.
+
+Until the race begins, and again when it has ended, `uo6` is low: it is an output of the programs then, and these do not set it. A serial port may report a break or bytes without a stop bit. The parser skips what belongs to no frame, and counts it.
 
 ## Before the deadline
 

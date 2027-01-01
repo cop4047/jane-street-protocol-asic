@@ -7,6 +7,8 @@ import os
 import random
 import sys
 import textwrap
+from collections import Counter
+from dataclasses import replace
 from fractions import Fraction
 
 import pytest
@@ -496,9 +498,9 @@ def test_a_leader_whose_objects_find_no_space_keeps_the_lead():
         assert b.leader() == 1 and len(lane.valid) == 16
 
 
-def times_of(seed, clocks=100_000):
-    """Lanes that win, lose and wait for the line at any time, through several races, and what a host makes of the times: ([the frames of each race], in how many clocks the line was free while two lanes
-    waited for it with different times, microseconds since the reset).
+def races_of(seed, clocks=100_000, ends=.0001):
+    """Lanes that win, lose and wait for the line at any time, through several races: (the race, [what was on uo6 during each of them], in how many clocks the line was free while two lanes waited for it
+    with different times).  `ends`: how likely a race ends in a clock.
     The chip has run for nearly 65 ms before, so the 16 bits of TS overflow somewhere."""
     rng = random.Random(f"times-{seed}")
     race, learner, lines, waited = Race(Rules()), Learner(), [[]], 0
@@ -521,12 +523,18 @@ def times_of(seed, clocks=100_000):
         if not race.on:
             cmd, push = [ON, None], [None, None]
             lines.append([])
-        elif rng.random() < .0001:
+        elif rng.random() < ends:
             cmd[0] = OFF
         race.step((1, 1), False, cmd, push, None, learner)
         lines[-1].append(race.tx)
         old, new = race.lane[1 - race.leader], race.lane[race.leader]
         waited += bool(race.frame is None and old.drain and (new.drain or race.leads[race.leader]) and old.ts != new.ts)
+    return race, lines, waited
+
+
+def times_of(seed):
+    """What a host makes of the times: ([the frames of each race], how often two lanes waited, microseconds since the reset)"""
+    race, lines, waited = races_of(seed)
     parser = Parser()                          # the one of a host, which hears all races one after the other
     frames = []
     for line in lines:
@@ -570,6 +578,60 @@ TOO_OLD = ('self.head["left"], self.head["stamp"], self.head["flags"] = snapshot
 def test_a_time_that_goes_back_is_noticed(old, new, monkeypatch):
     monkeypatch.setattr(Race, "step", in_the_step(old, new))
     assert any(goes_back(times_of(seed)[0]) for seed in range(4))
+
+
+def port(line, bit):
+    """The bytes that a serial port finds on a line that nobody explains to it: after a falling edge it samples the middle of each bit, and drops a byte without a stop bit."""
+    got, t = [], 1
+    while (t := next((i for i in range(t, len(line)) if line[i - 1] and not line[i]), len(line))) + 10 * bit <= len(line):
+        bits = [line[t + i * bit + bit // 2] for i in range(10)]
+        if not bits[0] and bits[9]:
+            got.append(sum(b << i for i, b in enumerate(bits[1:9])))
+        t += 9 * bit + bit // 2 + 1
+    return bytes(got)
+
+
+def not_told(seed, parser=Parser):
+    """Many short races one after the other on one line, which a host hears from the first clock to the last: nobody tells it when one ends.  Between two of them uo6 is an output of the program, high or low.
+    (races whose first frame had ten bits of rest in front of it, how many of those lost a frame; races without such a rest, how many of those did; frames that the chip has not sent)"""
+    rng = random.Random(f"not-told-{seed}")
+    race, lines, _ = races_of(seed, 40_000, .003)
+    bit, wire, sent = race.baud + 1, [1], []
+    for line in lines:
+        wire += line
+        if 0 in line:                          # the frames that were sent to their end, from a receiver that begins and ends with the race
+            at = line.index(1)
+            sent.append((line[at:].index(0) >= 10 * bit if 0 in line[at:] else True, Parser().feed(port(line[at:] + [1] * 10 * bit, bit))))
+        wire += [rng.getrandbits(1)] * rng.randrange(1, 15 * bit)
+    heard = parser()
+    got = [replace(f, time=0) for f in heard.feed(port(wire + [1] * 10 * bit, bit)) + heard.feed(bytes(32))]         # the zeros: a piece of a frame at the end still waits for its LEN
+    count, lost = Counter(), Counter()
+    for rested, frames in sent:
+        whole = True
+        for f in (replace(f, time=0) for f in frames):
+            if f in got:
+                got = got[:got.index(f)] + got[got.index(f) + 1:]
+            else:
+                whole = False
+        count[rested] += bool(frames)
+        lost[rested] += not whole
+    return count[True], lost[True], count[False], lost[False], len(got)
+
+
+def test_a_host_is_not_told_that_a_race_ends():
+    """"If the race ends, a frame that is being sent breaks off.  The parser finds the next one": with ten bits of rest in front of it, always.  For the serial port on the RTL: formal/resync_props.sv."""
+    rested, lost, hurried, lost_then, never_sent = map(sum, zip(*(not_told(seed) for seed in range(6))))
+    assert rested > 100 and lost == never_sent == 0
+    assert hurried > 20 and lost_then, "without the rest a port can be out of step: if that never happens here, this test does not go where it hurts"
+
+
+def test_a_parser_that_gives_up_a_whole_frame_is_noticed():
+    """It takes as many bytes as the broken frame has announced, and they are those of the next one."""
+    source, names = inspect.getsource(Parser), {}
+    old = "self._skip(1)\n"
+    assert source.count(old) == 1
+    exec(source.replace(old, "self._skip(size if possible else 1)\n"), vars(do_parser), names)
+    assert any(not_told(seed, names["Parser"])[1] for seed in range(6))
 
 
 def test_every_race_is_asked_for_its_times(monkeypatch):

@@ -217,9 +217,10 @@ def stream(seed, out, capture=None):
     fill(chip, rules)
     chip.load("race.s")                        # with the learner
     unknown = Rule(float(rules[1].clocks) * 1.31, rules[1].pins)                   # a UART whose rate is in no slot
-    plan = [(1, rules[1], 60, 1), (0, rules[0], 40, 4), (2, rules[2], 30, 6), (SLOT_LEARNED, unknown, 500, 1)]
-    talks, t = [], chip.c + 200.0
+    plan = [(1, rules[1], 60, 1), (0, rules[0], 40, 4), (2, rules[2], 30, 6), (SLOT_LEARNED, unknown, 1000, 1)]       # long enough for a rule that leads by mistake: behind it every slot is tried once more before the learner is asked
+    talks, begins, t = [], [], chip.c + 200.0
     for slot, rule, n, size in plan:
+        begins.append(t)
         talks.append(Talk(rng, rule, [[rng.getrandbits(rule.bits) for _ in range(size)] for _ in range(n)], t, jitter=.3, gap=(0, 0) if slot == SLOT_LEARNED else (4, 12)))
         t = talks[-1].end + 3000
     chip.attach(talks)
@@ -271,13 +272,16 @@ def stream(seed, out, capture=None):
         out(f"{what:32} slot {slot} leads: the last {n} of {len(sent)} bytes are right, {len(sent) - n} went by while it searched{f', and {behind} came behind the end, made of the next device' if behind else ''}{'' if right else '    WRONG'}",
             kind="device", slot=slot, sent=len(sent), right=n, behind=behind, ok=right)
     # Rules that do not belong to any device can lead for a while: two UARTs differ in nothing but their stop bits.  What such a slot has sent is wrong, and that is no secret.  docs/FIRMWARE.md, "Limits"
-    wrong, now = {}, None
+    # Nor is it if the rule is right for a device that has gone: it has won behind the beginning of the next one
+    over = {slot: begin for (slot, *_), begin in zip(plan, [*begins[1:], float("inf")])}
+    wrong, now, stray = {}, None, True
     for f in frames:
-        now = f.slot if f.won else now
-        if now not in [slot for slot, *_ in plan]:
+        if f.won:
+            now, stray = f.slot, f.time * 60 > over.get(f.slot, -1)
+        if stray:
             wrong[now] = wrong.get(now, 0) + len(f.payload)
     for slot, n in wrong.items():
-        out(f"{'':32} slot {slot} led for a while, though no device follows it: {n} bytes that nobody has sent", kind="false lead", slot=slot, bytes=n)
+        out(f"{'':32} slot {slot} led for a while, though no device follows it{' any more' if slot in over else ''}: {n} bytes that nobody has sent", kind="false lead", slot=slot, bytes=n)
     learned = read_back(chip, SLOT_LEARNED)
     clocks = learned[0] / max(learned[1] & 0xFF, 1)
     error = clocks / float(unknown.clocks) - 1

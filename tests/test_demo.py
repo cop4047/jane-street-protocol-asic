@@ -48,6 +48,15 @@ def test_the_stream(tmp_path, capsys):
     assert told == {s: sum(len(f.payload) for f in frames if f.slot == s) for s in {f.slot for f in frames} - {0, 1, 2, 7}}, "a wrong lead is not told"
 
 
+@pytest.mark.parametrize("seed, slot", [(104, 3), (105, 1)], ids=["of a rule without a device", "of a rule whose device has gone"])
+def test_a_wrong_lead_in_front_of_the_unknown_uart(seed, slot, capsys):
+    """Then every slot is tried once more before the learner is asked.  The device has to talk for long enough, or the demo calls a chip wrong that does what docs/ISA.md says."""
+    assert demo_cli.main(["stream", "--json", "--seed", str(seed)]) == 0
+    got = lines(capsys)
+    unknown = next(x for x in got if x["kind"] == "device" and x["slot"] == demo_cli.SLOT_LEARNED)
+    assert [x["slot"] for x in got if x["kind"] == "false lead"] == [slot] and unknown["sent"] - unknown["right"] > 350, "no wrong lead: this seed does not show it any more"
+
+
 def test_one_frame_byte_by_byte(tmp_path, capsys):
     """It is the first one with a payload, as the chip has sent it, and the totals are those of the capture."""
     path = tmp_path / "uo6.bin"

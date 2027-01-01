@@ -41,6 +41,12 @@
 `ifdef LAG_SUM                              // and here
 `define NO_REACH
 `endif
+`ifdef SETTLE_MOST                          // and here
+`define NO_REACH
+`endif
+`ifdef AGAIN_MOST                           // and here
+`define NO_REACH
+`endif
 `ifdef NO_REACH
 `define REACH(NAME, B)
 `else

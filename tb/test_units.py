@@ -1324,6 +1324,121 @@ async def test_how_far_thread_1_may_fall_behind(dut):
 
 
 @cocotb.test()
+async def test_thread_1_stands_still_for_once(dut):
+    """formal/again_props.sv on the chip: objects without a pause, and a thread 1 that takes nothing until the bridge is full and bytes are lost.  Then it takes one word between any two bytes, which is only just enough, so the bridge stays as full as it is.
+    The object that was on its way is lost, and no byte of a later one, for objects of up to 15 bytes."""
+    ls, later, hurt = await begin(dut), Counter(), Counter()
+    await ls.load(0, asm.assemble(f"{CLOCKED_RULES}\nhalt").words[0])
+    await ls.clock(run=1)
+    while not ls.emu.th[0].halted:
+        await ls.clock()
+    for size in (1, 8, 15, 16):
+        for stall in random.Random(f"stall-{size}-{SHARD}").sample(range(18, 40), 6):
+            await start_again(ls, ("sput race, RACE_ON | RACE_BRIDGE\nnop\n" + "sput do, 0x11\nsput race, RACE_GOOD\n" * 3 + f"mov per, 8\nmov x, {size}\ntstart\n"
+                                   f"l: wait tick\nsput do, 0x22\ndjnz x, l\nsput race, RACE_GOOD\nmov x, {size}\njmp l",
+                                   f"mov per, {8 * stall + stall % 8 + 1}\ntstart\nwait tick\nmov per, 8\ntstart\nmov x, 1\nl: sget y, bridge\nwait tick | jmp l"), 0)
+            back, whole = None, False
+            for at in range(8 * stall + 8 * (4 * size + 30)):
+                cut = bool(ls.emu.race.bridge.cut)
+                await ls.clock()
+                b = ls.emu.race.bridge
+                hurt[size] += back is None and bool(b.cut)
+                back = at if back is None and ls.emu.th[1].x == 1 else back
+                if back is None or at < back + 10:             # it has taken a word in front of the next byte
+                    continue
+                later[size] += bool(b.cut) and not cut
+                whole |= not b.cut
+            assert ls.emu.race.leads[0] and whole
+    dut._log.info(f"{ls.compared} clocks compared, lost later: {dict(later)}")
+    assert all(hurt[size] for size in (1, 8, 15, 16)), "the bridge was never full"
+    assert not (later[1] or later[8] or later[15]) and later[16], dict(later)
+
+
+def burst_then(most, apart, per, objects, pause, size, rest):
+    """Lane 0 leads and sends `objects` of them with a byte every `per` clocks, and then goes on with one every `apart` clocks.  `z` is 99 from the clock behind the last byte of the burst on, so there are fewer objects than that.
+    The objects of the burst have `size` bytes, and it ends inside of one, of which `rest` bytes are still to come."""
+    return ("sput race, RACE_ON\n" + "nop\n" * 10 + "sput do, 0x11\nsput race, RACE_GOOD\n" * 3 + f"mov x, {pause}\np: djnz x, p\nmov z, {objects}\nmov per, {per}\ntstart\n"
+            f"o: mov x, {size}\nb: wait tick\nsput do, y\nadd y, y, 1\ndjnz x, b\nsput race, RACE_GOOD\ndjnz z, o\nmov x, {most - rest}\nc: wait tick\nsput do, y\nadd y, y, 1\ndjnz x, c\nmov z, 99\nmov per, {apart}\ntstart\n"
+            f"mov x, {rest}\nl: wait tick\nsput do, y\nadd y, y, 1\ndjnz x, l\nsput race, RACE_GOOD\nmov x, {most}\njmp l", "h: jmp h")
+
+
+class Settles:
+    """Counts the frames whose contents are fixed behind the burst, and which of them say that bytes were lost."""
+
+    def __init__(self):
+        self.line, self.was, self.fixed, self.before = [], False, 0, None
+
+    def look(self, emu):
+        race = emu.race
+        self.line += [emu.uo_out >> 6 & 1] if race.on else []
+        if self.before is None and emu.th[0].z == 99:
+            self.before = self.fixed
+        now = bool(race.on and race.src == 0 and race.frame and race.keeps[0])
+        self.fixed, self.was = self.fixed + (now and not self.was), now
+
+    def last(self):
+        """the number of the last frame with bit 3, 0: none"""
+        frames = Parser().feed(bytes(uart_decode(self.line[self.line.index(1):], 1)[0]))
+        assert self.before is not None and len(frames) - self.before > 4
+        return max((n for n, f in enumerate(frames[self.before:], 1) if f.lost), default=0)
+
+
+# (bytes of an object, distance behind the burst and in it, objects, pause, bytes of an object in the burst, bytes of the last one that come behind it).  They need all three frames; found on the model among some 2,000 drawn at random
+THREE_FRAMES = [(8, 26, 10, 10, 39, 6, 2), (8, 26, 4, 13, 12, 1, 1), (8, 26, 7, 17, 38, 7, 3), (8, 26, 9, 16, 45, 3, 1), (8, 26, 6, 3, 2, 4, 2), (8, 26, 11, 14, 34, 4, 2)]
+
+
+@cocotb.test()
+async def test_three_frames_behind_a_burst(dut):
+    """formal/settle_props.sv on the chip: a signal that is too fast for a while, and then keeps the distance of docs/FIRMWARE.md.  At most three frames behind the burst say that bytes were lost, and there are bursts that need all three."""
+    ls, rng, seen = await begin(dut), random.Random(f"burst-{SHARD}"), Counter()
+    drawn = [(most, apart, rng.choice((6, 7, 9, 14)), rng.randrange(3, 20), rng.randrange(1, 60), rng.randrange(1, most + 1), rng.randrange(1, most)) for most, apart in ((8, 26), (8, 26), (9, 29), (13, 103))]
+    for job in THREE_FRAMES[SHARD % 3::3] + drawn:
+        await start_again(ls, (f"sput baud, 0\n{CLOCKED_RULES}\nhalt", "halt"), 60)
+        await start_again(ls, burst_then(*job), 0)
+        s = Settles()
+        while s.before is None or s.fixed < s.before + 7:
+            await ls.clock()
+            s.look(ls.emu)
+        n = s.last()
+        assert n == 3 if job in THREE_FRAMES else n <= 3, (job, n)
+        seen[n] += 1
+    dut._log.info(f"{ls.compared} clocks compared, the last frame that tells of a loss: {dict(seen)}")
+
+
+@cocotb.test()
+async def test_two_rules_and_one_frame(dut):
+    """formal/apart_props.sv on the chip, as a race: two rules that differ in the inversion of the data, the first value of the CRC or the inversion of the CRC, and the right one is in lane 1.  It wins, whatever the difference is and whatever the
+    length of the frames.  But if all three differ, and for one length only, each frame is good by both of them, and then lane 0 wins with the wrong one."""
+    ls, seen = await begin(dut), Counter()
+    rng = random.Random(f"apart-{SHARD}")
+    program = ("sput race, RACE_ON\nsget cfg, r_cfg\nsget polyl, r_poly\nf: sget crcl, r_init\nb: wait rise ui2 | in\nbpl ui1, b\nsget y, r_left\nxor y, y, crcl\nbne y, 0, wrong\n"
+               "sput do, 1\nsput do, 2\nsput do, 3\nsput race, RACE_PROOF\njmp f\nwrong: sput race, RACE_BAD\njmp f")
+    for p in range(SHARD % 2, 4, 2) if SHARD else range(4):
+        (width, poly), blind = CRC[p], {5: 9, 8: 2, 15: None, 16: 4}[CRC[p][0]]
+        for d in range(1, 8):
+            for size in (2, 3, 4, 9):
+                if 8 * size <= width:
+                    continue
+                right = rng.randrange(8)                     # 4 the data are inverted, 2 the CRC begins with ones, 1 it is sent inverted
+                frames = [0x1000 | p << 10 | (v & 3) << 8 | (v >> 2) << 15 for v in (right ^ d, right)]
+                await start_again(ls, ("\n".join(f"sput race, RACE_SLOT | {s} << 8\nsput rule_d, 300\nsput rule_n, 1\nsput rule_line, 0x8036\nmov x, {w & 0xFF}\nmov y, {w >> 8}\nshl y, y, 8\nor x, x, y\nsput rule_frame, x"
+                                                 for s, w in enumerate(frames)) + "\nhalt", "halt"), 40)
+                await start_again(ls, (program, program), 12)
+                for _ in range(5):                       # until one leads; behind that, 64 edges without a report would take the lead away again
+                    bits = with_crc([rng.getrandbits(1) for _ in range(8 * size - width)], width, poly, right >> 1 & 1, right & 1)
+                    await send(ls, [b ^ right >> 2 for b in bits])
+                    for _ in range(20):
+                        await ls.clock()
+                    if any(ls.emu.race.leads):
+                        break
+                both = d == 7 and size == blind
+                assert list(ls.emu.race.leads) == [both, not both], (width, d, size, right)
+                seen["nobody can tell" if both else "the right one wins"] += 1
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert seen["the right one wins"] > 30 and seen["nobody can tell"] >= 1
+
+
+@cocotb.test()
 async def test_a_load_that_stops_in_the_middle(dut):
     """examples/rules.s replaces rules as docs/HOST.md says, the host stops it in any clock, and begins again with another rule.  The slot is always empty or whole, and the others stay as they are."""
     rng, ls = random.Random(f"replace-{SHARD}"), await begin(dut)

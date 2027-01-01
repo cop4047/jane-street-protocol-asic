@@ -60,12 +60,16 @@ PROOFS = {
     # when nothing is lost: bytes so many bits of uo6 apart, in objects of up to so many bytes
     **{f"enough_{most}": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "enough_props.sv"], cover=60, define=f"STREAM_ALONE -D ENOUGH_MOST={most} -D ENOUGH_APART={apart}", witness="ENOUGH_SIGNAL", search=False, engine="smtbmc bitwuzla")
        for most, apart in ENOUGH.items()},
+    # and how soon that is so again behind a burst
+    **{f"settle_{most}": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "settle_props.sv"], cover=100, define=f"STREAM_ALONE -D SETTLE_MOST={most} -D SETTLE_APART={apart}", witness="SETTLE_SIGNAL", search=False, engine="smtbmc bitwuzla")
+       for most, apart in ENOUGH.items()},
     "race": Proof("proto_race", ["proto_race.sv"], ["race_contract.sv", "race_props.sv"], cover=20, define="RACE_ALONE"),
     "bridge": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv"], cover=30, define="BRIDGE_ALONE"),
     "taker": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "taker_props.sv"], cover=30, define="BRIDGE_ALONE", engine="smtbmc bitwuzla"),      # the same words, from the far end
     "pace": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=40, define="BRIDGE_ALONE -D PACE_MOST=15", engine="smtbmc bitwuzla"),      # how fast thread 1 has to be
     "lag": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "lag_props.sv"], cover=40, define="BRIDGE_ALONE -D LAG_SUM=15", engine="smtbmc bitwuzla"),      # how far it may fall behind
     "early": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "early_props.sv"], cover=44, define="BRIDGE_ALONE -D EARLY_ROOM=16", engine="smtbmc bitwuzla"),      # what waits for the win
+    "again": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "again_props.sv"], cover=40, define="BRIDGE_ALONE -D AGAIN_MOST=15", engine="smtbmc bitwuzla"),      # thread 1 has been too slow, and is not any more
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
     "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
@@ -74,6 +78,7 @@ PROOFS = {
     "dict": Proof("rule_dict", ["rule_dict.sv"], ["dict_props.sv"], cover=8, engine="smtbmc bitwuzla"),
     "whole": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # nobody sees half a rule
     "reread": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # nor does a program that reads it word by word
+    "apart": Proof("rule_dict", ["rule_dict.sv"], ["apart_props.sv"], cover=40, engine="smtbmc bitwuzla"),      # two rules and one frame
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["../tb/ihp/RM_IHPSG13_1P_core_behavioral.v", "../tb/ihp/RM_IHPSG13_1P_64x16_c2.v", "imem_props.sv"], cover=8, define="FUNCTIONAL -D SYNTHESIS"),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
@@ -86,6 +91,8 @@ PROOFS = {
     "pace_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "pace_props.sv"], cover=30, define="BRIDGE_ALONE -D PACE_MOST=16 -D PACE_SIGNAL", fails="u_pace.p_room"),      # one byte more is too much
     "lag_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "lag_props.sv"], cover=26, define="BRIDGE_ALONE -D LAG_SUM=16", fails="u_lag.l_room", engine="smtbmc bitwuzla"),
     "early_17": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "early_props.sv"], cover=26, define="BRIDGE_ALONE -D EARLY_ROOM=17 -D EARLY_SIGNAL", fails="u_early.e_room", engine="smtbmc bitwuzla"),
+    "again_16": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "again_props.sv"], cover=30, define="BRIDGE_ALONE -D AGAIN_MOST=16 -D AGAIN_SIGNAL", fails="u_again.n_room"),
+    "apart_all": Proof("rule_dict", ["rule_dict.sv"], ["apart_props.sv"], cover=40, define="APART_ALL", fails="u_apart.a_apart", engine="smtbmc bitwuzla"),      # rules that differ in all three, and a frame of two bytes
     "whole_once": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_ONCE", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # the rule is written once, from word 0 on
     "whole_lost": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_LOST", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # thread 0 writes into another slot in the same clock
     "reread_four": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=14, define="REREAD_FOUR", fails="u_reread.r_four", engine="smtbmc bitwuzla"),      # four words, and a pause between two of them
@@ -248,6 +255,13 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "the level to the host is 0": ("host", "proto_host_spi.sv", "answer = 8'(h_rx_level);", "answer = 8'd0;"),
     "the learner counts whole units from an edge": ("learner", "proto_learner.sv", ".load(pe), .half(1'b1)", ".load(pe), .half(1'b0)"),
     "the threads exchange their programs": ("core", "proto_core.sv", ".wdata(h_prog_d), .rdata(t_instr[t])", ".wdata(h_prog_d), .rdata(t_instr[1-t])"),
+    # behind a stall, behind a burst, and two rules for one frame
+    "a full bridge takes nothing until it is empty": ("again", "thread_bridge.sv", "    wire         room  = !level[4];", "    logic        jam;\n    always_ff @(posedge clk or negedge rst_n)\n        if (!rst_n) jam <= 1'b0;\n        else jam <= level[4] || (jam && level != 5'd0);\n    wire         room  = !level[4] && !jam;"),
+    "the bridge never forgets that an object was cut": ("again", "thread_bridge.sv", "cut <= (cut || miss) && !(good || bad || trip || drop);", "cut <= (cut || miss) && !(bad || trip || drop);"),
+    "a ring that has refused a byte refuses the next object": ("settle_8", "do_stream.sv", "cut[l]    <= miss || (cut[l] && !(good[l] || bad[l]));", "cut[l]    <= miss || (cut[l] && !bad[l]);"),
+    "nothing is pushed out of a full ring": ("settle_8", "do_stream.sv", "!keeps && (held >= 5'd14);", "!keeps && (held == 5'd14);"),
+    "the CRC-16 begins with half of its ones": ("apart", "rule_dict.sv", "{16'hFFFF, 16'h7FFF, 16'h00FF, 16'h001F}", "{16'h00FF, 16'h7FFF, 16'h00FF, 16'h001F}"),
+    "both lanes read the CRC of slot 0": ("apart", "rule_dict.sv", "        wire        has  = r[60];", "        wire        has  = mem[60];"),
     # J7: the data objects
     "a lost byte is not told": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || (lost[l] && !begins);"),
     "a byte that is pushed out is not told": ("stream", "do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= miss || (lost[l] && !begins);"),

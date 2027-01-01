@@ -203,6 +203,7 @@ def show_rules(seed, out):
     for slot, rule in sorted(rules.items()):
         if rule and rule.crc:
             ok &= ends(slot, rule, read_back(chip, slot), out)
+            ok &= twins(slot, rule, read_back(chip, slot), out)
     return replace_while_read(chip, 5, rules[5], out) and ok
 
 
@@ -220,6 +221,34 @@ def ends(slot, rule, words, out):
     right = unseen == [f"00 {where}" for where, safe in (("in front", "+ones" in rule.crc), ("behind", "+inv" in rule.crc)) if not safe]
     out(f"slot {slot}  {rule.crc}: a byte 00 or ff too many at an end of a frame is {'not noticed if it is ' + ' or '.join(unseen) if unseen else 'always noticed'}; as the proof says" + ("" if right else "    WRONG"),
         kind="ends", slot=slot, crc=rule.crc, unseen=unseen, ok=right)
+    return right
+
+
+def twins(slot, rule, words, out):
+    """Whoever does not know a CRC exactly writes several rules with its polynomial, and the race has to tell them apart.  Good frames of this rule of every length, tried by the seven that differ from it only in the inversion of the data,
+    +ones or +inv, with what their receivers read from the dictionary."""
+    width = {"crc5": 5, "crc8": 8, "crc15": 15, "crc16": 16}[rule.crc.split("+")[0]]
+    e, rng, both = Rules(), random.Random(f"twins-{slot}"), []
+    e.slots[slot] = words
+    poly, begin, left = (e.read(slot, isa.SIGS[r]) for r in ("r_poly", "r_init", "r_left"))
+    for size in range(width // 8 + 1, 17):
+        message, crc = [rng.getrandbits(1) for _ in range(8 * size - width)], begin
+        for bit in message:
+            crc = crc_step(crc, poly, bit)
+        frame = message + [crc >> i & 1 ^ (left != 0) for i in range(width)]             # as examples/bridge.s sends it: the lowest bit of the register first, inverted if the rule says so
+        for d in range(8):
+            e.slots[slot] = words[:3] + [words[3] ^ (d & 3) << 8 ^ (d >> 2) << 15]
+            got = e.read(slot, isa.SIGS["r_init"])
+            for bit in frame:
+                got = crc_step(got, poly, bit ^ d >> 2)
+            if got == e.read(slot, isa.SIGS["r_left"]):
+                both.append((size, d))
+    itself = [(size, 0) for size in range(width // 8 + 1, 17)]
+    fooled = [(size, d) for size, d in both if d]
+    right = [x for x in both if not x[1]] == itself and fooled == [(n, 7) for n in {5: [9], 8: [2], 15: [], 16: [4]}[width]]
+    text = " and ".join(f"frames of {size} bytes, if {'all three differ' if d == 7 else f'difference {d}'}" for size, d in fooled)
+    out(f"slot {slot}  and the seven rules that differ from it only in the inversion of the data, +ones or +inv: a frame that is good by one of them is never good by the other{', but for ' + text if text else ''}; as the proof says" + ("" if right else "    WRONG"),
+        kind="twins", slot=slot, crc=rule.crc, both=fooled, ok=right)
     return right
 
 

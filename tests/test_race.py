@@ -594,6 +594,44 @@ def test_the_same_numbers_everywhere():
     assert "| up to " + " | ".join(map(str, ENOUGH)) + " |\n" in text and "| " + " | ".join(map(str, ENOUGH.values())) + " |\n" in text
 
 
+def behind_a_burst(most, apart, bit, rng):
+    """Lane 0 leads, and its bytes come far too fast for a while.  From one byte on they come `apart` bits from each other, in objects of up to `most` bytes as before.  Whether bit 3 is set in each frame whose contents were fixed behind this byte."""
+    b, lane = Bench({0: SURE, 1: SURE}, bit=bit), 0
+    for _ in range(4):
+        b.word(lane)
+    b(n=rng.randrange(1, 300 * bit))
+    fast, until, calm = rng.choice((1, 2, 5, 10, 20)) * bit, rng.randrange(40, 500) * bit, None
+    new, size, due, fixed, before = 0, rng.randrange(1, most + 1), 0, 0, 0
+    was = b.race.src == lane and b.race.frame and b.race.keeps[lane]
+    for at in range(until + 12 * (apart + 20) * bit):
+        begins = False
+        if at >= due and new < size:
+            b(push=(at & 0xFF, None))
+            new, begins = new + 1, calm is None and at >= until
+            calm = at if begins else calm
+            due = at + (rng.randrange(1, fast + 1) if calm is None else apart * bit)
+        elif new >= size:
+            b(GOOD)
+            new, size = 0, rng.choice((most, rng.randrange(1, most + 1)))
+        else:
+            b()
+        now = b.race.src == lane and b.race.frame and b.race.keeps[lane]
+        fixed, was = fixed + bool(now and not was), now
+        before = fixed if begins else before
+    assert b.leader() == lane
+    return [f.lost for f in Parser().feed(bytes(uart_decode(b.line[b.line.index(1):], bit)[0]))][-(fixed - before) or None:]
+
+
+def test_three_frames_behind_a_burst():
+    """formal/settle_props.sv: behind a burst the first three frames can say that bytes were lost, and no later one.  Each pair of the table needs all three somewhere.  (The last frame can be cut off, so there is one fewer to be seen, and the limit holds all the more.)"""
+    for most, apart in ENOUGH.items():
+        last = Counter()
+        for i in range(24):
+            lost = behind_a_burst(most, apart, 1 + i % 2, random.Random(f"burst-{most}-{i}"))
+            last[max((n for n, x in enumerate(lost, 1) if x), default=0)] += 1
+        assert max(last) == 3, (most, apart, last)
+
+
 def races_of(seed, clocks=100_000, ends=.0001):
     """Lanes that win, lose and wait for the line at any time, through several races: (the race, [what was on uo6 during each of them], in how many clocks the line was free while two lanes waited for it
     with different times).  `ends`: how likely a race ends in a clock.
@@ -868,6 +906,59 @@ def test_how_far_thread_1_may_fall_behind(monkeypatch):
     assert all(refused(most, 16 - most) for most in range(1, 17))
     monkeypatch.setattr(emu_model.Bridge, "level", property(lambda s: len(s.visible) + len(s.good) + len(s.new) + 1))
     assert any(refused(most, 15 - most) for most in range(1, 16)), "a smaller bridge is not noticed"
+
+
+def after_a_stall(size, stall, rng):
+    """Objects of `size` bytes without a pause, while the rules lead.  Thread 1 takes nothing until `stall` bytes have come, and then one word between any two bytes.  [the number of the object of each byte that found no room], the object in which it was back"""
+    b, lost, came, n, back = emu_model.Bridge(), [], 0, 0, None
+    quiet = dict.fromkeys(("good", "bad", "crc", "trip", "win", "over"), 0) | {"push": None, "lead": 1}
+    for at in range(stall + 8 * size):
+        b.step(False, None, quiet | {"push": 0x55})
+        came += 1
+        if b.cut:
+            lost.append(n)
+        if at >= stall:
+            back = n + (came == size) if back is None else back
+            for take in rng.sample((True, False, False), 3):
+                b.step(take, None, quiet)
+        if came == size:
+            b.step(False, None, quiet | {"good": 1})
+            came, n = 0, n + 1
+    return lost, back
+
+
+def test_thread_1_stands_still_for_once():
+    """formal/again_props.sv: a full bridge does not have to run empty.  As soon as thread 1 takes a word between any two bytes again, only the object that is on its way is lost.  One of 16 bytes is too much for that."""
+    hurt = 0
+    for size in range(1, 17):
+        later = 0
+        for stall in range(1, 60):
+            lost, back = after_a_stall(size, stall, random.Random(f"stall-{size}-{stall}"))
+            hurt += bool(lost)
+            later += sum(n > back for n in lost)
+        assert bool(later) == (size == 16), size
+    assert hurt > 500
+
+
+@pytest.mark.parametrize("name, blind", [("crc5", 9), ("crc8", 2), ("crc15", None), ("crc16", 4)])
+def test_two_rules_and_one_frame(name, blind):
+    """formal/apart_props.sv: rules of one polynomial that differ in the inversion of the data, `+ones` or `+inv`.  A frame that is good by one is never good by the other, but for one length, and only if all three differ."""
+    rng = random.Random(f"apart-{name}")
+    for a in range(8):
+        for d in range(1, 8):
+            r = Rules()
+            for slot, v in enumerate((a, a ^ d)):
+                r.slots[slot] = Rule(20, ("data",), 1, crc=name + "+ones" * (v & 1) + "+inv" * (v >> 1 & 1), datainv=bool(v >> 2)).words()
+            (poly, *_), (begin0, left0), (begin1, left1) = [[r.read(s, isa.SIGS[x]) for x in w] for s, w in ((0, ("r_poly",)), (0, ("r_init", "r_left")), (1, ("r_init", "r_left")))]
+            width = int(name[3:])
+            for size in range(width // 8 + 1, 17):
+                c0, c1 = begin0, begin1
+                for i in range(8 * size):
+                    if i == 8 * size - width:
+                        crc = c0                   # the message is over: its CRC, lowest bit of the register first, inverted if the rule says so
+                    bit = rng.getrandbits(1) if i < 8 * size - width else crc >> (i - 8 * size + width) & 1 ^ (a >> 1 & 1)
+                    c0, c1 = emu_model.crc_step(c0, poly, bit), emu_model.crc_step(c1, poly, bit ^ (d >> 2))
+                assert c0 == left0 and (c1 == left1) == (d == 7 and size == blind), (a, d, size)
 
 
 def first_objects(size, crc, wins, steady=False):

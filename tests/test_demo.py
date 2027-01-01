@@ -33,9 +33,10 @@ def test_the_dictionary(capsys):
     assert demo_cli.main(["rules", "--json"]) == 0
     got = lines(capsys)
     assert [x["slot"] for x in got if x["kind"] == "rule"] == list(range(8)) and got[7]["words"] == [0, 0x7700, 0, 0]
-    assert [x["kind"] for x in got[8:]] == ["ends", "ends", "replaced", "result"]
-    assert [(x["slot"], x["unseen"]) for x in got[8:10]] == [(2, []), (4, ["00 in front", "00 behind"])]
-    assert list(got[10]["seen"]) == ["old", "empty", "new"] and sum(got[10]["seen"].values()) == got[10]["reads"] > 20
+    assert [x["kind"] for x in got[8:]] == ["ends", "twins", "ends", "twins", "replaced", "result"]
+    assert [(x["slot"], x["unseen"]) for x in got[8:12:2]] == [(2, []), (4, ["00 in front", "00 behind"])]
+    assert [(x["slot"], x["both"]) for x in got[9:12:2]] == [(2, [[4, 7]]), (4, [[2, 7]])]
+    assert list(got[12]["seen"]) == ["old", "empty", "new"] and sum(got[12]["seen"].values()) == got[12]["reads"] > 20
 
 
 def test_a_crc_that_begins_with_another_value_is_an_error(monkeypatch, capsys):
@@ -46,12 +47,21 @@ def test_a_crc_that_begins_with_another_value_is_an_error(monkeypatch, capsys):
     assert [x["kind"] for x in lines(capsys) if not x["ok"]] == ["rule", "ends", "result"]
 
 
+def test_a_wrong_end_of_a_crc_is_an_error(monkeypatch, capsys):
+    """A receiver that is told the wrong polynomial, or nothing about the inversion of its data, does not tell the rules apart as the proof says."""
+    step = demo_cli.crc_step
+    for broken in (lambda crc, poly, bit: step(crc, poly, 0), lambda crc, poly, bit: step(crc, poly ^ 1, bit) & 0xFFFF):
+        monkeypatch.setattr(demo_cli, "crc_step", broken)
+        assert demo_cli.main(["rules", "--json"]) == 1
+        assert "twins" in [x["kind"] for x in lines(capsys) if not x["ok"]]
+
+
 def test_half_a_rule_is_an_error(monkeypatch, capsys):
     """The host writes the new rule only once."""
     monkeypatch.setattr(Rule, "replacing", Rule.to_bytes)
     assert demo_cli.main(["rules", "--json"]) == 1
     got = lines(capsys)
-    assert [x["kind"] for x in got if not x["ok"]] == ["replaced", "result"] and "half a rule" in got[10]["seen"]
+    assert [x["kind"] for x in got if not x["ok"]] == ["replaced", "result"] and "half a rule" in got[12]["seen"]
 
 
 def test_a_lane_that_waits_for_too_long_is_an_error(replay):

@@ -1,6 +1,6 @@
 # A protocol processor with one-clock bit operations, and how far it is verified
 
-*Tiny Tapeout, IHP 130 nm CMOS5L, 8x4 tiles, 60 MHz. State of the RTL: commit `5e6aba6`.*
+*Tiny Tapeout, IHP 130 nm CMOS5L, 8x4 tiles, 60 MHz. State of the RTL: commit `0db14a4`.*
 
 ## Abstract
 
@@ -13,7 +13,7 @@ for different mistakes: lockstep simulation against a cycle-accurate model, proo
 for this, what they got wrong, and what caught it.
 
 **Words used for evidence.** *Proven*: by k-induction, for any number of clocks and any input that the stated assumptions allow. *Simulated*: true in the runs that are counted. *Synthesised*: from cells before placement. *Planned*: does not exist
-yet. There is no silicon and no finished layout.
+yet. There is a finished layout, but no silicon.
 
 | Block | State | Evidence |
 |---|---|---|
@@ -445,7 +445,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 
 ## 7. What this does not show
 
-* **No layout, no silicon.** Whether the chip runs at 60 MHz is a question for place and route. The gate-level tests use unit delays.
+* **No silicon.** The layout has no rule, LVS or timing errors in the three corners of the PDK (README.md), with 0.61 ns left in the slow one. That is an analysis with the models of the PDK, not a measurement. The gate-level tests use unit delays, on the synthesised netlist and on the routed one.
 * **Metastability** is not modelled. Inputs change at any phase, but a flip-flop always sees a clean level.
 * **There is a proof about every file of the RTL, but not of everything in it.** Of the learner only that its numbers are usable, not that its verdict is right. Of the race only that it follows its rules, not that these find the right slot: that is measured, on simulated signals. Of the CRC hunter that it never rules out the right CRC, not how soon it rules out the wrong ones. That a whole program is right is not proven for any program.
 * **Nine searches for faults that no proof notices have each found some.** A tenth, by reading alone and about J7 and J8, found none. A twelfth, once more by reading, named one that they do notice. Nothing says that the next one would not find more.

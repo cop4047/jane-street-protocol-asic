@@ -3,7 +3,7 @@
 For the [protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) of Jane Street. What the entry shows, how to check it, and what is still missing before it can be handed in.
 The rules quoted here were read on that page on December 31, 2026. It can change; it counts, not this file.
 
-**State: not ready to submit.** The design, the toolchain, the tests and the write-up are there. Asked for and not shown here are a passing GDS and precheck, and a licence is missing: see [Before the deadline](#before-the-deadline).
+**State: not ready to submit.** The design, the toolchain, the tests and the write-up are there. A licence is missing, and the repository has to be public: see [Before the deadline](#before-the-deadline).
 
 ## In one minute
 
@@ -86,14 +86,14 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | Public repository, open source | – | **open**: no `LICENSE` file; whether the repository is public has to be looked up |
 | RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
-| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml` | **open**, below |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed for commit `aec4c7c`, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
 | Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
 | Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
 | How AI tools were used | docs/ARCHITECTURE_WHITEPAPER.md, section 6 | there |
 | External parts that the design needs | docs/FIRMWARE.md; README.md, "What this is not" | there |
 | 8x4 tiles in `info.yaml` | `tiles: "8x4"` | there |
-| Gate-level simulation, recommended | `make gates`, on the netlist of Yosys, unit delays | there for synthesis, **open** for the netlist after place and route |
+| Gate-level simulation, recommended | `make gates`, unit delays; README.md: 37 of 37 tests on the synthesised netlist and on the routed one | there |
 | Demo, optional | `scripts/demo_cli.py` | there |
 
 The page names flexibility as the main criterion: can the chip be programmed for protocols it was not designed for? The shortest evidence is `examples/`: CAN, JTAG and PS/2 were added as programs. The write-up counts as well, so it says what is *not* shown, too.
@@ -113,7 +113,7 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one lane or one wire at a time; hours |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
 
-What none of these can show is in docs/ARCHITECTURE_WHITEPAPER.md, section 7, and docs/VERIFICATION.md, "What is not covered". Above all: **no layout, no silicon, no real device on the pins**, and that the race finds the right rule is measured, not proven.
+What none of these can show is in docs/ARCHITECTURE_WHITEPAPER.md, section 7, and docs/VERIFICATION.md, "What is not covered". Above all: **no silicon, no real device on the pins**, and that the race finds the right rule is measured, not proven.
 
 ## On the board
 
@@ -130,11 +130,10 @@ No chip exists, so nobody has done this. It follows from docs/HOST.md.
 
 **January 18, 2027, 11:59 p.m. AoE.** The page says that the submission form came by email to those who signed up, and gives asic-competition@janestreet.com for those who have none.
 
-In this order, because the first one can take the longest:
+The first two are done and have to pass again after every change in `src/`:
 
-1. **GDS.** Synthesis: 18,459 cells, 2,622 flip-flops and 4 SRAM macros, 0.354 mm², 29.3 % of the placement rows (README.md). The program stores are macros of the PDK now, with a fixed place and power stripes (`src/config.json`, `src/pdn_cfg.tcl`). Whether the job `gds` passes with them is not recorded in this repository: look at the run of the last commit on `main`.
-   GitHub ends a job after 6 hours. For that case the page allows a local run of the flow and the custom GDS action of Tiny Tapeout, which still needs the precheck.
-2. **Precheck.** `gds.yaml` has the jobs `gds` and `precheck`; the same run shows whether the second one passes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
+1. **GDS.** README.md, "Layout", records that the job `gds` has passed for commit `aec4c7c`, in 43 minutes. A run of the same flow on a PC has 0.61 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
+2. **Precheck.** The same run, 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
 3. **`docs/info.md`.** The data sheet is there. The template checks it in `docs.yaml` (`tt_tool.py --check-docs`), which is missing here.
 4. **`LICENSE`.** The owner has to choose one. Without it the repository is not open source, public or not.

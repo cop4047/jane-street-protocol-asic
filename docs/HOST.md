@@ -108,8 +108,8 @@ the FPGA attributes and the FIFO's head register were dropped.
 | Area | 0.354 mm², 29 % of the 1.225 mm² of the 8x4 block |
 | Longest path between flip-flops, slow corner (1.08 V, 125 °C) | 8.8 ns of the 16.7 ns at 60 MHz; 14.3 ns if it began and ended at an SRAM |
 
-The path is ABC's estimate without wires, clock-to-output and setup times. It says that the architecture has room, not that the chip runs at 60 MHz; only
-place and route can say that. Area per module and the limits that the script checks: README.md.
+The path is ABC's estimate without wires, clock-to-output and setup times. With clock tree and extracted wires the layout
+has 0.61 ns left at 60 MHz in the slow corner. Layout, area per module and the limits that the script checks: README.md.
 
 ## Tests
 

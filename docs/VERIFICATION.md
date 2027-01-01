@@ -180,21 +180,21 @@ Not predicted: answers that docs/HOST.md leaves undefined, and answers at an SCK
 | `proto_learner.sv`, `crc_hunter.sv`, `proto_dpll.sv` | 628 | 615 | 13 | 0 |
 | `rule_dict.sv`, `proto_race.sv`, `do_stream.sv` | 725 | 716 | 9 | 0 |
 | `thread_bridge.sv` | 97 | 95 | 2 | 0 |
-| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 313 | 311 | 2 | 0 |
+| `proto_core.sv`, `proto_fifo.sv`, `proto_imem.sv`, `proto_sync2.sv` | 321 | 317 | 4 | 0 |
 | `proto_host_spi.sv`, `proto_rst_sync.sv`, top level | 164 | 152 | 12 | 0 |
-| Sum | 2,526 | 2,488 | 38 | 0 |
+| Sum | 2,534 | 2,494 | 40 | 0 |
 
 * The unchanged design has to pass the same tests first, a change that does not compile is counted by itself (8 more, not in the table), and a run without a result is never counted as noticed.
 * The first shard of random programs alone finds almost all changes of `proto_thread.sv`, and, before J8, the first shard of the race soak some 610 of the 640 in the three files of the race: a comparison of all registers in every clock leaves little room to hide.
-* When the race was added, only the files and lines that it has changed were run again; the numbers of the others are from before. The same with the bridge: its 97 changes and the 203 in the lines that J8 has changed in other files were run, and none of them was missed. No other line was run again against the tests of today.
-* The 38 without a difference are listed in `EQUIVALENT`, each with its reason: 33 are reset values that are written before anybody can see them, two are the same number modulo its width, two are bits of the answer register that never reach a
-  sampling edge, and one is a read of the program store whose result nobody looks at.
+* When the race was added, only the files and lines that it has changed were run again; the numbers of the others are from before. The same with the bridge: its 97 changes and the 203 in the lines that J8 has changed in other files were run, and none of them was missed. For J9 the 8 changes of `proto_imem.sv` and the 11 in the lines of `proto_core.sv` around it. No other line was run again against the tests of today.
+* The 40 without a difference are listed in `EQUIVALENT`, each with its reason: 33 are reset values that are written before anybody can see them, two are the same number modulo its width, two are bits of the answer register that never reach a
+  sampling edge, two are in the guard that stops a build with program stores of another size (`make lint` rejects both), and one is a read of the program store whose result nobody looks at.
 * The limits, `>` for `>=` and the like, came later: 30 changes in all files, 27 noticed. The other three make no difference: the smaller of two equal numbers is either of them, a register gets the value that it has, and 11 + 4 and 14 + 1 are the 15 at which the score stops.
 * The wires between the modules came last. None of the changes above touches a connection such as `.clear`, because there is no operator in it. Now every port of every instance is tied to 0 and to 1 (496 changes), and what belongs to one thread or lane is taken from the other one
   (163). Of the 163, 161 are noticed, and two make no difference: a flag is set, or cleared, whichever thread asks.
   Of the 496, 490 were noticed at once and four make no difference: two resets of a time base that `clr` holds at 0 anyway, and the run bits, which the top level does not use. The other two were holes. `pairs` of the learner could read 0 for ever, because the tests looked at the learner and not at what a program gets from it;
   `test_a_program_reads_the_whole_verdict` now judges the 8 bytes that a host receives. And with `uo` tied to 0 the test of the relay waited for ever, which is no verdict; it has a limit now.
-* The table and the 496 are from before J9. Of the SRAM store the changes were made again: 32 in `proto_imem.sv`, now with the ports of the macros, and every one in the lines of `proto_core.sv` that J9 has changed. The latter are all noticed. Of the 32 the tests noticed 24. Two of the others are a check of a parameter, which is no hardware, and two let a write show
+* The 496 are from before J9. Of the SRAM store the changes were made again: 32 in `proto_imem.sv`, the 8 of the table and the ports of the macros, and every one in the lines of `proto_core.sv` that J9 has changed. The latter are all noticed. Of the 32 the tests noticed 24. Two of the others are a check of a parameter, which is no hardware, and two let a write show
   at the output, where nobody on the chip looks (the proof `imem` does). The last four were a hole: `A_DLY` of the macro could be 0 against its datasheet, because IHP's model works the same with it. `test_directed_the_delay_input_of_the_srams` notices that now.
 * Three kinds of changes had been left out of the generator, and nobody had noticed: constants in hexadecimal, such as the polynomials and the sync bytes, fields at a fixed place, such as `[448 +: 16]`, and a single register in a group that is reset together. They are 166 more changes in ten files, not in the table. The tests notice 136. The other 30 make no difference and are
   in `EQUIVALENT`: all are registers that are not reset and that nobody looks at before they are written, 13 in `proto_race.sv`, 10 in `do_stream.sv`, 6 in `thread_bridge.sv` and one in `proto_core.sv`. The proofs were run on the 66 of them in `thread_bridge.sv`, `do_stream.sv` and `rule_dict.sv` and notice 57; the tests notice the other nine.
@@ -225,9 +225,49 @@ flags of a frame, the count of damaged frames, a frame with an impossible `LEN` 
 * The demo judges a recorded race again and again, each time with one thing wrong in what the chip has said: a byte outside of the frames, a damaged frame, a loss, wrong data in one slot, a wrong rate or DO_ID in slot 7. It has to name just that. Unchanged, the same recording passes.
 * Of 131 changes of the parser 9 are left: the size of a read, how often the output is flushed, a default value, `frozen`, and a search that goes on two bytes behind an `AA 55` and not one, where no other `AA 55` can begin.
 
+## AI-assisted verification, and what is new in the architecture
+
+**Who did what.** A person set the goals, owns the result and has to defend it. An AI coding agent (Claude) wrote most of the RTL, the model, the tests and the proofs from task descriptions. A second model from another vendor (Gemini, through the `agy`
+command line) reviewed them without seeing the reasoning of the first. Neither of them decides what is true: that is left to the simulator in lockstep with the model, the solver, the devices written from the protocol specifications, and place and route.
+
+**The problem with it.** A generated test looks right and passes, because that is what it was made for. If the same author writes the RTL, the model and the test, one misunderstanding can be in all three. Five habits are there against that:
+
+| Habit | Why | Example of what it caught |
+|---|---|---|
+| Break the design on purpose, by a program and not by hand | A test that cannot fail says nothing, and an author picks the bugs that the test finds | The delay setting of the SRAM macros, which decides whether their timing holds in silicon, could be turned over and no test noticed |
+| Ask the reviewer for *changes that would pass*, not for an opinion | Every answer can be tried, so a wrong one costs a minute and a right one is a hole | 14 changes named in one review: 13 did pass all proofs |
+| Three descriptions with different sources: RTL, model, devices | An error has to be made twice in the same way | The bridge lost the first bits of a sync header |
+| Say what was rejected, and why | About half of the findings of the first reviews were wrong | Three proposed changes of the RTL that were not needed |
+| Fresh seeds after everything is green | Tolerances grow into the seeds that they were made with | The limit of 1.5 % for the learner had no reason but seeds that stayed below it |
+
+The record of the reviews with their mistakes, those of the AI tools included, is section 6 of [ARCHITECTURE_WHITEPAPER.md](ARCHITECTURE_WHITEPAPER.md).
+
+**What is new, as far as we know.** The nearest relative is the PIO of the RP2040 and RP2350: small state machines that run programs of pin operations. No search of the literature or of patents was made, so this list says how the chip differs from that, not that nobody has done it.
+
+* **One instruction is one bit of a protocol.** Wait for an edge or the bit timer, drive two pins, shift, update a CRC, count and branch, in the same clock. Line codes (Manchester, NRZI, bit stuffing) and any CRC up to 32 bits are inside the shift.
+* **The chip finds the protocol by itself.** The learner measures which pin is what, the symbol length and the line code; the CRC hunter tries 16 polynomials at once; then two threads *race* on the same signal with different rules, and the one with the good words leads. The other one goes on as a second opinion, so a change of the protocol in the middle of the stream is noticed and followed without a host.
+* **Rules are data and pins have roles.** One receiver program serves every rule of the dictionary and every assignment of pins.
+* **Objects cross between protocols whole or not at all.** The bridge takes a frame back if its CRC turns out to be wrong, so a translated frame has always been checked.
+* **The proofs hold for any program.** The program store is replaced by one that returns any word in any clock, so what is proven about timing and lost bytes does not depend on the examples.
+
+**J9 as an example.** The program stores became SRAM macros, and all tests passed. This is what they had not shown, and what did:
+
+| Found | By |
+|---|---|
+| A write enable that also fires in reset would have passed every test, and a reset would have cost a program. `test_programs_survive_a_reset` fails with it now | the reviewer, asked for changes that would pass |
+| The delay setting `A_DLY` of the macros could be 0. IHP's model prints an error and calls `$stop`, which a simulation without a terminal survives, so all tests passed. A test and a property ask for 1 now | generated changes of `proto_imem.sv` |
+| One of the known faults for the proofs quoted a line that no longer existed, so it had stopped to break anything | a check that every fault still finds its place |
+| 33 power stripes "shorted" by the macros: 16 bars of Metal4 in their abstract view (LEF) have no Metal4 behind them in the GDS. `scripts/sram_lef.py` checks that and takes them out, and the check of the grid stays on. In the finished layout only the power stripes cross these places | the power grid check after routing |
+| Cells packed too closely, and vertical wires all on Metal2 | place and route |
+| 4.7 ns too slow at 125 °C and 1.08 V, though every step before the detailed router had said that there was time left: the PDK has no wire values for these steps, and the defaults are half of the real ones | extraction, and a fit of its wires (`scripts/wire_rc.py`) |
+| A setting of the clock tree that did nothing, with a comment that praised it | reading the critical path in the report, not the comment |
+
+No simulation could have shown the last four rows.
+
 ## What is not covered
 
-* **Nothing is placed and routed.** No clock tree, no wires, no hold check, no static timing analysis with real delays. The gate-level tests use unit delays; they show that synthesis has kept the function, not that it is fast enough.
+* **No simulation has real delays.** The gate-level tests ran on the netlist behind synthesis and on that of the routed layout, with clock tree, buffers and antenna cells. Both times with unit delays: they show that the tools have kept the function. That it is fast enough says static timing analysis with extracted wires, in the three corners of the PDK and with a derate of 5 %, not a simulation and not a measurement.
+* **18 edges at the SRAM inputs are slower than the timing tables of the macro go**, in the slow corner: up to 0.82 ns, where the tables end at 0.60. LibreLane warns and goes on. The analysis extrapolates the setup time there, and the pin with the least time has 0.70 ns left.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.
 * **Not everything is proven.** `make formal` covers every file of `src/`, for any program and any number of clocks, but of the learner it proves that its numbers are usable, not that they are right, and of the race that it keeps its rules, not that these find the right slot. Which properties there are, and what reviews found missing in them:
   ARCHITECTURE_WHITEPAPER.md, section 4.

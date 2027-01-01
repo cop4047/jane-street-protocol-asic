@@ -206,6 +206,7 @@ def test_the_counts_of_the_tests_are_those_of_the_test_programs():
     assert left_out == count("operands", files=units) - in_units
     assert number("docs/VERIFICATION.md", r"for the other files, (\d+) changes") == count("operands") - changes - left_out
     assert number("docs/VERIFICATION.md", r"For the same three units these are (\d+) changes") == count("wrong_names", "exchanged", files=units) - in_units
+    assert number("docs/VERIFICATION.md", r"for the other files as well, ([\d,]+) changes") == count("wrong_names", "exchanged") - changes - (count("wrong_names", "exchanged", files=units) - in_units)
     assert number("docs/VERIFICATION.md", r"The other (\d+), mostly constants") == len(mutate_examples.EQUIVALENT)
 
     spec = importlib.util.spec_from_file_location("formal_run", os.path.join(ROOT, "formal", "run.py"))      # tb/ has a run.py, too

@@ -451,6 +451,8 @@ The second model named no new kind of fault and three comments that said more th
 A real port is not. If the next race sends within ten bits, the port can still be inside of a byte that nobody has sent, and the first frame can be lost. `resync` proves that ten bits are enough, and `test_a_host_is_not_told_that_a_race_ends` plays it on the model: 110 races with the rest lost no frame, 2 of 25 without it did.
 The first version of the proof had a comment that was wrong, that `race.s` leaves `uo6` high between two races. It does not set it at all, and after a reset it is low. ISA.md says so now, and the proof lets the line do anything there.
 `told`, the two lines about wrong bits and the one about the level of the bridge say directly what had only followed; their faults are noticed by older properties, too.
+The second model has not read the new properties: its quota was used up. So nobody but their author has reviewed `told`, `resync` and the new lines in the checkers of the bridge and the dictionary.
+In the same round the last two kinds of changes, wrong names and exchanged neighbours, were tried on the tests for the files outside of the three units. Six of 2,062 showed a gap in the tests and none a fault of the RTL (docs/VERIFICATION.md).
 
 **What went wrong on the way, and what noticed it**
 

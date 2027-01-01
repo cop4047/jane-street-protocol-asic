@@ -6,6 +6,7 @@ import copy
 import os
 import random
 from collections import Counter
+from itertools import permutations
 
 import cocotb
 
@@ -358,6 +359,16 @@ async def test_both_threads_write_at_once(dut):
     for c in range(20):
         await ls.clock(ui=16 * (c > 5))
     assert ls.emu.learner.mask == 12
+    # the race asks the learner only without a bridge; the program can stop it in every kind of race
+    for kind in ("RACE_ON", "RACE_ON | RACE_BRIDGE"):
+        ls = await begin(dut, f"sput race, {kind}\n nop\n sput learn, 1\n nop\n nop\n sput learn, 2\nl: jmp l", "l: jmp l")
+        await ls.clock(run=3)
+        seen = set()
+        for _ in range(12):
+            await ls.clock()
+            seen.add(ls.emu.learner.state)
+        assert ls.emu.race.on and bool(ls.emu.race.solo) == ("BRIDGE" in kind)
+        assert Learner.FIND in seen and ls.emu.learner.done
 
 
 @cocotb.test()
@@ -741,6 +752,35 @@ async def test_what_counts_as_a_command(dut):
                 assert ls.emu.race.auto == int(not ls.emu.race.solo and (on == 0x48 or both and line.endswith("0x48"))), (t, on, line)
         assert on_
     dut._log.info(f"{ls.compared} clocks compared")
+
+
+@cocotb.test()
+async def test_every_role_has_its_own_edges(dut):
+    """A rule can name a second data pin, and no receiver in examples/ waits for an edge there, or on the frame signal.  Here both threads wait for an edge on each of the four roles in turn, while one pin
+    at a time changes: whoever sees the edge of another role goes on too early."""
+    rng = random.Random(f"roles-{SHARD}")
+    ls = await begin(dut)
+    passed = Counter()
+    for roles in rng.sample(list(permutations((1, 2, 2, 3))), 24)[:12]:       # clock, data, data, frame
+        line = sum(role << 2 * pin for pin, role in enumerate(roles))
+        fill = [f"sput race, RACE_SLOT | {slot} << 8\nsput rule_d, 300\nsput rule_n, 1\nsput rule_line, {line}\nsput rule_frame, {rng.getrandbits(2) << 14}" for slot in range(8)]
+        await ls.clock(run=0)
+        for t, src in enumerate(("\n".join(fill + ["halt"]), "halt")):
+            await ls.load(t, asm.assemble(src).words[0])
+        await ls.clock(run=3)
+        while not ls.emu.th[0].halted:
+            await ls.clock()
+        await ls.clock(run=0)
+        for t in range(2):
+            order = rng.sample(range(4), 4)
+            await ls.load(t, asm.assemble("\n".join(["sput race, RACE_ON", "l: nop"] + [f"wait edge ui{p}" for p in order] + ["jmp l"])).words[0])
+        await ls.clock(run=3)
+        for c in range(400):
+            await ls.clock(ui=ls.ui ^ (1 << rng.randrange(4) if c % 6 == 0 else 0))
+            for t in range(2):
+                passed[t] += ls.emu.race.on and ls.emu.th[t].pc == 1
+    dut._log.info(f"{ls.compared} clocks compared, {dict(passed)}")
+    assert min(passed[t] for t in range(2)) > 12, passed
 
 
 def had_an_object(race, t):

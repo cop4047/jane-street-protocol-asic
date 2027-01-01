@@ -36,12 +36,12 @@ def units(*names):
 
 LEARNER, HUNTER = units("corner_values", "a_busier_pin_at_the_same_time", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
 DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once", "a_program_reads_the_whole_verdict")
-RACE = units("what_counts_as_a_command", "the_last_edge_of_a_silent_lane", "the_learner_at_the_wrong_moment", "race_soak", "race_corners", "a_reset_in_the_middle_of_a_race")
+RACE = units("what_counts_as_a_command", "every_role_has_its_own_edges", "the_last_edge_of_a_silent_lane", "the_learner_at_the_wrong_moment", "race_soak", "race_corners", "a_reset_in_the_middle_of_a_race")
 TALKS = [("protocols", f"test_race_{t}", "1") for t in ("faults_1", "unknown_2", "hot_1")]
 BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
 PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
 TESTS = {
-    "proto_thread.sv": CORE,
+    "proto_thread.sv": CORE + HUNTER,          # the bits that it gives to the hunter
     "proto_learner.sv": LEARNER + SHARED,
     "crc_hunter.sv": HUNTER + SHARED,
     "rule_dict.sv": RACE + BRIDGE + TALKS + CORE,
@@ -188,6 +188,52 @@ EQUIVALENT[("do_stream.sv", "{[busy, -> ]idx, left,")] = NO_RACE
 EQUIVALENT[("proto_core.sv", "{hunt_on[, hunt_t -> ]} <= '0;")] = "hunt_on is 0 then, so the hunter takes no bit from either thread, and the two are only written together"
 EQUIVALENT.update({("proto_race.sv", part): NO_RACE for part in (*without("score[l], miss[l], idle[l], drain[l]"), *without("begun[l], first[l]"),
                                                                  *list(without("on, solo, auto, locked, leader, learning, flip, done"))[1:])})      # all but `on` itself
+
+# a signal replaced by its neighbour
+FALLING = "only if SCK rises in the very clock in which CS# falls, and docs/HOST.md asks for five clocks between the two"
+EVENT = "the two differ only in an event instruction, and this is never one"
+ALU_ONLY = "`opb` is `rb` in every ALU instruction, and nobody else looks at it here"
+EQUIVALENT.update({
+    ("proto_host_spi.sv", "sck && ![cs_n -> cs_edge];"): FALLING,
+    ("proto_host_spi.sv", "if ([cs_n -> cs_edge]) begin"): FALLING,
+    ("proto_host_spi.sv", "cmd == C_WPROG && [have_addr -> in_data]"): "`cnt` stays at 0 until the address is there",
+    ("proto_host_spi.sv", "h_prog_re = [in_data -> have_addr]"): "`have_addr` comes with a data byte and goes with CS#, as `in_data` does",
+    ("proto_host_spi.sv", "h_prog_re = [in_data -> byte_done]"): "the word is looked at only in the clock behind `byte_done`, and its address has been there for a byte",
+    ("proto_host_spi.sv", "cmd == C_RPROG && [have_addr -> in_data]"): "it also reads before the address has come, and once more at the right one before the first byte is due",
+    ("proto_host_spi.sv", "load <= byte_done && ![cs_n -> cs_edge]"): "`byte_done` only comes behind a clock with CS# low, and then CS# is high now only if it has just risen",
+    ("proto_learner.sv", "gap = ([un -> ticks]"): "the two differ only where one is 0 and the other 1",
+    ("proto_learner.sv", "!one && ([un -> ticks]"): "the two differ only where one is 0 and the other 1, and then `one` decides",
+    ("proto_learner.sv", "last = ([fits -> unit]"): "`unit` without `fits` is the next term",
+    ("proto_learner.sv", "![restart -> refind]"): "what it would count is cleared in the same clock: `restart` comes first wherever `counting` is used, and `refind` only comes with `full`",
+    ("proto_learner.sv", "restart || [refind -> found]"): "`found` is more only in FIND, where these registers still have the 0 from `arm`",
+    ("proto_race.sv", "assign off = (|[we -> run]"): "each of the two behind it asks for its own `we`, and without a running thread the race is over anyway",
+    ("proto_core.sv", ".en([go -> go_next]"): "a thread that does not go has lost its n and d in the clock before, and a time base with d = 0 stands still",
+    ("proto_core.sv", "([race_on -> solo] && solo) ? by_role"): SOLO,
+    ("proto_core.sv", ".on([race_on -> solo] && solo)"): SOLO,
+    ("proto_core.sv", "(oe_d & [oe_we -> oe_d])"): "a thread sets a bit of `oe_d` only together with that of `oe_we`",
+    ("proto_race.sv", "!off && [ln_done -> ln_ok]"): "a verdict that is credible is done: a_credible in formal/learner_props.sv",
+    ("proto_race.sv", "ln_ok && ![locked -> win1]"): "a win ends `learning` in the clock in which it sets `locked`",
+    ("proto_race.sv", "(learning && ![locked -> win1]"): "a win ends `learning` in the clock in which it sets `locked`",
+    ("proto_race.sv", "install || [locked -> win1]"): "the win has cleared `done`, and as long as somebody leads `begun` is 0, so no lap ends",
+    ("proto_thread.sv", "is_br && ![br_djnz -> ff_push]"): "the two differ only in branches that do not compare, and nobody looks at `opb` there",
+    ("proto_thread.sv", "!a_rel && ![a_val -> a_rel]"): "where both say so, high wins: `(out_d & ~dr_lo) | dr_hi`",
+    ("proto_thread.sv", "[wr_r -> rsel] == R_UO)"): EVENT,
+    ("proto_thread.sv", "[wr_r -> rsel] == R_UIO)"): EVENT,
+    ("proto_thread.sv", "br_take = in_lvl[[rsel -> wr_r]]"): EVENT,
+    ("proto_thread.sv", "br_take = !in_lvl[[rsel -> wr_r]]"): EVENT,
+    ("proto_thread.sv", "br_take = flags[[rsel -> wr_r]"): EVENT,
+    ("proto_thread.sv", "br_take = !flags[[rsel -> wr_r]"): EVENT,
+    ("proto_thread.sv", "[rsel -> wr_r][1] ? stufferr"): EVENT,
+    ("proto_thread.sv", "[rsel -> wr_r][0] ? rxovf"): EVENT,
+    ("proto_thread.sv", "(usb_go && ![is_out -> shift_tx]"): "the two differ only while `hold` is set, and with `phase` an `out` never holds",
+    ("proto_thread.sv", "shr = (instr[25] ? ra : mirror(ra)) >> [rb -> opb]"): ALU_ONLY,
+    ("proto_thread.sv", "3'd0: alu = [rb -> opb]"): ALU_ONLY,
+    ("proto_thread.sv", "alu = ra | [rb -> opb]"): ALU_ONLY,
+    ("proto_thread.sv", "alu = ra & [rb -> opb]"): ALU_ONLY,
+    ("proto_thread.sv", "alu = ra ^ [rb -> opb]"): ALU_ONLY,
+    ("proto_thread.sv", "is_fifo && [ff_ready -> met]"): "a FIFO takes nothing when it is full and gives nothing when it is empty",
+    ("proto_thread.sv", "is_fifo && [ff_ready -> done]"): "a FIFO takes nothing when it is full and gives nothing when it is empty",
+})
 
 
 def constant(m):
@@ -466,7 +512,8 @@ def main():
     every = [(f, *m) for f in TESTS for m in mutants(f)]
     known = set()
     for file, part in EQUIVALENT:
-        hits = [j[:3] for j in every if j[0] == file and part in j[2]]
+        mine = [j[:3] for j in every if j[0] == file and part in j[2]]
+        hits = [j for j in mine if j[2] == part] or mine               # a whole line can be a part of another one
         if len(hits) != 1:                     # one reason excuses one change
             sys.exit(f"EQUIVALENT: {part!r} is in {len(hits)} changes of {file}")
         known.update(hits)

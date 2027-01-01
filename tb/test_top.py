@@ -351,6 +351,18 @@ async def test_run_stop_and_errors(dut):
     await h.command(host.RUN, 0, [0, 1])                       # restart in one transaction
     s = await h.status(0)
     assert (s["halted"], s["rx"]) == (1, 8)
+    # "halted" and "error" of the status byte do not mean the same, and neither is that of the other thread: both threads in each of four states.  Elsewhere whoever halts has an error, too
+    states = {"halt": 0b10, ".word 0xF0000000": 0b11, "mov x, 9\n l: push.nb x\n djnz x, l\n e: jmp e": 0b01, "mov per, 4\n tstart\n e: jmp e": 0b01}
+    for one, bits_1 in states.items():
+        await h.run(0)
+        await h.load(1, asm.assemble(one).words[0])
+        for zero, bits_0 in states.items():
+            await h.run(0)
+            await h.load(0, asm.assemble(zero).words[0])
+            await h.run(3)
+            await ClockCycles(dut.clk, 60)
+            first, _ = await h.command(STATUS)
+            assert first & 0x33 == bits_1 << 4 | bits_0, (one, zero, f"{first:08b}")
     dut.rst_n.value = 0                                        # reset in the middle: outputs off at once
     await Timer(1, unit="ns")
     assert outputs(dut) == (0, 0, 0)

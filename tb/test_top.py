@@ -45,7 +45,7 @@ async def boot(dut, half=SCK_8):
     await ClockCycles(dut.clk, 5)
     dut.rst_n.value = 1
     await ClockCycles(dut.clk, 6)
-    return Host(dut, half)
+    return Host(dut, half, CLK_PS)
 
 
 def outputs(dut):
@@ -599,7 +599,9 @@ async def test_example_race(dut):
         await h.push(0, rule.to_bytes(slot)[:5])
         await h.push(0, rule.to_bytes(slot)[5:])
     await ClockCycles(dut.clk, 60)
+    h.half = SCK_6
     assert (await h.status(0))["tx"] == 0
+    h.half = SCK_4
     await h.run(0)
     for t, words in enumerate(words_of("race.s")):
         await h.load(t, words)
@@ -681,6 +683,7 @@ async def test_example_relay(dut):
         h.set_user(s.wires(uo, uio, oe)[0])
         s.c += 1
     s.line = s.line[40:]
+    h.half = SCK_6
     assert (await h.status(0))["rx"] == (await h.status(1))["rx"] == 0
 
     class Nothing:
@@ -705,7 +708,9 @@ async def test_example_bridge(dut):
         await h.push(0, rule.to_bytes(slot)[:5])
         await h.push(0, rule.to_bytes(slot)[5:])
     await ClockCycles(dut.clk, 60)
+    h.half = SCK_6
     assert (await h.status(0))["tx"] == 0
+    h.half = SCK_4
     await h.run(0)
     await h.load(0, words_of("race.s", {"BRIDGE": 1})[0])
     await h.load(1, words_of("bridge.s", {"TO": 1})[1])

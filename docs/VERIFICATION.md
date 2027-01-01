@@ -21,7 +21,7 @@ and the RTL on purpose.
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed | the RTL tests have to notice |
 
-`python3 -m pytest tests` covers the assembler, the model and the programs on the model.
+`python3 -m pytest tests` covers the assembler, the model and the programs on the model, and that Tiny Tapeout, LibreLane, the simulator and the synthesis scripts are given the same source files.
 
 The proofs, the hostile stimuli and what they have shown: [ARCHITECTURE_WHITEPAPER.md](ARCHITECTURE_WHITEPAPER.md).
 

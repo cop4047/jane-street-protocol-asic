@@ -54,7 +54,7 @@ up to 32 bits, line codes (NRZI, Manchester, USB bit stuffing) inside the shift 
 | A free-running timer, not delays counted by instructions | Bit times do not depend on the path through the program | 25 flip-flops per thread |
 | A second time base with a rate *n*/*d* | A measured rate is used without rounding | 49 flip-flops per thread |
 | Program store in four SRAM macros of the PDK (J9) | 4,160 flip-flops less, 0.27 mm², and a layout that can be routed | one port: a running thread needs it in every clock, so the host cannot write to its program |
-| Rules are data, and a race decides between them | One receiver of 63 instructions for every protocol of the dictionary and every pin assignment; it follows a change without a host | 0.095 mm² for dictionary, race and data objects; a wrong rule can lead for a while |
+| Rules are data, and a race decides between them | One receiver of 63 instructions for every protocol of the dictionary and every pin assignment; it follows a change without a host | 0.096 mm² for dictionary, race and data objects; a wrong rule can lead for a while |
 | Run bits clear a thread; reset clears only what others can see | No reset tree to most registers | Stopping a thread leaves pins, flags and FIFOs as they are. Section 5.3 shows what follows from that |
 
 Size [synthesised]: 18,459 cells, 2,622 flip-flops and 4 SRAM macros, 0.354 mm², 29.3 % of the placement rows. Areas per module and the script that checks them: README.md.

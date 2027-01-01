@@ -23,8 +23,11 @@ BLOCK = 1724.16 * 710.64                       # um^2
 ROWS = 186 * 3580 * 0.48 * 3.78                # rows, sites per row, um
 
 # limits
-MAX_CELLS = 31_000                             # J6 had 24,000, before the rules, the race and the data objects; the share of the rows below is what really counts
-MAX_UTILISATION = 0.60                         # of the rows: the rest is for the clock tree, hold buffers, resizing and wires
+# The placer of the layout spreads the cells to a density of 40 % (src/config.json), because at 50 % the wires did not fit.  Around the macros that is room for 452,000 um^2,
+# and this chip takes 378,900 of it, with the placer's extra for dense pins.  So the cells can grow by 19 %, if the buffers of the layout grow with them:
+# 0.293 to 0.350 mm^2, with the macros 34 % of the rows.
+MAX_CELLS = 22_000
+MAX_UTILISATION = 0.34
 MAX_DELAY_NS = 1000 / 60 * 0.75                # a quarter of the clock period is left for wires, setup and clock-to-output
 SRAM = "RM_IHPSG13_1P_64x16_c2"                # the macros of the program stores
 MACROS = 4

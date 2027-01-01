@@ -147,7 +147,9 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.498 mm², 41 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
 | Time in GitHub Actions ([run of `aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491)) | 43 min to the GDS, 10 min for the precheck |
-| Pins with slower edges than their timing tables go, all at the SRAMs in the slow corner | 18, see [VERIFICATION](docs/VERIFICATION.md#what-is-not-covered) |
+| Pins with slower edges than their timing tables go, all at the SRAMs: slow corner, typical, fast | 18, 2, 0, see [VERIFICATION](docs/VERIFICATION.md#what-is-not-covered) |
+| Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 34; 0 |
+| Power in the typical corner, estimated without recorded activity: most of it is the clock | 14.7 mW |
 
 What it took: the program stores as SRAM macros, cells less dense than they could be, vertical wires on Metal4, and the resistance and capacitance of real wires. The PDK gives none for the steps before routing, and with the defaults of its LEF
 the tools took every wire for half as heavy as it is: no violation before the detailed router, 4.7 ns too slow behind it. `scripts/wire_rc.py` measures them on a routed layout.

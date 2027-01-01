@@ -112,7 +112,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | Public repository, open source | [cop4047/jane-street-protocol-asic](https://github.com/cop4047/jane-street-protocol-asic) opened without a login on January 1, 2027 | **open**: no `LICENSE` file |
 | RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
-| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed thirteen times in a row, the last time for `7c7f35b`, below |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed fifteen times in a row, the last time for `f20088e`, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
 | Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
 | Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
@@ -161,12 +161,12 @@ Until the race begins, and again when it has ended, `uo6` is low: it is an outpu
 
 The first two are done and have to pass again after every change in `src/`:
 
-1. **GDS.** README.md, "Layout", names thirteen runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `7c7f35b`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
+1. **GDS.** README.md, "Layout", names fifteen runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `f20088e`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
 2. **Precheck.** The same runs, 6 to 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
-3. **`docs/info.md`.** The data sheet is there. The template checks it in `docs.yaml` (`tt_tool.py --check-docs`), which is missing here.
+3. **`docs/info.md`.** The data sheet is there. `.github/workflows/docs.yaml` checks it and `info.yaml` after each push to `main`, as in the template. Look at that run, too, before sending the form.
 4. **`LICENSE`.** The owner has to choose one. Without it the repository is not open source, public or not.
-5. **`info.yaml`.** `discord` is empty; it is optional. The description names five protocols, and there are more now.
+5. **`info.yaml`.** `discord` is empty; it is optional.
 6. **One set of numbers.** After the last change of the RTL: tests, proofs, faults, area, gate level, and the tables in README.md and docs/ from that run.
 7. Read the page again, open the repository without being logged in, send the form.
 

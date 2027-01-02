@@ -73,6 +73,7 @@ PROOFS = {
     "again": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "again_props.sv"], cover=40, define="BRIDGE_ALONE -D AGAIN_MOST=15", engine="smtbmc bitwuzla"),      # thread 1 has been too slow, and is not any more
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
     "twin": Proof("twin_props", ["thread_bridge.sv", "proto_race.sv", "do_stream.sv"], ["twin_props.sv"], cover=30, engine="smtbmc bitwuzla"),      # two chips that differ only in what thread 1 does
+    "late": Proof("late_props", ["rule_dict.sv", "thread_bridge.sv", "proto_race.sv", "do_stream.sv"], ["late_props.sv"], cover=24, engine="smtbmc bitwuzla"),      # four fields of a rule that come a clock too late: the same chip
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
     "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
                    engine="smtbmc bitwuzla"),      # Yices proves it, too, and needs eight times as long
@@ -101,6 +102,7 @@ PROOFS = {
     "checked_blind": Proof("rule_dict", ["rule_dict.sv"], ["checked_props.sv"], cover=12, define="CHECKED_BLIND", fails="u_checked.k_empty", engine="smtbmc bitwuzla"),      # it does not read its words back
     "damage_10": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "damage_props.sv"], cover=70, define="STREAM_ALONE -D DAMAGE_ALONE -D WITNESS -D DAMAGE_SIGNAL -D DAMAGE_ONLY -D DAMAGE_BITS=10", fails="u_damage.i_burst", engine="smtbmc bitwuzla"),      # a disturbance of ten bit times
     "twin_full": Proof("twin_props", ["thread_bridge.sv", "proto_race.sv", "do_stream.sv"], ["twin_props.sv"], cover=24, define="TWIN_FULL", fails="t_bridge", engine="smtbmc bitwuzla"),      # a word found no room in one of them
+    "late_2": Proof("late_props", ["rule_dict.sv", "thread_bridge.sv", "proto_race.sv", "do_stream.sv"], ["late_props.sv"], cover=12, define="LATE_TWO", fails="l_between", engine="smtbmc bitwuzla"),      # and two clocks too late
     "reread_four": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=14, define="REREAD_FOUR", fails="u_reread.r_four", engine="smtbmc bitwuzla"),      # four words, and a pause between two of them
     "reread_slow": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=16, define="REREAD_SLOW", fails="u_reread.r_again", engine="smtbmc bitwuzla"),      # word 0 is the same in both rules
     **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": reg, "STALL": stall}, fails=f"u_contract.{a}")
@@ -516,6 +518,9 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     # what thread 1 must not change, two writers, and wrong bits on the way to the host
     "what the sender says counts in the race": ("twin", "proto_race.sv", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2] && !sends;", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2];"),
     "a byte of the sender is a sign of life of the receiver": ("twin", "proto_race.sv", "|| (push[l] && !full); ", "|| ((|push) && !full); "),
+    "a lane with new rules keeps the bytes of the old ones": ("late", "do_stream.sv", "!on || off || clear[l] || (bad[l] && !lead[l])", "!on || off || (bad[l] && !lead[l])"),
+    "a lane with new rules keeps the silence of the old ones": ("late", "proto_race.sv", "{score[l], miss[l], idle[l]} <= '0;", "{score[l], miss[l]} <= '0;"),
+    "the bridge keeps the bytes of a rule that has failed": ("late", "thread_bridge.sv", "drop  = off || clear || (bad && !lead);", "drop  = off || (bad && !lead);"),
     "the sender gets the next slot, too": ("twin", "proto_race.sv", "assign out[l]    = on && !sends && ", "assign out[l]    = on && "),
     "bytes of the sender go into the ring of the receiver": ("twin", "do_stream.sv", "wire        add  = push[l] && !trip[l];", "wire        add  = (push[l] || push[1]) && !trip[l];"),
     "a bad report waits while thread 1 takes a word": ("twin", "thread_bridge.sv", "(bad && !lead);     // also", "(bad && !lead && !taken);     // also"),

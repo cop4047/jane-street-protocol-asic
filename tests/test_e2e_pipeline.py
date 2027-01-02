@@ -18,8 +18,9 @@ import pytest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import asm  # noqa: E402
 import demo_cli  # noqa: E402
-from board import Talk, uart_decode  # noqa: E402
+from board import Listener, Talk, bridge_rules, uart_decode, words_of  # noqa: E402
 from do_parser import Parser  # noqa: E402
 from rules import Rule  # noqa: E402
 
@@ -84,6 +85,7 @@ class Rtl(demo_cli.Chip):
         super().__init__()
         self.e, self.running = Pins(self), 0                                    # no model from here on
         self.racing, self.miso, self.sent, self.pins = False, 0, 0, CS_N
+        self.out = []                                                           # uo3 to uo0 in the clocks of uo6
         self.sim = subprocess.Popen(["vvp", "-n", program, *plusargs], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1 << 16)
         self.play([(10, CS_N)])                                                 # the reset goes through two flip-flops
 
@@ -126,6 +128,7 @@ class Rtl(demo_cli.Chip):
                     ends.popleft()
                 if self.racing:
                     self.uo6.extend([uo >> 6 & 1] * n)
+                    self.out.extend([uo & 15] * n)
                 if drain or self.waiting:
                     for _ in range(n):
                         self.watch([bool(drain & 1), bool(drain & 2)])
@@ -290,10 +293,15 @@ def verdict(sent, data):
     return None
 
 
-def test_the_visualizer_reads_the_recording_of_the_simulator(chip, tmp_path):
+@pytest.fixture(scope="module")
+def recording(chip, tmp_path_factory):
+    vcd = str(tmp_path_factory.mktemp("recording") / "pins.vcd")
+    return vcd, *short_race(chip, f"+vcd={vcd}")
+
+
+def test_the_visualizer_reads_the_recording_of_the_simulator(recording, tmp_path):
     """$dumpvars, and nothing between that and the program: it finds the clock, the UART on uo6 with its rate, and the device on ui0 to ui3 by itself."""
-    vcd, report = str(tmp_path / "pins.vcd"), str(tmp_path / "report.json")
-    sent, data = short_race(chip, f"+vcd={vcd}")
+    (vcd, sent, data), report = recording, str(tmp_path / "report.json")
     assert verdict(sent, data) is None
     specs = [f"--rule=slot={slot} {spec}" for slot, spec in ((2, "pins=data clocks=16.3 do=0x21"), (5, "pins=clock,data,frame clocks=8.1 do=0x35 mode=clocked msb clkinv"))]
     text = run("tools/protocol_visualizer.py", "analyze", vcd, "--format", "vcd", "--signal", "uo_out", "--bit-clocks", str(BIT), "--ui-signal", "ui_in[3:0]", "--json-out", report, *specs).stdout
@@ -320,3 +328,132 @@ def test_a_mistake_in_the_rtl_arrives_at_the_other_end(name, tmp_path):
     """The controls: a pipeline that the wrong chip passes as well proves nothing about the right one."""
     change, what = WRONG[name]
     assert verdict(*short_race(build(str(tmp_path), *change))) == what
+
+
+# ------------------------------------------------------------------ a disturbed line between the chip and the programs
+def both(data, tmp_path):
+    """What the two command lines make of these bytes: (frames, damaged ones) of the parser.  They have to agree, also in what they have refused."""
+    wire, report = str(tmp_path / "wire.bin"), str(tmp_path / "wire.json")
+    if os.path.exists(report):                          # or an old one could be read again
+        os.remove(report)
+    with open(wire, "wb") as f:
+        f.write(data)
+    parsed = [json.loads(line) for line in run("toolchain/do_parser.py", "--json", wire).stdout.splitlines()]
+    run("tools/protocol_visualizer.py", "analyze", wire, "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        seen = json.load(f)
+    parser = Parser()
+    frames = parser.feed(data)
+    assert parsed == [f.as_dict() for f in frames]
+    the_same_frames(frames, seen["frames"])
+    assert (seen["summary"]["skipped_bytes"], seen["summary"]["damaged_frames"], seen["summary"]["trailing_bytes"]) == (parser.skipped, parser.damaged, len(parser.buf))
+    assert parser.skipped + len(parser.buf) + sum(len(f.to_bytes()) for f in frames) == len(data), "a byte is in a frame, or it is counted"
+    return frames, parser.damaged
+
+
+def disturbed(data, frames, wrong):
+    """wrong(number of the frame, its length) gives {place in the frame: wrong bits}."""
+    data, at = bytearray(data), 0
+    for i, f in enumerate(frames):
+        size = len(f.to_bytes())
+        assert data[at:at + size] == f.to_bytes()
+        for place, bits in wrong(i, size).items():
+            data[at + place] ^= bits
+        at += size
+    assert at == len(data)
+    return bytes(data)
+
+
+def test_a_disturbance_costs_one_frame_and_invents_none(recording, tmp_path):
+    """formal/damage_props.sv, with frames of the RTL: wrong data bits within 9 bit times of uo6, but for LEN, in every second frame.  Both programs refuse just these, and find all others."""
+    rng, data = random.Random(11), recording[2]
+    frames = Parser().feed(data)
+    assert len(frames) > 10 and b"".join(f.to_bytes() for f in frames) == data
+
+    def burst(i, size, begin=0):
+        while i % 2:
+            first = rng.randrange(10 * begin, 10 * size)                                    # in bit times from the start bit of the AA on; each byte has a start bit, bits 0 to 7 and a stop bit
+            wrong = {}
+            for t in range(first, min(first + 9, 10 * size)):
+                if 1 <= t % 10 <= 8 and t // 10 != 7 and rng.getrandbits(1):
+                    wrong[t // 10] = wrong.get(t // 10, 0) | 1 << (t % 10 - 1)
+            if wrong:
+                return wrong
+        return {}
+    for _ in range(3):
+        assert both(disturbed(data, frames, burst), tmp_path)[0] == frames[::2]
+    got, damaged = both(disturbed(data, frames, lambda i, size: burst(i, size, 2)), tmp_path)      # behind AA 55, so each of them looks like a frame until its CRC
+    assert got == frames[::2] and damaged >= len(frames) // 2
+
+    # the control, one bit time more: bits 2, 3, 5 and 6 of DO_ID and 0 and 1 of SLOT.  The frame is taken, and it is wrong: so it is the CRC that has refused the others
+    got, damaged = both(disturbed(data, frames, lambda i, size: {2: 0x6C, 3: 0x03} if i == 4 else {}), tmp_path)
+    assert not damaged and len(got) == len(frames) and [i for i, (a, b) in enumerate(zip(frames, got)) if a != b] == [4]
+    assert (got[4].do_id, got[4].slot) == (frames[4].do_id ^ 0x6C, frames[4].slot ^ 3)
+
+
+# ------------------------------------------------------------------ a race with a bridge
+TO = 3                                                  # bridge.s sends by this rule: a UART on a differential pair
+
+
+def bridged_race(program, sends=True):
+    """A UART and an SPI controller again, and thread 1 passes on what thread 0 receives, or does nothing at all.  ([what each has sent], uo6, uo3 to uo0)"""
+    rng, chip, rules = random.Random(3), Rtl(program), bridge_rules()
+    demo_cli.fill(chip, {slot: rules.get(slot) for slot in range(8)})
+    sender = words_of("bridge.s", {"TO": TO})[1]
+    for t in range(2):
+        chip.e.stop(t)
+    chip.step(2)
+    chip.e.load(0, words_of("race.s", {"BRIDGE": 1})[0])
+    chip.e.load(1, sender if sends else asm.assemble(".thread 1\nhere: jmp here").words[1] + sender[1:])      # as many words, so the race begins in the same clock
+    for t in range(2):
+        chip.e.start(t)
+    chip.racing = True
+    begin = chip.c + 400
+    uart = Talk(rng, rules[0], [[rng.getrandbits(8)] for _ in range(40)], begin)
+    spi = Talk(rng, rules[2], [[rng.getrandbits(8) for _ in range(4)] for _ in range(12)], uart.end + 3000)
+    chip.levels[2] = 1
+    chip.attach([uart, spi])
+    chip.step(int(spi.end) + 6000 - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    chip.close()
+    return [[bytes(o) for o in talk.objects] for talk in (uart, spi)], chip.uo6, chip.out
+
+
+def crossed(sent, out):
+    """What is wrong with the other side of the bridge, or None.  All that leaves there has come in, in this order, and of each device the last quarter at least."""
+    out = out[next(i for i, w in enumerate(out) if w >> 2 in (1, 2)):]           # the pair rests from the setup of bridge.s on
+    try:
+        out = [b for *_, words in Listener(bridge_rules()[TO]).decode(out) for b in words]
+    except AssertionError:                                                      # a symbol without its length, or a pin that has no role
+        return "the line"
+    came, at = [b for device in sent for o in device for b in o], 0
+    for b in out:
+        while at < len(came) and came[at] != b:
+            at += 1
+        if at == len(came):
+            return "the order"
+        at += 1
+    text = bytes(out)
+    return None if all(b"".join(device[-(len(device) // 4):]) in text for device in sent) else "too little"
+
+
+def test_the_sender_of_a_bridge_does_not_disturb_the_receiver(chip, tmp_path):
+    """formal/twin_props.sv at the pins: what thread 0 receives leaves on uo6, for both programs, and on uo3 to uo0 by another rule.  If thread 1 hangs instead, uo6 is the same, clock by clock."""
+    sent, line, out = bridged_race(chip)
+    assert crossed(sent, out) is None
+    data = bytes(uart_decode(line[line.index(1):], BIT)[0])
+    frames, damaged = both(data, tmp_path)
+    assert not damaged and sum(len(f.to_bytes()) for f in frames) == len(data)
+    assert all((f.do_id, f.mode) == (bridge_rules()[f.slot].do_id, bridge_rules()[f.slot].mode) for f in frames)
+    for slot, device in zip((0, 2), sent):
+        assert b"".join(device[-(len(device) // 4):]) in b"".join(f.payload for f in frames if f.slot == slot), slot
+    assert {f.lane for f in frames} == {0} and {f.slot for f in frames} <= {0, 2, 4}
+    _, alone, _ = bridged_race(chip, sends=False)
+    assert alone == line
+
+
+def test_a_sender_that_is_restarted_is_noticed(tmp_path):
+    """The control, and the way from the reset that bounded model checking had not found in 400 s: it begins 64 edges or more behind the start of the race."""
+    wrong = build(str(tmp_path), "proto_race.sv", "assign out[l]    = on && !sends && ", "assign out[l]    = on && ")
+    sent, _, out = bridged_race(wrong)
+    assert crossed(sent, out) == "the line"                                     # it begins again, by the rules of another slot, which has other pins

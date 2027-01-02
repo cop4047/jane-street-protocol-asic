@@ -237,7 +237,7 @@ EQUIVALENT.update({
 })
 
 
-# a wire whose value comes a clock too late.  For those of the signal units the original and the changed unit were proven equal, register by register, with the contract of formal/race_contract.sv where the unit needs it; docs/VERIFICATION.md says how for the rule fields in proto_core.sv
+# a wire whose value comes a clock too late.  For those of the signal units the original and the changed unit were proven equal, register by register, with the contract of formal/race_contract.sv where the unit needs it; for the rule fields in proto_core.sv it is the proof `late`, formal/late_props.sv
 COUNTS = "the counts stand still while the verdict is made, and for a clock before"
 NEW_SLOT = "it changes only with the slot, and the ring of a lane with a new slot is empty, as is the bridge, so that no report counts in the first clock and no CRC comes off"
 EQUIVALENT.update({

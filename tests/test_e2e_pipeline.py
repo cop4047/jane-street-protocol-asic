@@ -649,3 +649,111 @@ def test_a_loss_that_is_told_wrongly_is_noticed(name, tmp_path):
     """The controls."""
     change, what = SILENT[name]
     assert what_is_told(*too_fast(build(str(tmp_path), *change))) == what
+
+
+# ------------------------------------------------------------------ a device with broken objects
+SIZE = 4                                                # bytes of an object
+BROKEN_ONES = (1, 10, 12, 16, 17, 20, 25, 26)           # the points in front of them: 4 and no lead, 15, 11, 15 and 7, 8, 15 and 7.  Only the second one of a pair costs the lead
+
+
+def broken_objects(program, *plusargs):
+    """An SPI controller whose frame signal ends inside the last word of some objects.  Behind each object there is time for its frame, so none has two of them.  No byte comes twice.  (the objects, when each of them was on the pins, the bytes on uo6)"""
+    rng, chip = random.Random(13), Rtl(program, *plusargs)
+    demo_cli.fill(chip, RULES)
+    chip.load("race.s")
+    chip.levels[2] = 1
+    values = rng.sample(range(256), 34 * SIZE)
+    objects = [bytes(values[i:i + SIZE]) for i in range(0, len(values), SIZE)]
+    begin, every = chip.c + 400, (8 + SIZE + 1 + 3) * 10 * BIT + 1000              # a frame, and three bytes more
+    talks = [Talk(rng, RULES[5], [list(o)], begin + i * every, damage=float(i in BROKEN_ONES)) for i, o in enumerate(objects)]
+    assert [i for i, talk in enumerate(talks) if talk.bad] == list(BROKEN_ONES) and all(a.end < b.out[0][0] for a, b in zip(talks, talks[1:]) if b.out)
+    chip.attach(talks)
+    chip.step(int(begin + len(talks) * every) + 3000 - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    chip.close()
+    return objects, [(talk.starts[0], talk.end) for talk in talks], bytes(uart_decode(chip.uo6[chip.uo6.index(1):], BIT)[0])
+
+
+def by_the_rules(objects):
+    """The frames as docs/ISA.md, section 7, has them, "Race" and the table of FLAGS: [(objects, won, lost_lead, lost, merged, errors, the object whose report gives TS)].  A good report of clocked rules is worth 4 points of at most 15 and a bad one takes 8 from the leader, or the
+    lead if there are fewer, and everything from a lane that does not lead.  8 points win, for the other lane has none: its rules are those of a UART."""
+    score, leads, waiting, bad, frames = 0, False, [], False, []
+    for i in range(len(objects)):
+        if i not in BROKEN_ONES:
+            score, waiting = min(score + 4, 15), [*waiting, i]
+            if leads or score >= 8:
+                frames.append((waiting, not leads, False, False, len(waiting) > 1, bad, i))
+                leads, waiting, bad = True, [], False
+        elif not leads:
+            score, waiting = 0, []
+        elif score >= 8:
+            score, bad = score - 8, True
+        else:
+            frames.append(([], False, True, False, False, True, i))
+            score, leads, bad = 0, False, False
+    return frames
+
+
+def what_is_refused(objects, spans, data):
+    """What is wrong with these bytes, or None: "Bytes that a report has called bad are never sent", and every frame is the one that the rules ask for, with just these marks."""
+    parser = Parser()
+    frames = parser.feed(data)
+    if parser.skipped or parser.damaged or parser.buf or not frames or any((f.slot, f.lane, f.do_id, f.mode) != (5, 1, RULES[5].do_id, RULES[5].mode) for f in frames):
+        return "the line"
+    if any(b in objects[i] for f in frames for b in f.payload for i in BROKEN_ONES):
+        return "a broken object"
+    want = by_the_rules(objects)
+    if [(f.won, f.lost_lead) for f in frames] != [(won, lost_lead) for _, won, lost_lead, *_ in want]:
+        return "the lead"
+    if [f.errors for f in frames] != [bad for *_, bad, _ in want]:
+        return "the errors"
+    if [(f.payload, f.lost, f.merged) for f in frames] != [(b"".join(objects[i] for i in some), lost, merged) for some, _, _, lost, merged, *_ in want]:
+        return "the payload"
+    if not all(spans[i][0] / 60 - 1 <= f.ts <= spans[i][1] / 60 + 1 for f, (*_, i) in zip(frames, want)):
+        return "the times"
+    return None
+
+
+def test_a_device_with_broken_objects(chip, tmp_path):
+    """No byte of them leaves the chip, bit 5 tells of each at once, and two of them in a row cost the lead.  All three programs say so."""
+    objects, spans, data = broken_objects(chip)
+    assert what_is_refused(objects, spans, data) is None
+    frames, damaged = both(data, tmp_path)
+    want = by_the_rules(objects)
+    marked = [f for f in frames if f.errors]
+    assert not damaged and sum(won for _, won, *_ in want) == 3 and len(marked) == 5 and sum(f.lost_lead for f in marked) == 2, "the signal is not what it is meant to be"
+
+    wire, report = str(tmp_path / "wire.bin"), str(tmp_path / "again.json")
+    lines = run("toolchain/do_parser.py", wire).stdout.splitlines()
+    assert lines == [str(f) for f in frames] and [" errors" in line for line in lines] == [f.errors for f in frames]
+
+    text = run("tools/protocol_visualizer.py", "analyze", wire, "--json-out", report).stdout
+    with open(report, encoding="utf-8") as f:
+        seen = json.load(f)
+    (said,) = (x for x in seen["anomalies"] if "errors" in x)
+    assert said.startswith("5 frame(s) ") and said in text
+    (stream,) = seen["streams"]
+    assert (stream["slot"], stream["errors"]) == (5, 5) and bytes.fromhex(stream["payload_hex"]) == b"".join(objects[i] for some, *_ in want for i in some)
+
+    told = []
+    for f in marked:                                    # the demo reads such a frame by its own calculation of the CRC
+        assert demo_cli.anatomy(f, data, lambda text, **more: told.append(more))
+    assert len(told) == 5 and all(bytes.fromhex(x["bytes"])[4] & 32 for x in told) and demo_cli.out_of_turn(frames) is None
+    behind = b"".join(objects[BROKEN_ONES[-1] + 1:])    # and it finds all of the last lead
+    assert demo_cli.tail(b"".join(f.payload for f in frames), behind) == (len(behind), 0)
+
+
+REFUSED = {
+    "what a report has called bad stays in the ring": (("do_stream.sv", "wp <= (good[l] || bad[l] || trip[l]) ?", "wp <= (good[l] || trip[l]) ?"), "a broken object"),
+    "no frame tells of a bad report": (("do_stream.sv", "errs[l]   <= bad[l] || (errs[l] && !begins);", "errs[l]   <= errs[l] && !begins;"), "the errors"),
+    "a bad report never costs the lead": (("proto_race.sv", "((bad[l] && score[l] < AHEAD) || expire || win[O])", "(expire || win[O])"), "the lead"),
+    "a bad report takes all points from the leader": (("proto_race.sv", "score[l] <= lead[l] ? score[l] - AHEAD : 4'd0;", "score[l] <= 4'd0;"), "the lead"),
+    "the last frame of a lead has an old time": (("do_stream.sv", "if (win[l] || trip[l] || (works[l]", "if (win[l] || (works[l]"), "the times"),
+}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_broken_object_that_is_taken_is_noticed(name, tmp_path):
+    """The controls."""
+    change, what = REFUSED[name]
+    assert what_is_refused(*broken_objects(build(str(tmp_path), *change))) == what

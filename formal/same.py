@@ -12,6 +12,8 @@ The controls are changes that do make a difference: each has to fail, on a way f
 
 `own` is for a unit that asks and gets an answer, as the host link does.  If the two ask for different things they do not get the same: the changed unit has an input of its own, with any value, and it is equal only where `own` says that both have
 asked the same question.  So a change that asks too late, or for the wrong word, is not called the same because the answer was there anyway.
+
+CHIPS is for changes of the wires between the units: there two whole chips stand side by side, and what is compared are their pins.
 """
 import argparse
 import os
@@ -163,13 +165,145 @@ UNITS = {
                               own={**{f"h_{x}": THREAD for x in "pop_d tx_level rx_level pc".split()}, "h_prog_q": f"{THREAD} && ask_was == ask_is && ask_was[AW+1] && ask_was[AW] == u_was.h_thr"}, depth=32),
     "proto_imem.sv": Unit("imem", [], "", "port u_lo.A_WEN [we -> '0]", always=["wrote ? 32'd0 : @.rdata"], more=STORE),
 }
-# Not compared, so for these the reason in EQUIVALENT is all there is, but for the four late fields of a rule, which the proof `late` has
-ELSEWHERE = {
-    "proto_core.sv": "the two would be two whole chips",
-    "tt_um_cop4047_proto_emu.v": "two whole chips, too",
+# ------------------------------------------------------------------ two whole chips
+# The changes of proto_core.sv and of the top level are about the wires between the units, so here all of the chip is there twice, and what is compared are its pins, in every clock, with any signals on the inputs, and uo7 of proto_core, which is no pin because MISO is there.  Nothing is taken for granted of a
+# neighbour: there is none.  Three things are said of the flip-flops and the stores.  Both chips have the same in them before the first reset.  Both run the same program, which is any one: any_program.sv gives a word in every clock, and it is the same
+# one for both, because `same_ask` proves that both stores have had the same writes and the same addresses.  And a store that is asked for the same address again, without a write, gives the same word again: a_read in imem_props.sv, for words that have been written; the macro keeps the others as well
+# As in every proof here a reset takes effect at a clock edge or is seen at the next one, so a register whose reset waits for the clock would be called the same.  None of these changes is of that kind; the test `identity_and_status_after_reset` asks for it
+THR = "x y z osr isr per frac cfg crc poly pc halted illegal rxovf overrun phase ones rx_last stufferr tcnt tacc tick"
+CHIP_REGS = [f"{at}{r}" for at, regs in {
+    "u_rst.": "rst_n s1", "u_host.": "bitcnt byte_done in_data have_addr cmd h_thr cnt h_addr sh load tx armed",
+    "u_core.": "s3 run out_q oe_q flags hunt_on hunt_t", "u_core.u_sync.": "s1 q",
+    **{f"u_core.g_thr[{t}].": "pll_n pll_d u_pll.acc u_pll.tick u_tx.wp u_tx.rp u_rx.wp u_rx.rp" for t in (0, 1)},
+    **{f"u_core.g_thr[{t}].u_thread.": THR for t in (0, 1)},
+    "u_core.u_learner.": " ".join(r[2:] for r in UNITS["proto_learner.sv"].regs),
+    "u_core.u_hunter.": "alive frames seen " + " ".join(f"g_poly[{p}].{r}" for p in range(4) for r in ("zeros", "ones")),
+    "u_core.u_dict.": "mem", "u_core.u_race.": " ".join(r[2:] for r in UNITS["proto_race.sv"].regs), "u_core.u_bridge.": "wp cp vp rp cut hole last",
+    "u_core.u_stream.": " ".join([*(r[2:] for r in UNITS["do_stream.sv"].regs), *(f"g_ring[{l}].{r}" for l in (0, 1) for r in ("wp", "cp", "rp"))]),
+}.items() for r in regs.split()]
+CHIP_MEMS = [*((f"u_core.g_thr[{t}].u_{x}.", 8, 8) for t in (0, 1) for x in ("tx", "rx")), *((f"u_core.u_stream.g_ring[{l}].", 8, 16) for l in (0, 1)), ("u_core.u_bridge.", 9, 16)]
+# For one change MISO does not count in some bytes of `read program`: the two before the first word, which docs/HOST.md calls undefined, and the words of a thread that runs, which are "what the thread executes" in some clock; there the two chips do
+# differ, by a clock.  When the host link takes a word of a thread that stands still, its address has been the same for a byte
+READS = """logic [1:0] nth;
+logic undefined, was_still;
+logic [8:0] asks, asked_last;
+assign asks = {u_was.h_prog_re, u_was.h_thr, u_was.run[u_was.h_thr], u_was.h_addr};
+always_ff @(posedge clk or negedge ok)
+    if (!ok) {nth, undefined, was_still, asked_last} <= '0;
+    else begin
+        asked_last <= asks;
+        was_still  <= asks == asked_last;
+        if (u_was.u_host.cs_n)          nth <= '0;
+        else if (u_was.u_host.data_end) nth <= nth + 2'(nth != 2'd2);
+        if (u_was.u_host.cs_n || u_was.u_host.cs_edge) undefined <= 1'b0;
+        else if (u_was.u_host.load)                    undefined <= u_was.u_host.cmd == 4'd2 && (nth != 2'd2 || u_was.run[u_was.h_thr]);
+    end
+"""
+READS_SAME = """`ALWAYS(was_nth, nth <= 2'd2 && ((nth == '0 && !u_was.u_host.have_addr) || u_was.u_host.in_data))
+`IF_THEN(was_address, u_was.u_host.in_data && u_was.u_host.cmd == 4'd2, u_was.u_host.have_addr == (nth != '0))
+`IF_THEN(was_byte, u_was.u_host.byte_done, asks == asked_last)
+`IF_THEN(was_asked, u_was.u_host.byte_done && nth != '0 && u_was.u_host.cmd == 4'd2 && !u_was.run[u_was.h_thr], (u_was.h_thr ? ask_1 : ask_0) == {1'b0, u_was.h_addr})
+`IF_THEN(was_loaded, u_was.u_host.load, was_still)
+"""
+
+
+class Change:
+    """loose: registers that may differ, and when.  reads: MISO counts as docs/HOST.md says for `read program`"""
+    def __init__(self, loose=None, reads=False):
+        self.loose, self.reads = loose or {}, reads
+
+
+# what a reset has left in the first clock behind it, of what looks at the edges of the pins then
+RESET = [r for r in CHIP_REGS if r.startswith("u_host.") and not r.endswith(".sh")] + ["u_core.run", "u_core.u_sync.q", "u_core.u_race.on", "u_core.u_learner.state", "u_core.u_learner.e1", "u_core.u_learner.f", "u_core.u_learner.u"]
+RESET += [f"u_core.g_thr[{t}].{r}" for t in (0, 1) for r in ("u_tx.wp", "u_tx.rp", "u_rx.wp", "u_rx.rp", "u_thread.halted", "u_thread.illegal", "u_thread.rxovf", "u_thread.overrun")]
+BEHIND = "!ok || !settled"                              # in reset, and in the first clock behind it
+CHANGES = {                                             # for all others every register is the same in every clock
+    "port u_pll.rst_n [rst_n -> '1]": Change({f"u_core.g_thr[{t}].u_pll.{r}": BEHIND for t in (0, 1) for r in ("acc", "tick")}),
+    "if (!rst_n) s3 <= [": Change({"u_core.s3": BEHIND}),
+    "if (!rst_n) [s3 <=": Change({"u_core.s3": BEHIND}),
+    "{hunt_on[, hunt_t -> ]} <= '0;": Change({"u_core.hunt_t": "!u_was.u_core.hunt_on"}),
+    "h_prog_q a clock later: ": Change({"u_host.tx": "undefined"}, reads=True),
 }
-# and these, in files that are compared
+START = (0x50, 0x03)                                    # the host starts both threads
+# The controls of each file: (change, what the host sends, clocks behind that).  The host is given, or the way from the reset would be too long to be searched; the program and the other pins are free
+CHIPS = {
+    "proto_core.sv": (("wire [15:0] out_we = t_out_we[0][| -> &]t_out_we[1]", START, 8), ("assign h_prog_q = t_instr[[h_thr -> h_run_we]]", (0x21, 0x00, 0x00, 0x00), 8)),
+    "tt_um_cop4047_proto_emu.v": (("port u_core.rst_n [rst_s_n -> '0]", START, 8),),
+}
+
+
+def chips(what, sends=None):
+    """The top of the proof: two chips and their pins.  sends: this is a control, and the host sends these bytes."""
+    c = Change(reads=sends[0] >> 4 == 2) if sends else next((c for p, c in CHANGES.items() if p in what), Change())
+    assert set(c.loose) <= set(CHIP_REGS)
+    pins = "u_core.uo_out, {0}.uo_out[6:0], {0}.uio_out, {0}.uio_oe"
+    equal = {r: f"u_was.{r} == u_is.{r}" for r in CHIP_REGS}
+    text = ["`default_nettype none", '`include "sva.svh"', VIEW, "module same_top (input wire clk, rst_n, ena, input wire [7:0] ui_in, uio_in);",
+            "wire [7:0] ui;", *(f"{run.CHIP}{x} {u} (.ui_in(ui), .uo_out(), .uio_in, .uio_out(), .uio_oe(), .ena, .clk, .rst_n);" for x, u in (("", "u_was"), ("_changed", "u_is"))),
+            "logic started = 1'b0, settled = 1'b0;", "wire ok = u_was.rst_s_n;", "always_ff @(posedge clk) {started, settled} <= {1'b1, ok};", "always_comb if (!started) assume (!rst_n);", READS if c.reads else "wire undefined = 1'b0;"]
+    if sends:                                           # SCK is clk / 2 here, which the RTL can take; so the way is as short as it gets
+        bits = [b >> i & 1 for b in sends for i in range(7, -1, -1)]
+        ui = [0x80] * 6 + [0x00] * 2 + [x for b in bits for x in (b << 6, b << 6 | 0x20)] + [0] * 64
+        text += ["logic [8:0] at = '0;", "always_ff @(posedge clk) at <= at + 9'(at != '1);", "always_comb assume (rst_n == (at >= 9'd1));",
+                 f"wire [{3 * len(ui) - 1}:0] sends = {3 * len(ui)}'b{''.join(f'{x >> 5:03b}' for x in reversed(ui))};", "assign ui = {sends[3 * at +: 3], ui_in[4:0]};"]
+    else:
+        text += ["assign ui = ui_in;"]
+    text += [f"`ALWAYS(same_always, {{u_was.{pins.format('u_was')}}} == {{u_is.{pins.format('u_is')}}})", "`ALWAYS(same_seen, undefined || u_was.uo_out[7] == u_is.uo_out[7])"]
+    for t in (0, 1):
+        ask = "{{{0}.we, {0}.we ? {0}.wdata : 32'd0, {0}.addr}}"
+        was, its = (f"{u}.u_core.g_thr[{t}].u_imem" for u in ("u_was", "u_is"))
+        text += [f"same_ask_{t}: assert property (@(posedge clk) ({ask.format(was)} == {ask.format(its)}));" if not sends else f"wire differ_{t} = {ask.format(was)} != {ask.format(its)};\nlogic apart_{t} = 1'b0;\nalways_ff @(posedge clk) apart_{t} <= apart_{t} || differ_{t};",
+                 f"always_comb assume ({f'apart_{t} || ' if sends else ''}{was}.rdata == {its}.rdata);",
+                 f"logic [6:0] ask_{t};\nlogic [31:0] word_{t};\nalways_ff @(posedge clk) {{ask_{t}, word_{t}}} <= {{{was}.we, {was}.addr, {was}.rdata}};",
+                 f"logic again_{t} = 1'b0;\nalways_ff @(posedge clk) again_{t} <= started && !{was}.we && !ask_{t}[6] && ask_{t}[5:0] == {was}.addr;",
+                 f"always_comb assume (!again_{t} || {was}.rdata == word_{t});"]
+    for i, (at, wide, n) in enumerate(CHIP_MEMS):
+        text += [f"wire [{n - 1}:0][{wide - 1}:0] was_{i}, is_{i};", f"same_words #(.W({wide}), .N({n})) u_was_{i} (.mem(u_was.{at}mem), .all(was_{i})), u_is_{i} (.mem(u_is.{at}mem), .all(is_{i}));",
+                 f"always_comb if (!started) assume (was_{i} == is_{i});"]
+    text += [f"always_comb if (!started) assume ({' && '.join(e for r, e in equal.items() if c.loose.get(r) != BEHIND)});"]
+    if not sends:
+        text += [f"same_reg_{i}: assert property (@(posedge clk) ({c.loose[r] + ' || ' if r in c.loose else ''}{e}));" for i, (r, e) in enumerate(equal.items())]
+        text += [f"same_mem_{i}: assert property (@(posedge clk) (was_{i} == is_{i}));" for i in range(len(CHIP_MEMS))]
+        text += ["`IF_THEN(was_solo, u_was.u_core.solo, u_was.u_core.race_on)",
+                 *(f"`IF_THEN(was_stopped_{t}, !u_was.u_core.g_thr[{t}].go, {{u_was.u_core.g_thr[{t}].pll_n, u_was.u_core.g_thr[{t}].pll_d, u_was.u_core.g_thr[{t}].pll_acc, u_was.u_core.g_thr[{t}].pll_tick}} == '0)" for t in (0, 1)),
+                 f"`IF_THEN(was_reset, !settled, {{{', '.join('u_was.' + x for x in RESET)}}} == '0)",
+                 READS_SAME if c.reads else ""]
+    return "\n".join([*text, "endmodule", "`default_nettype wire", ""])
+
+
+def compare_chips(job):
+    """As compare(), with all of the chip twice."""
+    number, file, what, changed, mode, src, keep = job
+    sends, more = next((rest for part, *rest in CHIPS[file] if part in what), None) if mode == "bmc" else (None, 0)
+    files = [f for f in sorted(os.listdir(src)) if f.startswith(("proto_", "crc_", "do_", "rule_", "thread_")) and f.endswith(".sv") or f == f"{run.CHIP}.v"]
+    files.remove("proto_imem.sv")                       # any_program.sv, the same for both
+    with tempfile.TemporaryDirectory(prefix="same_") as d:
+        twice = []
+        for f in files:
+            with open(os.path.join(src, f), encoding="utf-8") as s:
+                text = s.read()
+            with open(os.path.join(d, f), "w", encoding="utf-8") as t:
+                t.write(text)
+            twice.append(changed if f == file else text)
+        names = "|".join(os.path.splitext(f)[0] for f in files)
+        twice, n = re.subn(rf"\b({names})\b(?=\s*(#|\(|u_\w+\s*\())", r"\1_changed", re.sub(r"//.*", "", "\n".join(twice)))
+        assert n == len(files) + 15, n                  # each module once, and each instance: 3 in the top level, 11 in the core and one in the learner
+        for f, text in (("changed.sv", twice), ("same_top.sv", chips(what, sends))):
+            with open(os.path.join(d, f), "w", encoding="utf-8") as t:
+                t.write(text)
+        p = run.Proof("same_top", [*files, "changed.sv", "same_top.sv"], ["any_program.sv"], cover=10 + 16 * len(sends or ()) + more, engine="abc bmc3" if sends else "smtbmc bitwuzla")
+        work = os.path.join(keep, re.sub(r"\W+", "_", f"{number}_{file}_{what}")[:120]) if keep else os.path.join(d, "work")
+        verdict, detail = run.sby(p, mode, d, work)
+        if verdict == "UNKNOWN":                        # a clock more, as above
+            p.k = 3
+            verdict, detail = run.sby(p, mode, d, work)
+        return job, verdict, detail
+
+
+# Not compared
+LATE = "the proof `late` has it, formal/late_props.sv, for all four fields at once"
 ALONE = {
+    **{("proto_core.sv", f"{x}[t] a clock later: "): LATE for x in ("clocked", "has_crc", "crc_id", "do_id")},
     ("proto_host_spi.sv", "h_pop a clock later: "): "the two do differ: a thread that pushes into a full FIFO just then finds room in the one and not in the other",
     ("proto_imem.sv", "if (AW [!= -> ==] 6)"): "a check of a parameter, and there is no chip with the other value",
     ("proto_imem.sv", "if ([AW != 6 -> !(AW != 6)])"): "the same one",
@@ -238,17 +372,17 @@ def compare(job):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("files", nargs="*", metavar="file", help=", ".join(UNITS))
+    ap.add_argument("files", nargs="*", metavar="file", help=", ".join([*UNITS, *CHIPS]))
     ap.add_argument("-k", default="", help="only changes with this text")
     ap.add_argument("-j", type=int, default=max((os.cpu_count() or 3) // 3, 1))
     ap.add_argument("--keep", help="leave logs and traces in this directory")
     a = ap.parse_args()
-    if set(a.files) - set(UNITS):
-        ap.error(f"not compared: {', '.join(sorted(set(a.files) - set(UNITS)))}")
+    if unknown := set(a.files) - {*UNITS, *CHIPS}:
+        ap.error(f"not compared: {', '.join(sorted(unknown))}")
     keep, jobs = a.keep and os.path.abspath(a.keep), []
-    for file in a.files or UNITS:
+    for file in a.files or [*UNITS, *CHIPS]:
         changes = [(what, text) for _, what, text in mt.mutants(file)]
-        for mode, parts in (("prove", [part for f, part in mt.EQUIVALENT if f == file and (f, part) not in ALONE]), ("bmc", UNITS[file].controls)):
+        for mode, parts in (("prove", [part for f, part in mt.EQUIVALENT if f == file and (f, part) not in ALONE]), ("bmc", [c for c, *_ in CHIPS[file]] if file in CHIPS else UNITS[file].controls)):
             for part in parts:
                 hits = [c for c in changes if part in c[0]]
                 hits = [c for c in hits if c[0] == part] or hits          # a whole line can be a part of another one, as in mutation_test.py
@@ -258,13 +392,13 @@ def main():
                 jobs += [(len(jobs) + i, file, *hit, mode, mt.SRC, keep) for i, hit in enumerate(hits) if mode == "bmc" or a.k in hit[0]]
     good = bad = 0
     with ThreadPoolExecutor(a.j) as pool:
-        for (_, file, what, _, mode, *_), verdict, detail in pool.map(compare, jobs):
+        for (_, file, what, _, mode, *_), verdict, detail in pool.map(lambda job: (compare_chips if job[1] in CHIPS else compare)(job), jobs):
             ok = verdict == "PASS" if mode == "prove" else verdict == "FAIL" and re.search(r"same_(always|seen)\b", detail)
             good, bad = good + bool(ok), bad + (not ok)
             print(f"{'ok  ' if ok else 'FAIL'} {file}: {what}: {'the same, proven' if ok and mode == 'prove' else 'control, has to differ: ' * (mode == 'bmc') + verdict + ' ' + detail[:300]}", flush=True)
     print(f"{good} passed, {bad} failed")
     if not a.files and not a.k:
-        print(f"not compared: {sum(f in ELSEWHERE for f, _ in mt.EQUIVALENT)} changes in {', '.join(ELSEWHERE)}, and {len(ALONE)} others")
+        print("\n".join(["not compared:", *(f"    {f}: {part}: {why}" for (f, part), why in ALONE.items())]))
     return 1 if bad else 0
 
 

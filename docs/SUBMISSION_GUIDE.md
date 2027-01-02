@@ -11,7 +11,7 @@ A chip for pins, not for protocols: two small processors whose instructions are 
 
 | | What is new | Where |
 |---|---|---|
-| **It learns** | Nobody tells it what is on four pins. It finds clock, data, frame signal and pairs, the length of a symbol, the line code and the CRC | `proto_learner`, `crc_hunter`; docs/ISA.md, section 6 |
+| **It learns** | Nobody tells it what is on four pins. It finds clock, data, frame signal and pairs, the length of a symbol and the line code. Another circuit finds which CRC the frames end with, for a program that asks it; none of the programs here does | `proto_learner`, `crc_hunter`; docs/ISA.md, section 6 |
 | **It holds eight rules** | A rule is data, 8 bytes: rate, role of each pin, words, line code, sync header, CRC. Two receivers race on the same signal with different rules, and the one whose words are right leads. If the protocol changes, the watchdog lets go and the race finds the next rule, without a host | `rule_dict`, `proto_race`; section 7 |
 | **It reports by itself** | What it receives leaves on one pin as binary data objects with number, time and CRC, and says when something was lost | `do_stream`; section 7 |
 

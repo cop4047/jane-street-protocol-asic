@@ -143,8 +143,8 @@ python3 toolchain/rules.py "slot=0 rate=115200 pins=data mode=single code=levels
 # Slot 1: 2 MHz clocked link (ui0=data, ui1=clock, ui2=frame), MSB-first, DO_ID 0x21
 python3 toolchain/rules.py "slot=1 rate=2000000 pins=data,clock,frame mode=clocked msb do=0x21"
 
-# Slot 2: 1 Mbit/s Manchester bursts with SFD 0xD5 and X.25 CRC-16, DO_ID 0x32
-python3 toolchain/rules.py "slot=2 rate=1000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32"
+# Slot 2: 1 Mbit/s Manchester bursts with SFD 0xD5 and X.25 CRC-16, DO_ID 0x32 (rate counts symbols, and a Manchester bit has two)
+python3 toolchain/rules.py "slot=2 rate=2000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32"
 
 # Slot 7 with RACE_AUTO: left empty (rule_d = 0) for the learner's verdict, with only its DO_ID 0x70.
 # toolchain/rules.py always makes a complete rule, which would race like any other, so send these nine bytes to examples/rules.s (shown decoded here)
@@ -167,7 +167,7 @@ During any active race (`RACE_ON`), `do_stream.sv` serializes confirmed objects 
 * **Header size:** 8 bytes (`SYNC` through `LEN`); **trailer:** 1 byte (`CRC-8`); total wire size = `9 + LEN` bytes (`9..25` bytes).
 * **CRC-8/SMBUS:** Polynomial `0x07`, initial value `0x00`, MSB-first, computed over `DO_ID .. PAYLOAD[-1]` (all bytes after `AA 55`). Published check value: `crc8(b"123456789") == 0xF4`.
 * **Timestamp (`TS`):** 16-bit little-endian microsecond counter (`cycles // 60 & 0xFFFF`). For normal frames, records the good report of the first object in the frame; for `won` or `lost_lead` frames, records when the lead was gained or lost (`lost_lead` wins if both are set). `toolchain/do_parser.py` unwraps overflows into a monotonic `time` field provided consecutive frames are ≤ 65.535 ms apart.
-* **Buffer limits:** 16-byte ring per lane; up to 14 bytes are retained prior to winning the lead (older bytes evicted with `FLAGS.lost` set); up to 16 bytes fit once a frame is actively streaming (`SLOT` byte onward).
+* **Buffer limits:** 16-byte ring per lane; up to 14 bytes are retained while no frame of that lane is being sent, before the win and after it (older bytes evicted with `FLAGS.lost` set); up to 16 bytes fit from the `SLOT` byte of its frame to the end, and what does not fit then is lost, also with `FLAGS.lost`.
 
 ### `FLAGS` Byte Bitfield
 

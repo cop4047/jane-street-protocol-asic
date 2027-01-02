@@ -212,16 +212,16 @@ This validates the contract. It says nothing about `thread_bridge`, which works 
 
 ### 4.5 A second solver
 
-`run.py --engine "smtbmc bitwuzla"` repeats all proofs with one solver, and `smtbmc yices` with the other. All 27 proofs and nine controls that there were with J9 passed with both. Since then `race`, `dict`, `bridge`, `bridge_counts`, `stream_any`, `stream` and `core` were repeated with Bitwuzla, and `joint`, which uses it now, with Yices. `agree`, `pace`, `lag`, `whole`, `reread`, `age`, `held`, the `enough` proofs and the newest lines of `dict` have only been proven with Bitwuzla; Yices did not finish `agree`, `dict` and `enough_8` in the time it was given, which was under a minute for the last two. That protects against a mistake in a solver, not against one in the translation of the RTL, which both share, nor against one in the method.
+`run.py --engine "smtbmc bitwuzla"` repeats all proofs with one solver, and `smtbmc yices` with the other. All 27 proofs and nine controls that there were with J9 passed with both. Since then `race`, `dict`, `bridge`, `bridge_counts`, `stream_any`, `stream` and `core` were repeated with Bitwuzla, and `joint`, which uses it now, with Yices. `leads`, `early`, `again`, `apart`, `settle_8` and `settle_13`, which use it as well, have been proven with Yices, too. `agree`, `taker`, `pace`, `lag`, `whole`, `reread`, `age`, `held`, the `enough` proofs, `settle_9` to `settle_12`, `late` and the newest lines of `dict` have only been proven with Bitwuzla; Yices did not finish `agree`, `taker`, `dict` and `enough_8` in the time it was given, which was 25 minutes for `taker` and under a minute for the last two. That protects against a mistake in a solver, not against one in the translation of the RTL, which both share, nor against one in the method.
 
-For the method there is `--engine "abc pdr"`. It does not use k-induction but looks for an invariant of its own, bit by bit. Each proof had 25 minutes, several side by side on a shared machine. The first two rows were repeated on the version with all proofs of today; the third is from the 27 proofs of J9:
+For the method there is `--engine "abc pdr"`. It does not use k-induction but looks for an invariant of its own, bit by bit. Each proof had 25 minutes, several side by side on a shared machine. The first two rows are from the version with all proofs but `settle`, `again` and `apart`, which were tried when they had been added; the third is from the 27 proofs of J9:
 
 | | Proofs |
 |---|---|
 | Confirmed without induction, 20 | `fifo_2` … `fifo_16`, `handshake`, `alu`, `event`, `hunter`, `race`, `dict`, `whole`, `reread`, `imem`, `host`, and the six bridges |
-| Not finished, 5 | `bridge`, `taker`, `pace`, `lag`, `early` |
+| Not finished, 8 | `bridge`, `taker`, `pace`, `lag`, `early`, `again`, `apart`, `settle_8` |
 | Not finished with J9, 9 | `timer`, `stream` (and `stream_any`, the same proof), `thread_bridge`, which is called `bridge_counts` today, `dpll`, `learner`, `joint`, `core`, `chip` |
-| Not tried | `agree`, and the newer proofs about `do_stream`: `receiver`, `order`, `age`, `told`, `held`, `leads`, `resync`, `enough_8` … `enough_13` |
+| Not tried | `agree`, `late`, and the newer proofs about `do_stream`: `receiver`, `order`, `age`, `told`, `held`, `leads`, `resync`, `enough_8` … `enough_13`, `settle_9` … `settle_13` |
 
 So for all but the first row there is one method. `--engine "aiger rIC3 -e ic3"`, another program of the same kind, did not finish the nine of the third row in 20 minutes either. Without `-e ic3` it does, but for `core`, where it was stopped because the memory of that machine ran short, 15 GB and shared: then it tries several methods at once, k-induction among them, so that is a third opinion about the solver and not a second one about the method.
 

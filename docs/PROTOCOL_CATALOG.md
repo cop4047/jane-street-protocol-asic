@@ -35,7 +35,7 @@ All 16 programs in `examples/` assemble with `python3 toolchain/asm.py examples/
 | `examples/learn.s` | Signal Learner | 0 | 19 / 0 | `ui0`–`ui3` (listen only) | ≥ 4 clk/symbol (15 Mbit/s) |
 | `examples/rules.s` | Rule Loader | 0 | 22 / 0 | none (configures `uo6` baud) | — |
 | `examples/race.s` | Multi-Protocol Race | 0 & 1 (or 0 with `BRIDGE=1`) | 63 / 63 (63 / 0) | `ui0`–`ui3` in, `uo6` DO out | UART 5 Mbaud, clocked 5 MHz (8b) / 4 MHz (1b), Manchester 6 Mbit/s |
-| `examples/bridge.s` | Cross-Protocol Bridge | 1 (paired with `race.s -D BRIDGE=1`) | 0 / 63 | `ui0`–`ui3` in, `uo0`–`uo3` out, `uo6` DO | Same receiver limits; objects ≤ 16 B (incl. CRC), words ≤ 8 b |
+| `examples/bridge.s` | Cross-Protocol Bridge | 1 (paired with `race.s -D BRIDGE=1`) | 0 / 64 | `ui0`–`ui3` in, `uo0`–`uo3` out, `uo6` DO | Same receiver limits; objects ≤ 16 B (incl. CRC), words ≤ 8 b |
 | `examples/inline_stamp_relay.s` | Cut-Through Relay | 0 & 1 | 32 / 39 | `ui0`–`ui2` in, `uo0`–`uo2` out | Clock in ≤ 4 MHz (5 MHz found); clock out faster than in |
 | `examples/spi_controller.s` | SPI | 0 | 23 / 0 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | SCK ≤ 10 MHz (`clk/6`); gapless ≤ 6 MHz (`clk/10`) |
 | `examples/spi_target.s` | SPI | 1 | 0 / 25 (`CPHA=0`) or 0 / 21 (`CPHA=1`) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | SCK ≤ 5 MHz (`clk/12`) |
@@ -146,8 +146,9 @@ python3 toolchain/rules.py "slot=1 rate=2000000 pins=data,clock,frame mode=clock
 # Slot 2: 1 Mbit/s Manchester bursts with SFD 0xD5 and X.25 CRC-16, DO_ID 0x32
 python3 toolchain/rules.py "slot=2 rate=1000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32"
 
-# Slot 7: Reserved for RACE_AUTO hardware learner verdicts with fixed DO_ID 0x70
-python3 toolchain/rules.py "slot=7 rate=115200 pins=data do=0x70"
+# Slot 7 with RACE_AUTO: left empty (rule_d = 0) for the learner's verdict, with only its DO_ID 0x70.
+# toolchain/rules.py always makes a complete rule, which would race like any other, so send these nine bytes to examples/rules.s (shown decoded here)
+python3 tools/protocol_visualizer.py rule-decode --bytes 07 00 00 00 70 00 00 00 00
 ```
 
 ---

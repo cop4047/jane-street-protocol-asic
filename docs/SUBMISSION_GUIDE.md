@@ -118,14 +118,14 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | Public repository, open source | [cop4047/jane-street-protocol-asic](https://github.com/cop4047/jane-street-protocol-asic) opened without a login on January 1, 2027 | **open**: no `LICENSE` file |
 | RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
-| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed twenty-three times in a row, the last time for `f71f404`, below |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed twenty-six times in a row, the last time for `3df8396`, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
 | Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
 | Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
 | How AI tools were used | docs/ARCHITECTURE_WHITEPAPER.md, section 6 | there |
 | External parts that the design needs | docs/FIRMWARE.md; README.md, "What this is not" | there |
 | 8x4 tiles in `info.yaml` | `tiles: "8x4"` | there |
-| Gate-level simulation, recommended | `make gates`, unit delays; README.md: 37 of 37 tests on the synthesised netlist and on the routed one | there |
+| Gate-level simulation, recommended | `make gates`, unit delays; README.md: 39 of 39 tests on the synthesised netlist and on the routed one | there |
 | Demo, optional | `scripts/demo_cli.py` | there |
 
 The page names flexibility as the main criterion: can the chip be programmed for protocols it was not designed for? The shortest evidence is `examples/`: CAN, JTAG and PS/2 were added as programs. It also favours designs that make the most of the area, and weighs the write-up heavily. For the area: README.md, "Layout", with what the standard cells and the SRAM macros take and what is left. For the write-up: it says what is *not* shown, too.
@@ -167,7 +167,7 @@ Until the race begins, and again when it has ended, `uo6` is low: it is an outpu
 
 The first two are done and have to pass again after every change in `src/`:
 
-1. **GDS.** README.md, "Layout", names twenty-three runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `f71f404`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
+1. **GDS.** README.md, "Layout", names twenty-six runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `3df8396`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
 2. **Precheck.** The same runs, 6 to 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
 3. **`docs/info.md`.** The data sheet is there. `.github/workflows/docs.yaml` checks it and `info.yaml` after each push to `main`, as in the template. Look at that run, too, before sending the form.

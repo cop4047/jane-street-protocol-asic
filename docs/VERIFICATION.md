@@ -23,7 +23,7 @@ and the RTL on purpose.
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed; signals of the other thread or lane; wires that are a clock late; every wire between two modules, tied to 0 and to 1 | the RTL tests have to notice |
 
-`python3 -m pytest tests` covers the assembler, the model and the programs on the model, the way from the pins of the RTL to the parser, the demo and the visualizer (`test_e2e_pipeline.py`, with Icarus Verilog), and that Tiny Tapeout, LibreLane, the simulator and the synthesis scripts are given the same source files.
+`python3 -m pytest tests` covers the assembler, the model, the programs on the model and the viewer in `tools/`, the way from the pins of the RTL to the parser, the demo and the visualizer (`test_e2e_pipeline.py`, with Icarus Verilog), and that Tiny Tapeout, LibreLane, the simulator and the synthesis scripts are given the same source files.
 
 The proofs, the hostile stimuli and what they have shown: [ARCHITECTURE_WHITEPAPER.md](ARCHITECTURE_WHITEPAPER.md).
 
@@ -196,6 +196,7 @@ Static timing analysis sees every path, and a simulation only those that a test 
 | Setup and hold times missed by other flip-flops while a reset began | 5 | 0 | 1 |
 | From the falling edge of `rst_n` to the last output that goes off | 4.0 ns | 2.5 ns | 1.7 ns |
 
+* **The table is the run of 1 January 2027, with 37 tests.** Two have been added since, `test_sck_that_rises_with_chip_select` and `test_miso_moves_two_to_three_clocks_after_sck`, and `test_run_stop_and_errors` has become longer. These three were run on the same layout on 2 January and pass in each corner, with nothing missed where that must not be. The other 36 were not repeated.
 * **The only ones that miss a setup or hold time are the 16 first flip-flops behind the input pins**, which are there for that. So in none of the tests an input gets into the chip beside its synchroniser. The cell model would make such a value X for ever; for these 16 and the two flip-flops of the reset, and for nothing else,
   that is switched off.
 * **Is the checker awake?** With a clock of 5 ns instead of 16.67 the first test fails, with 43 missed times. And the delays are the right ones: along the longest path of the slow corner, from the clock pin through the clock tree, an SRAM and ten buffers, a signal arrives after 8.852 ns, which is the sum of the 32 numbers in the SDF file. The sum of their upper
@@ -219,7 +220,7 @@ the library cells and macros, the places of all cells and vias, the wires, and t
 the GDS had another SHA-256 of its own and the same four here. Of two earlier layouts of this chip, one differs in all four, and the other, whose only difference in the settings of the layout is a smaller margin for hold, in all but the library cells.
 
 **It is the same layout.** In the first run with this comparison, [`cf528f2`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53189837378), all four were equal: 184 library cells, macros and vias, 320,436 places, 223,357 shapes and labels of the wires, and the resistances and capacitances of 29,752 nets. The netlist
-had the SHA-256 above again, and passed its 37 tests. So the delays and the power in this document were calculated from the same wires as those of the GDS that GitHub Actions makes. The next two runs, [`dab06c3`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53194660963) and [`8cfda43`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53199069485), made this layout again, with the same four SHA-256. A new version of the tools can change it, and then the annotation says so.
+had the SHA-256 above again, and passed its 37 tests. So the delays and the power in this document were calculated from the same wires as those of the GDS that GitHub Actions makes. The next seven runs, from [`dab06c3`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53194660963) to [`3df8396`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53232957143), made this layout again, with the same four SHA-256. The last of them ran 39 tests, because two have been added. A new version of the tools can change it, and then the annotation says so.
 The files with the delays (SDF) were not compared. They are calculated from this netlist, these wires and the libraries of the PDK.
 
 Would that job notice a wrong netlist? Three were tried on a PC, each with one cell of the routed netlist changed. An XNOR in the place of an XOR failed all of the six tests that were run on it, an SRAM that is never written five of six. **An SRAM with the delay setting `A_DLY` at 0 passed all six.** IHP's model prints an error and calls `$stop`, which a simulation
@@ -376,6 +377,7 @@ of the 422 buffers with something behind them the delay that it has with its own
   The three about the host link (`h_pop`, `h_prog_re`, `h_prog_q`) rest on the reasons given there.
   The numbers were put together from parts: most changes ran with the runner as it is, the last files with the same tests in another order, because single tests took longer than the 20 minutes that the runner allows, on a PC that was busy with other work, and it was stopped.
 * **The simulator has to be Icarus 12.** The development version 14 that comes with the OSS CAD Suite adds wrongly in `proto_core`: with `ra` = 0 and `rb` = `00F8` the ALU gives `01F0`. `test_directed_all_wide_registers` notices it in clock 648, with no change to the RTL; version 12 passes. So `/usr/bin/iverilog` has to come before the suite in `PATH`.
+  The one exception is `make timing` (and `make record`), which takes the version of the suite by itself: 12 reads over the checks of setup and hold times. What it simulates is the netlist, with cells in the place of that addition.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
 **What it found.** An early run missed ten changes in the reset of the SPI receiver: the bit counter, "a byte is complete", "the command is over" and others could have come out of a reset with another value.
@@ -428,7 +430,7 @@ model and goes there on the RTL. `test_words_of_a_program_in_front_of_a_race` ha
 the learner fills it. `test_words_of_a_program_in_front_of_a_race` goes on behind a mark that is missing, also if the first object of the race is bad. The proofs are `told`, `agree` and `taker`.
 
 **The beginning and the end of things.** `test_what_waits_for_the_win` begins a race with a bridge and sends at once: what fits before the rules lead arrives whole, and one byte more per object costs at least one of them, which is told. Then the same without a pause, in eight phases between the two threads; this test corrected a limit that had been written down too small.
-`test_bits_too_many_at_the_ends_of_a_frame` lets a program check frames by each CRC that a rule can have, four polynomials with and without `+ones` and `+inv`, with equal bits too many or too few in front and behind, and goes to 31, 127 and 254 of them and one less; the periods of the CRC-16 are counted in `tests/test_race.py`. And each race of `tb/board.py` looks at the order of its frames now (`out_of_turn`), on the RTL as well:
+`test_bits_too_many_at_the_ends_of_a_frame` lets a program check frames by each of the 16 CRC settings that a rule can have (four polynomials, two start values, sent as it is or inverted), with equal bits too many or too few in front and behind, and goes to 31, 127 and 254 of them and one less; the periods of the CRC-16 are counted in `tests/test_race.py`. And each race of `tb/board.py` looks at the order of its frames now (`out_of_turn`), on the RTL as well:
 no frame stands in the middle of another lead. Six broken models are its controls, two of them behind a hostile line. One of these had to be replaced, because it stopped the lane, so that the attack failed for another reason than the one it was there for. The proofs are `early`, `dict` and `leads`.
 
 **Behind a limit that was broken.** `test_three_frames_behind_a_burst` lets a signal be too fast for a while, and then just slow enough: the last frame that tells of a loss is the third one at most, and there are bursts that need all three. `test_thread_1_stands_still_for_once` does the same with the bridge: thread 1 takes nothing until bytes are lost, and then one word between any two bytes.

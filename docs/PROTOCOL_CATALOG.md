@@ -146,8 +146,9 @@ python3 toolchain/rules.py "slot=1 rate=2000000 pins=data,clock,frame mode=clock
 # Slot 2: 1 Mbit/s Manchester bursts with SFD 0xD5 and X.25 CRC-16, DO_ID 0x32
 python3 toolchain/rules.py "slot=2 rate=1000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32"
 
-# Slot 7: Reserved for RACE_AUTO hardware learner verdicts with fixed DO_ID 0x70
-python3 toolchain/rules.py "slot=7 rate=115200 pins=data do=0x70"
+# Slot 7 with RACE_AUTO: left empty (rule_d = 0) for the learner's verdict, with only its DO_ID 0x70.
+# toolchain/rules.py always makes a complete rule, which would race like any other, so send these nine bytes to examples/rules.s (shown decoded here)
+python3 tools/protocol_visualizer.py rule-decode --bytes 07 00 00 00 70 00 00 00 00
 ```
 
 ---

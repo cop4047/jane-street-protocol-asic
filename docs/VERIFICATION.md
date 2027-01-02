@@ -377,6 +377,7 @@ of the 422 buffers with something behind them the delay that it has with its own
   The three about the host link (`h_pop`, `h_prog_re`, `h_prog_q`) rest on the reasons given there.
   The numbers were put together from parts: most changes ran with the runner as it is, the last files with the same tests in another order, because single tests took longer than the 20 minutes that the runner allows, on a PC that was busy with other work, and it was stopped.
 * **The simulator has to be Icarus 12.** The development version 14 that comes with the OSS CAD Suite adds wrongly in `proto_core`: with `ra` = 0 and `rb` = `00F8` the ALU gives `01F0`. `test_directed_all_wide_registers` notices it in clock 648, with no change to the RTL; version 12 passes. So `/usr/bin/iverilog` has to come before the suite in `PATH`.
+  The one exception is `make timing` (and `make record`), which takes the version of the suite by itself: 12 reads over the checks of setup and hold times. What it simulates is the netlist, with cells in the place of that addition.
 * One change at a time, of these kinds only. Logic that is missing altogether, or wrong in the same way in the model, is not found like this.
 
 **What it found.** An early run missed ten changes in the reset of the SPI receiver: the bit counter, "a byte is complete", "the command is over" and others could have come out of a reset with another value.

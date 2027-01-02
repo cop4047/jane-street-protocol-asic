@@ -52,6 +52,18 @@ def test_bresenham_irrational_and_bounded_search():
     assert 1 <= sol_16.n <= sol_16.d <= 0xFFFF
     assert abs(sol_16.error_ppm) < 5.0
 
+    # Verify global optimality against brute-force search when max_n < max_d
+    for tgt, max_n in ((Fraction(1234567, 1000000), 500), (Fraction(31415926, 1000000), 400)):
+        sol = sc.solve_bresenham(tgt, max_n=max_n, min_d=1, max_d=0xFFFF)
+        brute = min(
+            (abs(Fraction(d, n) - tgt), n, d)
+            for n in range(1, max_n + 1)
+            for d in (max(1, min(0xFFFF, int(tgt * n))), max(1, min(0xFFFF, int(tgt * n) + 1)))
+            if n <= d
+        )
+        assert abs(sol.error_clocks) == brute[0]
+        assert (sol.n, sol.d) == (brute[1], brute[2])
+
     # Rule-dictionary bounds (1 <= n <= 255, 256 <= d <= 65535) must match toolchain/rules.py
     for clocks in (20, Fraction(60_000_000, 115200), Fraction(60_000_000, 921600), Fraction(52083, 100)):
         sol_dict = sc.solve_bresenham(clocks, max_n=255, min_d=256, max_d=0xFFFF)
@@ -190,6 +202,24 @@ def test_pulse_width_variants_sk6812_fractional_clock_and_inverted():
     assert c_inv.pulse_width_plan.invert_bits is True
     assert c_inv.validation.passed, c_inv.validation.errors
 
+    # 4. 12-bit MSB inverted pulse-width (exercises 5-insn pull budget) and TX-only (loopback=False)
+    pw_12 = {
+        "name": "pwm_12b_inv",
+        "protocol": "pulse_width",
+        "clock_hz": 60_000_000,
+        "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "tolerance_ns": 150, "reset_us": 50},
+        "framing": {"bits_per_word": 12, "bit_order": "msb", "idle_level": 1},
+        "validation": {"payload": [0xABC, 0x123, 0xFFF], "loopback": True},
+    }
+    c_12 = sc.compile_spec(pw_12, validate=True)
+    assert c_12.validation.passed, c_12.validation.errors
+
+    pw_tx_only = sc.load_spec_file(WS2812B_SPEC)
+    pw_tx_only["validation"]["loopback"] = False
+    c_txo = sc.compile_spec(pw_tx_only, validate=True)
+    assert c_txo.validation.passed, c_txo.validation.errors
+    assert c_txo.validation.timing_measurements["pulse_count"] == 48
+
 
 # ------------------------------------------------------------------ YAML parsing & other protocol families
 def test_yaml_spec_uart_exact_bresenham_and_parity():
@@ -252,10 +282,48 @@ def test_uart_fast_odd_parity_and_inverted_and_7bit():
             "framing": {"bits_per_word": 8, "bit_order": "lsb", "idle_level": 0},
             "validation": {"payload_hex": "cafebabe"},
         },
+        # 7-bit inverted UART with even and odd parity (odd bit-width inversion edge case)
+        {
+            "name": "uart_7e1_inv",
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 1_000_000},
+            "framing": {"bits_per_word": 7, "bit_order": "lsb", "idle_level": 0, "parity": "even"},
+            "validation": {"payload": [0x00, 0x01, 0x7F, 0x55, 0x2A]},
+        },
+        {
+            "name": "uart_7o1_inv",
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 1_000_000},
+            "framing": {"bits_per_word": 7, "bit_order": "lsb", "idle_level": 0, "parity": "odd"},
+            "validation": {"payload": [0x00, 0x01, 0x7F, 0x55, 0x2A]},
+        },
+        # 9-bit UART (RS-485 / multiprocessor addressing)
+        {
+            "name": "uart_9n1",
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 1_000_000},
+            "framing": {"bits_per_word": 9, "bit_order": "lsb", "parity": "none"},
+            "validation": {"payload": [0x1FF, 0x000, 0x155, 0x0AA]},
+        },
     ]
     for s in specs:
         c = sc.compile_spec(s, validate=True)
         assert c.validation.passed, (s["name"], c.validation.errors)
+
+    # Directly verify wire parity bit on 7E1 inverted UART for data=0x00 (logical parity=0 -> wire=1)
+    c_7e1 = sc.compile_spec(specs[3], validate=False)
+    emu = emu_model.Emu()
+    emu.load(0, c_7e1.program.words[0])
+    emu.start(0)
+    emu.host_push(0, 0x00)
+    wire = []
+    for _ in range(900):
+        wire.append(emu.uo_out & 1)
+        emu.step()
+    start_idx = next(i for i in range(1, len(wire)) if wire[i - 1] == 0 and wire[i] == 1)
+    # 60 clocks/bit: sample start(0), 7 data bits(1..7), parity(8), stop(9)
+    sampled = [wire[start_idx + i * 60 + 30] for i in range(10)]
+    assert sampled == [1, 1, 1, 1, 1, 1, 1, 1, 1, 0]  # start=1, 7 inverted 0s=1, inverted even parity=1, stop=0
 
 
 @pytest.mark.parametrize("cpol,cpha", [(0, 0), (0, 1), (1, 0), (1, 1)])
@@ -287,15 +355,35 @@ def test_clocked_12bit_lsb_fixed_frame():
     assert compiled.validation.passed, compiled.validation.errors
 
 
-@pytest.mark.parametrize("crc_name,diff", [("crc8", False), ("crc16+ones+inv", True)])
-def test_manchester_framed_with_crc_and_differential(crc_name, diff):
+@pytest.mark.parametrize("crc_name,fixed_n", [("crc8", None), ("crc16+ones+inv", 4)])
+def test_clocked_spi_with_hardware_crc(crc_name, fixed_n):
     spec = {
-        "name": f"manch_{crc_name}",
+        "name": f"spi_{crc_name}",
+        "protocol": "spi",
+        "timing": {"bit_rate_hz": 2_000_000, "cpol": 0, "cpha": 0},
+        "framing": {"bits_per_word": 8, "bit_order": "msb", "crc": crc_name, "words_per_frame": fixed_n},
+        "dictionary": {"slot": 1, "do_id": 0x25},
+        "validation": {"payload_hex": "deadbeef"},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert compiled.dictionary.rules_map["7_crc_poly_id"] == crc_name
+    assert compiled.validation.passed, compiled.validation.errors
+    assert compiled.validation.flags["shared_flags"] & 1
+
+
+@pytest.mark.parametrize("crc_name,diff,bit_order", [
+    ("crc8", False, "lsb"),
+    ("crc16+ones+inv", True, "lsb"),
+    ("crc15", False, "msb"),
+])
+def test_manchester_framed_with_crc_and_differential(crc_name, diff, bit_order):
+    spec = {
+        "name": f"manch_{crc_name}_{bit_order}",
         "protocol": "manchester",
         "timing": {"bit_rate_hz": 2_000_000},
         "framing": {
             "bits_per_word": 8,
-            "bit_order": "lsb",
+            "bit_order": bit_order,
             "sync_header": 0xD5,
             "preamble_bits": 12,
             "crc": crc_name,
@@ -312,7 +400,7 @@ def test_manchester_framed_with_crc_and_differential(crc_name, diff):
     assert compiled.validation.flags["shared_flags"] & 1
 
 
-@pytest.mark.parametrize("proto,crc_name", [("nrzi", "crc8"), ("usb", "crc16+ones+inv")])
+@pytest.mark.parametrize("proto,crc_name", [("nrzi", "crc8"), ("usb", "crc16+ones+inv"), ("usb", "crc5+ones+inv")])
 def test_nrzi_and_usb_bit_stuffed_transceiver(proto, crc_name):
     # Include 0xFF bytes in USB payload to genuinely exercise 6-ones bit stuffing and unstuffing!
     spec = {
@@ -457,6 +545,7 @@ def test_simple_yaml_fallback_parser():
     yaml_text = """
 # comment
 name: fallback_uart
+description: "UART #1 fallback test"  # trailing comment
 protocol: uart
 clock_hz: 60000000
 timing:
@@ -469,6 +558,7 @@ dictionary:
   pin_roles: [data]
 """
     parsed = sc._parse_simple_yaml(yaml_text)
+    assert parsed["description"] == "UART #1 fallback test"
     compiled = sc.compile_spec(parsed, validate=True)
     assert compiled.validation.passed, compiled.validation.errors
 
@@ -485,6 +575,12 @@ dictionary:
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "dictionary": {"slot": 9}}, "slot must be 0..7"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"bits_per_word": 17}}, "1..16"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"crc": "crc99"}}, "unsupported CRC"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"crc": "crc8"}}, "does not support framed CRC"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"line_code": "manchester"}}, "requires line_code='levels'"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 15_000_000}}, "must be >= 8 clocks"),
+        ({"protocol": "nrzi", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"sync_header": 0xFF}}, "contains no transitions"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "validation": {"payload": []}}, "must not be empty"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"bits_per_word": 7}, "validation": {"payload": [0x80]}}, "0..0x7f"),
         (
             {"protocol": "pulse_width", "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 900}},
             "bit 0 period",

@@ -75,6 +75,7 @@ module host_props #(
     `IF_THEN(a_count, rst_n && !(r_data && prog), cnt == r_b && !have_addr && !r_have && !r_go && (r_data || r_b == 2'd0))
     // the store needs the address one clock before its word is taken
     `IF_NEXT(a_fetch, rst_n && h_prog_re, !(rst_n && load && r_cmd[7:4] == 4'd2 && r_go) || $past(h_addr) == r_addr)
+    `IF_NEXT(a_turn, rst_n && h_prog_we, !(rst_n && load && r_cmd[7:4] == 4'd2))                // and never what the store has at its output behind a write
     `IF_THEN(a_fetching, rst_n && load && r_cmd[7:4] == 4'd2 && r_go, h_prog_re)
 
     // The transmitter: what each byte to the host has to be, and that all of its bits get there.

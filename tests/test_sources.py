@@ -328,8 +328,12 @@ def test_every_change_without_a_difference_is_compared_or_named():
     units, elsewhere = ({key.value for key in node.value.keys} for name in ("UNITS", "ELSEWHERE") for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name)
     files = [f for f, _ in mutation_test.EQUIVALENT]
     assert units | elsewhere == set(files) and not units & elsewhere
-    compared = sum(f in units for f in files)
+    (alone,) = (node.value for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "ALONE")
+    alone = {ast.literal_eval(key) for key in alone.keys}
+    assert alone <= set(mutation_test.EQUIVALENT) and {f for f, _ in alone} <= units
+    compared = sum(f in units for f in files) - len(alone)
     assert f"{compared} of the {len(files)} changes in `EQUIVALENT`" in read("docs/VERIFICATION.md")
+    assert f"| `make same` | {compared} changes" in read("docs/VERIFICATION.md") and f"{compared} of {len(files)} are proven to make no difference" in read("docs/SUBMISSION_GUIDE.md")
 
 
 def test_the_counts_of_the_tests_are_those_of_the_test_programs():

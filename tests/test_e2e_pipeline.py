@@ -562,3 +562,90 @@ def test_what_a_race_leaves_behind_is_noticed(name, tmp_path):
     """The controls."""
     change, what = BROKEN[name]
     assert after_the_break(*two_races(build(str(tmp_path), *change))) == what
+
+
+# ------------------------------------------------------------------ a device that is too fast for uo6, and then it is not
+SLOW = 20                                               # clocks per bit of uo6: 3 Mbaud, what the chip has after a reset
+APART = 28                                              # bits of uo6 between two bytes, when there is time: demo_cli.ENOUGH says 26, and the edges move by a clock or two
+
+
+def too_fast(program):
+    """A UART without pauses, a byte in 8 bits of uo6, and then the same one with a pause behind each byte.  No byte comes twice, so each says which one it is.  (what was sent, how many without a pause, the bytes on uo6)"""
+    rng, chip = random.Random(9), Rtl(program)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(demo_cli, "BAUD", SLOW)
+        demo_cli.fill(chip, RULES)
+    chip.load("race.s")
+    chip.levels[2] = 1
+    sent, fast = rng.sample(range(256), 200), 120
+    talks = [Talk(rng, RULES[2], [[b] for b in sent[:fast]], chip.c + 400, gap=(0, 0))]
+    begin = talks[0].end
+    for i, b in enumerate(sent[fast:]):
+        talks.append(Talk(rng, RULES[2], [[b]], begin + i * APART * SLOW))         # a Talk begins with a rest, which is longer than the time from the last fast byte has to be
+    chip.attach(talks)
+    chip.step(int(talks[-1].end) + 40 * 10 * SLOW - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    chip.close()
+    return bytes(sent), fast, bytes(uart_decode(chip.uo6[chip.uo6.index(1):], SLOW)[0])
+
+
+def holes(sent, frames):
+    """[(frame of the byte in front of the hole, frame of the one behind it)]"""
+    came = [(sent.index(b), i) for i, f in enumerate(frames) for b in f.payload]
+    return [(i, j) for (a, i), (b, j) in zip(came, came[1:]) if b != a + 1]
+
+
+def what_is_told(sent, fast, data):
+    """What is wrong with these bytes, or None: docs/ISA.md, section 7, bit 3, and docs/FIRMWARE.md, "How fast uo6 has to be"."""
+    parser = Parser()
+    frames = parser.feed(data)
+    if parser.skipped or parser.damaged or parser.buf or not frames:
+        return "the line"
+    if [f.won for f in frames] != [True] + [False] * (len(frames) - 1) or any(f.lost_lead or f.slot != 2 for f in frames):
+        return "the lead"
+    places = [sent.index(b) for f in frames for b in f.payload]
+    if places != sorted(set(places)):
+        return "the order"
+    # What is in front of a hole between two frames was still there when the first of them was fixed, so the loss came behind that, and this frame cannot be the one that tells of it
+    if any(not any(f.lost for f in frames[i + (i < j):j + 1]) for i, j in holes(sent, frames)):
+        return "a hole that nobody tells of"
+    late = [f for f in frames if any(sent.index(b) >= fast for b in f.payload)]        # all of them are fixed behind the burst, and of those only three can have bit 3
+    if any(f.lost for f in late[3:]):
+        return "it does not end"
+    behind = b"".join(f.payload for f in late[3:])
+    return None if len(behind) > 40 and sent.endswith(behind) else "the end"
+
+
+def test_a_device_that_is_too_fast_for_uo6(chip, tmp_path):
+    """formal/told_props.sv and settle_props.sv at the far end: bytes are lost, all three programs are told of it, and behind the burst nothing is lost any more."""
+    sent, fast, data = too_fast(chip)
+    assert what_is_told(sent, fast, data) is None
+    frames, damaged = both(data, tmp_path)
+    gaps = holes(sent, frames)
+    assert not damaged and len(gaps) >= 3 and sum(len(f.payload) for f in frames) < len(sent) - 20, "nothing was lost, so this has shown nothing"
+
+    # what a person reads, not only the fields of the JSON
+    lost = [f for f in frames if f.lost]
+    wire = str(tmp_path / "wire.bin")
+    lines = run("toolchain/do_parser.py", wire).stdout.splitlines()
+    assert lines == [str(f) for f in frames] and [" lost" in line for line in lines] == [f.lost for f in frames]
+    said = []
+    for f in lost:                                      # the demo reads such a frame by its own calculation of the CRC
+        assert demo_cli.anatomy(f, data, lambda text, **more: said.append(more))
+    assert len(said) == len(lost) and all(bytes.fromhex(x["bytes"])[4] & 8 for x in said)
+    came = b"".join(f.payload for f in frames)
+    last = max(sent.index(b) for a, b in zip(came, came[1:]) if sent.index(b) != sent.index(a) + 1)        # the first byte behind the last hole
+    assert demo_cli.tail(came, sent) == (len(sent) - last, 0)
+
+
+SILENT = {
+    "a byte that finds no room is not told of": (("do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || (lost[l] && !begins);"), "a hole that nobody tells of"),
+    "a loss is told of for ever": (("do_stream.sv", "lost[l]   <= shed || miss || (lost[l] && !begins);", "lost[l]   <= shed || miss || lost[l];"), "it does not end"),
+}
+
+
+@pytest.mark.parametrize("name", SILENT)
+def test_a_loss_that_is_told_wrongly_is_noticed(name, tmp_path):
+    """The controls."""
+    change, what = SILENT[name]
+    assert what_is_told(*too_fast(build(str(tmp_path), *change))) == what

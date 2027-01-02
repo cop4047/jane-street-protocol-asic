@@ -15,7 +15,7 @@
 #   make record LAYOUT=dir   every net of the layout while the programs of examples/ run, into build/record, for scripts/power.tcl and scripts/ir_drop.tcl; KEEP=1 keeps the VCD files for scripts/peak_drop.py; RECORD_CORNER=fast for another corner
 #   make lint            Verilator -Wall
 #   make formal          the proofs of formal/, and known mistakes that they have to notice (OSS CAD Suite on the PATH or in OSS_CAD_SUITE)
-#   make same            changes of the RTL that are listed as making no difference: proven for eight of its files, side by side with the original
+#   make same            changes of the RTL that are listed as making no difference: proven for ten of its files, side by side with the original
 # CORE_SHARDS=n CORE_PROGRAMS=n   how many independent random runs, and how many programs in each
 # RANDOM_SHARDS=n RANDOM_CLOCKS=n RANDOM_TRANSACTIONS=n FUZZ_BOARDS=n   the same for `make random` and `make fuzz`
 SHELL       := /bin/bash

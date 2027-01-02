@@ -144,7 +144,7 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 | Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 332 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
 | Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time, or a wire that is a clock late; hours. `-k left-out`, `-k late` and the like select a kind |
-| And the changes that no test notices? | `cd tb && make same` | 123 of 174 are proven to make no difference; for the others there is a reason in words |
+| And the changes that no test notices? | `cd tb && make same` | 150 of 174 are proven to make no difference; for the others there is a reason in words |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
 
 What none of these can show is in docs/ARCHITECTURE_WHITEPAPER.md, section 7, and docs/VERIFICATION.md, "What is not covered". Above all: **no silicon, no real device on the pins**, and that the race finds the right rule is measured, not proven.

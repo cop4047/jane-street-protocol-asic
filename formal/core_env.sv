@@ -65,7 +65,12 @@ module core_props #(
     // the first clock after a reset, which `IF_NEXT` does not look at: nothing runs, nothing is driven, nothing has happened
     logic rst_was = 1'b0;
     always_ff @(posedge clk) rst_was <= rst_n;
-    `IF_THEN(a_reset, !rst_was, run == '0 && in_lvl == '0 && in_edge == '0 && {uio_oe, uio_out, uo_out, flags} == '0 && t_txl[0] == '0 && t_txl[1] == '0 && t_rxl[0] == '0 && t_rxl[1] == '0)
+    `IF_THEN(a_reset, !rst_was, run == '0 && in_lvl == '0 && in_edge == '0 && {uio_oe, uio_out, uo_out, flags} == '0 && t_txl[0] == '0 && t_txl[1] == '0 && t_rxl[0] == '0 && t_rxl[1] == '0
+                                   && {halted, illegal, rxovf, overrun} == '0)
+    // and until the host sends its first `run` no thread has run, so there is nothing to pop.  formal/same.py needs both
+    logic ran;
+    always_ff @(posedge clk or negedge rst_n) if (!rst_n) ran <= 1'b0; else ran <= ran || h_run_we;
+    `IF_THEN(a_fresh, !ran, run == '0 && rx_avail == '0)
 
     // an error that a thread reports is seen by the host as an error of this thread
     `ALWAYS(a_errors, halted == thr_halted && illegal == thr_illegal && rxovf == thr_rxovf && overrun == thr_overrun)
@@ -126,6 +131,7 @@ module core_props #(
         `IF_THEN(a_read, !run[t] && h_prog_re && !h_prog_we && sel, mem_addr[t] == h_addr && !mem_we[t])
         `ALWAYS(a_write, mem_we[t] == (h_prog_we && sel && !run[t]) && mem_wdata[t] == h_prog_d)
         `IF_THEN(a_where, mem_we[t], mem_addr[t] == h_addr)
+        `IF_NEXT(a_behind, mem_we[t], !run[t])                            // so no thread takes what a store has at its output behind a write; the host link does not either: a_turn in host_props.sv
         // The store of this file returns any word, so nothing else would notice if a thread got the program of the other one.  What a store returns: imem_props.sv
         `ALWAYS(a_store, t_instr[t] == mem_rdata[t])
         // with this the proofs of the FIFOs and of the threads are about the same bytes

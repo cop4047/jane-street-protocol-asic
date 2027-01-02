@@ -4,7 +4,7 @@
     python3 mutation_test.py [-k text] [-f file] [-j jobs] [--sample n] [--list]
 
 The changes are not chosen by hand: every operator, condition, constant, bit select and register assignment of src/ is changed, one at a time
-(OPERATORS below), and every condition of an `&&` or `||` is left out; signals are taken for others of the same width, and neighbours in a `{a, b}` are exchanged; whatever belongs to one of the two threads or lanes is taken from the other one; and every port of every instance is tied to 0 and to 1.  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
+(OPERATORS below), and every condition of an `&&` or `||` is left out; signals are taken for others of the same width, and neighbours in a `{a, b}` are exchanged; a wire gets its value a clock too late; whatever belongs to one of the two threads or lanes is taken from the other one; and every port of every instance is tied to 0 and to 1.  The tests run until the first one fails.  A change that nobody notices is either in EQUIVALENT, with the reason why it
 makes no difference, or it is a hole in the tests and the exit code is 1.  What does not compile is no evidence and is counted by itself.
 
 Adapted from tb_itch/mutation_test.py of the fpga-pipeline library: a copy of the RTL for every change, so that the repository is never
@@ -35,11 +35,11 @@ def units(*names):
 
 
 LEARNER, HUNTER = units("corner_values", "a_busier_pin_at_the_same_time", "learner_soak", "signals", "very_slow_signals"), units("hunter_soak", "every_crc_is_found")
-DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once", "a_program_reads_the_whole_verdict")
-RACE = units("what_counts_as_a_command", "every_role_has_its_own_edges", "the_last_edge_of_a_silent_lane", "the_learner_at_the_wrong_moment", "race_soak", "race_corners", "a_reset_in_the_middle_of_a_race", "how_close_bytes_may_come", "a_load_that_stops_in_the_middle", "a_rule_that_is_read_while_it_is_replaced", "how_long_a_lane_that_has_lost_waits",
-             "a_frame_without_a_payload", "a_verdict_while_its_slot_is_read", "bits_too_many_at_the_ends_of_a_frame")
+DPLL, SHARED = units("ticks_come_when_they_are_due", "an_edge_sets_the_phase_in_one_clock"), units("a_reset_in_the_middle", "both_threads_write_at_once", "a_program_reads_the_whole_verdict", "the_verdict_is_read_while_it_is_made")
+RACE = units("what_counts_as_a_command", "what_a_new_slot_says_at_once", "every_role_has_its_own_edges", "the_last_edge_of_a_silent_lane", "the_learner_at_the_wrong_moment", "race_soak", "race_corners", "a_reset_in_the_middle_of_a_race", "how_close_bytes_may_come", "a_load_that_stops_in_the_middle", "a_rule_that_is_read_while_it_is_replaced", "how_long_a_lane_that_has_lost_waits",
+             "a_frame_without_a_payload", "a_verdict_while_its_slot_is_read", "bits_too_many_at_the_ends_of_a_frame", "three_frames_behind_a_burst", "two_rules_and_one_frame")
 TALKS = [("protocols", f"test_race_{t}", "1") for t in ("faults_1", "unknown_2", "hot_1")]
-BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak", "thread_1_keeps_pace_with_thread_0", "how_far_thread_1_may_fall_behind", "words_of_a_program_in_front_of_a_race", "what_waits_for_the_win") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
+BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak", "thread_1_keeps_pace_with_thread_0", "how_far_thread_1_may_fall_behind", "words_of_a_program_in_front_of_a_race", "what_waits_for_the_win", "thread_1_stands_still_for_once") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
 PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
 TESTS = {
     "proto_thread.sv": CORE + HUNTER,          # the bits that it gives to the hunter
@@ -237,6 +237,27 @@ EQUIVALENT.update({
 })
 
 
+# a wire whose value comes a clock too late.  For those of the signal units the original and the changed unit were proven equal, register by register, with the contract of formal/race_contract.sv where the unit needs it; docs/VERIFICATION.md says how for the rule fields in proto_core.sv
+COUNTS = "the counts stand still while the verdict is made, and for a clock before"
+NEW_SLOT = "it changes only with the slot, and the ring of a lane with a new slot is empty, as is the bridge, so that no report counts in the first clock and no CRC comes off"
+EQUIVALENT.update({
+    ("proto_learner.sv", "was a clock later: "): "a level without glitches lasts two clocks or more, so behind an edge `now` is what it was a clock before",
+    ("proto_learner.sv", "regular a clock later: "): COUNTS,
+    ("proto_learner.sv", "wide a clock later: "): COUNTS,
+    ("proto_learner.sv", "is_manch a clock later: "): COUNTS,
+    ("proto_learner.sv", "is_usb a clock later: "): COUNTS,
+    ("proto_race.sv", "proven[l] a clock later: "): "it changes only with the slot, which takes all points from the lane, and then the first term decides",
+    ("proto_core.sv", "clocked[t] a clock later: "): NEW_SLOT,
+    ("proto_core.sv", "has_crc[t] a clock later: "): NEW_SLOT,
+    ("proto_core.sv", "crc_id[t] a clock later: "): NEW_SLOT,
+    ("proto_core.sv", "do_id[t] a clock later: "): "it changes only with the slot, and when the line takes this byte of the header the slot has been the same for a clock or more",
+    ("do_stream.sv", "head[l] a clock later: "): "nothing is pushed out of the lane that is on the line, and between two bytes of a frame there are ten bits",
+    ("proto_host_spi.sv", "h_pop a clock later: "): "the byte that it takes was copied when the answer was loaded, and the next one is looked at a byte later; the proof `host` notices it",
+    ("proto_core.sv", "h_prog_q a clock later: "): "as for `h_prog_re`: a thread that stands still has the same word at its output for the whole byte before the host link takes it",
+    ("proto_host_spi.sv", "h_prog_re a clock later: "): "its address has been there for a byte before anybody looks at the word, so a clock does not matter",
+})
+
+
 def constant(m):
     width, base, digits = int(m[1]), m[2], m[3]
     if base == "b":
@@ -382,6 +403,15 @@ def exchanged(line):
                 yield a, d, f"{two}, {one}"
 
 
+def late(line):
+    """`wire a = b && c;` -> a register with this value: everybody who reads it is a clock too late.  Nothing above changes *when* a signal is there.  (what --list prints, the changed line)"""
+    m = re.match(r"(\s*)(?:wire\s+((?:\[[^\]]*\]\s*)*)(\w+)|assign\s+(\w+(?:\[\w+\])?))\s*=(?!=)\s*([^;]+);\s*$", line)
+    if m:
+        indent, dims, wire, out, value = m.groups()
+        declared = f"logic {dims}{wire} = '0; " if wire else ""
+        yield f"{wire or out} a clock later: {line}", f"{indent}{declared}always_ff @(posedge clk) {wire or out} <= {value};"
+
+
 def ports(module):
     """{name: input or output} of a module of src/"""
     for name in sorted(os.listdir(SRC)):
@@ -471,10 +501,12 @@ def changes_of(file):
         for a, b, new in changes + list(negated_ifs(line)) + list(boundaries(line)) + list(members(line)) + list(operands(line)) + list(wrong_names(n, line, others)) + list(exchanged(line)) + (list(lanes_of(line, lane)) if lane else []):
             text = f"{line[:a]}[{line[a:b].strip()} -> {new.strip()}]{line[b:]}".strip()
             yield n + 1, re.sub(r"\s+", " ", text), "\n".join(lines[:n] + [line[:a] + new + line[b:]] + lines[n + 1:])
+        for what, new in late(line):
+            yield n + 1, re.sub(r"\s+", " ", what), "\n".join(lines[:n] + [new] + lines[n + 1:])
 
 
 # for -k: the kinds of changes that have no common text
-KINDS = {"left-out": r"\[(&&|\|\|) .* -> \]|\[.* (&&|\|\|) -> \]", "names": r"\[[a-zA-Z_]\w* -> [a-zA-Z_]\w*\]", "exchanged": r"\[\s*(.+), (.+) -> \2, \1\]"}
+KINDS = {"left-out": r"\[(&&|\|\|) .* -> \]|\[.* (&&|\|\|) -> \]", "names": r"\[[a-zA-Z_]\w* -> [a-zA-Z_]\w*\]", "exchanged": r"\[\s*(.+), (.+) -> \2, \1\]", "late": r"^\S+ a clock later: "}
 
 
 def wanted(text, what):

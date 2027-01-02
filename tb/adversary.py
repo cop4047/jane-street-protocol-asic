@@ -19,6 +19,8 @@ specification allows, and says what still has to be true.
                     both start again, without a reset.  Nothing of the life before may come out, neither on uo6 nor on the other side, and everything has to work as the first time
     hostile_load    the host replaces rules with examples/rules.s again and again, stops in the middle of a load and begins another one, while thread 1 reads the same slots word by word.  It must never get a rule
                     that the host has not sent, and never an older one behind a newer one
+    hostile_burst   examples/race.s and a device that sends much faster than uo6 can tell it, and then again slowly enough, by the table of docs/FIRMWARE.md.  Bytes are lost, but each hole is told, and from the fourth
+                    frame behind a burst on nothing is missing
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
 
 tb/test_adversarial.py plays them on the RTL, with the model in lockstep; tests/test_adversarial.py and this file on the model alone:
@@ -1555,6 +1557,94 @@ class HostileLoad(Scenario):
             assert words is None or final[slot] == words, f"slot {slot}: {final[slot]} at the end, and the last load was {words}"
 
 
+# docs/FIRMWARE.md, "How fast uo6 has to be".  Bytes of an object: bits of uo6 from one byte to the next
+ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}
+
+
+class HostileBurst(Race):
+    """One device whose slot leads all the time.  lead: objects with pauses, in which the slot is found.  bursts: [(objects as fast as the device can, objects with the bytes `apart` bits of uo6 from each other)].  A clocked link gets a slower clock for that, and a UART pauses, because its
+    receiver goes by the rate in its rule.  What is owed is in docs/ISA.md, section 7, and is proven for the unit alone: formal/settle_props.sv and told_props.sv.  Here the receiver is race.s, and the reader a parser behind uo6."""
+    SLACK = 8                                  # clocks: the receiver looks at its pins every few clocks only, so its bytes do not come exactly as far apart as those on the line
+
+    def __init__(self, rules, slot, lead, bursts, apart, bit, seed=0):
+        super().__init__(rules, [(slot, dict(objects=lead, gap=(10, 12), pause=0))], seed, auto=0, bit=bit)
+        rule, far = rules[slot], apart * bit + self.SLACK
+        events, self.calm, t = list(self.events), [], self.end
+        self.found = t                         # until here the slot has to lead
+        for fast, slow in bursts:
+            if rule.mode == "clocked":         # the clock gets slower behind any byte of the last fast object, and then it stays so
+                talk = Talk(self.rng, rule, fast + slow, t)
+                byte = 2 * rule.bits * talk.unit
+                inside = self.rng.randrange(len(fast[-1]) + 1)
+                turn, slower = talk.starts[len(fast) - 1] + 2 * talk.unit + inside * byte, max(far / byte, 1.0)
+                whole = (turn if inside < len(fast[-1]) else talk.starts[len(fast)] + 2 * talk.unit) + byte        # the first byte of the slow ones
+                events += [(max(at, turn + (at - turn) * slower), p, v) for at, p, v in talk.out]
+                first, t = turn + (whole - turn) * slower, turn + (talk.end - turn) * slower
+            else:
+                talk = Talk(self.rng, rule, fast, t)
+                talks = [Talk(self.rng, rule, [o], talk.end + n * max(far, 22.0 * talk.unit)) for n, o in enumerate(slow)]      # each begins with 12 bits of rest
+                events += talk.out + [e for one in talks for e in one.out]
+                first, t = talks[0].end, talks[-1].end
+            self.calm.append((first + 20, t))  # from here on a byte of the slow ones is in the ring
+        self.events, self.end, self.slot = deque(sorted(events, key=lambda x: x[0])), t, slot
+        self.sent, self.told = bytes(b for some in (lead, *(x for burst in bursts for x in burst)) for o in some for b in o), []
+
+    def check(self, e):
+        frames = self.frames()                 # whole, each with a reason and in its place
+        HostileRace.times(self, frames)
+        begin = self.line.index(1)
+        starts, at, fixed = uart_decode(self.line[begin:], self.BIT)[1], 0, []
+        for f in frames:                       # when its SLOT began: then its contents were fixed
+            fixed.append(begin + starts[at + 3])
+            at += len(f.to_bytes())
+        win = max((i for i, f in enumerate(frames) if f.won), default=None)
+        assert win is not None and frames[win].slot == self.slot and fixed[win] < self.found, f"slot {self.slot} does not lead from the first burst to the end"
+        frames, fixed = frames[win:], fixed[win:]
+        assert not any(f.lost_lead or f.errors for f in frames), "a sound device was called bad, or lost the lead"
+        # Frames without bit 3 that follow each other have no hole, neither in them nor between them.  The others have bytes of the device as well, in the order in which it has sent them
+        at, pieces = 0, []
+        for f in frames[self.rules[self.slot].mode == "single":]:      # a UART receiver that begins in the middle of a byte can take others for good until it meets a pause: they are in the first frame
+            if f.lost or not pieces or pieces[-1][0]:
+                pieces.append([f.lost, b""])
+            pieces[-1][1] += f.payload
+        for lost, data in pieces:
+            for part in [data[i:i + 1] for i in range(len(data))] if lost else [data]:
+                found = self.sent.find(part, at)
+                assert found >= 0, f"a hole that no frame admits, or a byte that nobody has sent: {part.hex()}"
+                at = found + len(part)
+        for begins, ends in self.calm:
+            behind = [f for f, t in zip(frames, fixed) if begins < t < ends]
+            assert len(behind) > 4, f"only {len(behind)} frames behind a burst"
+            self.told.append(max((n for n, f in enumerate(behind, 1) if f.lost), default=0))
+            assert self.told[-1] <= 3, f"frame {self.told[-1]} behind a burst says that bytes were lost"
+        assert not pieces[-1][0] and self.sent.endswith(pieces[-1][1]), "the end is missing"
+
+
+def hostile_burst(rng, seed, wide):
+    """The slot of the device, and up to two others that do not fit it."""
+    pins = rng.sample(range(4), 3)
+
+    def at(*roles):
+        return tuple(roles[pins.index(p)] if p in pins[:len(roles)] else "-" for p in range(4))
+    clocked = rng.random() < .7
+    size = rng.choice((rng.randrange(1, 9), rng.randrange(1, 9), 8, 9, 10, *((11, 12, 13) if wide else ()))) if clocked else 1
+    rule = Rule(rng.uniform(8, 11), at("clock", "data", "frame"), 1, "clocked", msb=rng.random() < .5, clkinv=rng.random() < .3) if clocked else Rule(rng.uniform(16, 22), at("data"), 1)
+    others = [Rule(rng.uniform(8, 20), at("data"), 2, code="manchester", sync=0xD5, crc="crc16+ones+inv"), Rule(rng.uniform(8, 20), at("frame", "data", "clock"), 3, "clocked")]
+    slots = rng.sample(range(7), 3)
+    rules = dict(zip(slots, [rule, *others[:rng.randrange(3)]]))
+    apart, bit = ENOUGH[max(size, 8)], rng.randrange(12, 25)
+
+    def some(n):
+        """Objects with at least n bytes."""
+        out = []
+        while sum(map(len, out)) < n:
+            out.append([rng.getrandbits(8) for _ in range(size if rng.random() < .5 else rng.randrange(1, size + 1))])
+        return out
+    lead, _ = long_enough(rng, rules, slots[0], some(10))
+    bursts = [(some(rng.randrange(30, 120)), some(max(2500 // apart, 7 * size))) for _ in range(rng.randrange(1, 4) if wide else 1)]
+    return HostileBurst(rules, slots[0], lead, bursts, apart, bit, seed)
+
+
 def hostile_load(rng, seed, wide):
     slots, patient, loads, used = rng.choice((2, 2, 4, 8)), rng.random() < .5, [], set()
     before = {}
@@ -1599,7 +1689,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target, hostile_stop, hostile_load)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target, hostile_stop, hostile_load, hostile_burst)}
 
 
 def draw(kind, seed, wide=False):

@@ -310,7 +310,7 @@ def test_the_counts_of_the_tests_are_those_of_the_test_programs():
     assert number("docs/VERIFICATION.md", r"on `proto_core`, (\d+) scenarios") == scenarios
 
     # The table has the first kinds of changes.  Those that came later are switched off for it, and each is counted below by the number that stands beside the table
-    later = ("boundaries", "members", "operands", "wrong_names", "exchanged", "lanes_of", "connections_of")
+    later = ("boundaries", "members", "operands", "wrong_names", "exchanged", "lanes_of", "connections_of", "late")
     makers, operators = {k: getattr(mutation_test, k) for k in later}, mutation_test.OPERATORS
     hexadecimal_or_field = [o for o in operators if "'h(" in o[0] or r"\+:" in o[0]]
     assert len(hexadecimal_or_field) == 2
@@ -338,6 +338,7 @@ def test_the_counts_of_the_tests_are_those_of_the_test_programs():
     assert number("docs/VERIFICATION.md", r"for the other files, (\d+) changes") == count("operands") - changes - left_out
     assert number("docs/VERIFICATION.md", r"For the same three units these are (\d+) changes") == count("wrong_names", "exchanged", files=units) - in_units
     assert number("docs/VERIFICATION.md", r"for the other files as well, ([\d,]+) changes") == count("wrong_names", "exchanged") - changes - (count("wrong_names", "exchanged", files=units) - in_units)
+    assert number("docs/VERIFICATION.md", r"stands in one line, (\d+) changes in eleven files") == count("late") - changes
     assert number("docs/VERIFICATION.md", r"The other (\d+), mostly constants") == len(mutate_examples.EQUIVALENT)
 
     spec = importlib.util.spec_from_file_location("formal_run", os.path.join(ROOT, "formal", "run.py"))      # tb/ has a run.py, too

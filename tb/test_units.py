@@ -12,6 +12,7 @@ import cocotb
 
 from lockstep import Lockstep
 import asm
+import isa
 from board import out_of_turn, uart_decode
 from do_parser import Parser
 from emu_model import CRCS, FRAME, HUNT, Emu, Learner
@@ -135,6 +136,28 @@ async def test_a_program_reads_the_whole_verdict(dut):
         assert not bad, (kind, bad)
         told |= {i for i, byte in enumerate(got) if byte}
     assert told == set(range(8)), f"these bytes were always 0: {set(range(8)) - told}"
+
+
+@cocotb.test()
+async def test_the_verdict_is_read_while_it_is_made(dut):
+    """learn.s waits for the end of the measurement, and a register that is a clock late is right again by then.  Here the two threads look by turns, so in every clock one of them reads, all the time until the verdict is there."""
+    rng, last = random.Random(f"while-{SHARD}"), Counter()
+    for kind, (_, least) in KINDS.items():
+        for name in ("learn", "roles", "pairs", "unit_n", "unit_d"):
+            ls = await begin(dut, f"sput learn, 1\nnop\nl: sget x, {name}\njmp l", f"nop\nnop\nnop\nl: sget x, {name}\njmp l")
+            b = Board(kind, least * 1.5, SHARD, .3)
+            await ls.clock(ui=b.rest, run=3)
+            read = []
+            for level in b.waveform():
+                await ls.clock(ui=level)
+                read = (read + [tuple(th.x for th in ls.emu.th)])[-8:]
+                if ls.emu.learner.done and len(set(read[-4:])) == 1:
+                    break
+            assert ls.emu.learner.done
+            last[name] += read[0] != read[-1] or read[-1] != (0, 0)
+        ls.ui = rng.getrandbits(4)
+    dut._log.info(f"something else than 0 was read: {dict(last)}")
+    assert len(last) == 5 and all(last.values())
 
 
 @cocotb.test()
@@ -727,7 +750,7 @@ async def test_race_corners(dut):
 @cocotb.test()
 async def test_what_counts_as_a_command(dut):
     """Both threads give a command in the same clock, and only one of them begins the race: what the other one has on its operand, for another signal or without `RACE_ON`, must not choose the bridge or the
-    learner.  And a command that is no report says nothing about the bytes that wait for one."""
+    learner.  A thread 1 that only sends reports nothing, from the first clock on.  And a command that is no report says nothing about the bytes that wait for one."""
     rng = random.Random(f"commands-{SHARD}")
     ls = await begin(dut)
     other = ["sput rule_n, 0x88", "sput rule_n, 0xC8", "sput race, 0x80", "sput race, 0x40", "sput race, 0xC0", "nop", "sput race, 0x88", "sput race, 0x48"]
@@ -741,7 +764,7 @@ async def test_what_counts_as_a_command(dut):
             await ls.clock()
         await ls.clock(run=0)
         for i in range(2):
-            src = ["nop", f"sput race, {on}" if i == t else line, "nop"]
+            src = ["nop", f"sput race, {on}" if i == t else line, rng.choice(("nop", "sput race, RACE_BAD", "sput race, RACE_GOOD", "sput do, x"))]      # also a report in the first clock of the race
             for _ in range(12):                    # some bytes, a command that is no report, then any
                 src += ["sput do, x"] * rng.randrange(3) + [f"sput race, {rng.choice((0, 0x08, 0x20 | rng.randrange(8) << 8, 0x40, 0x80))}"]
                 src += rng.choice(([], [f"sput race, {rng.choice((1, 1, 2, 4))}"], ["nop"]))
@@ -1436,6 +1459,39 @@ async def test_two_rules_and_one_frame(dut):
                 seen["nobody can tell" if both else "the right one wins"] += 1
     dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
     assert seen["the right one wins"] > 30 and seen["nobody can tell"] >= 1
+
+
+@cocotb.test()
+async def test_what_a_new_slot_says_at_once(dut):
+    """docs/ISA.md, sections 7 and 8: behind a write of the slot, or of a word of the rule, everything that is read from it is there in the next clock, and so are the pins of a sender.  The programs of examples/ take their time, so
+    a field that is a clock late would not hurt them.  Here both threads read each register in the very next instruction; then thread 1 changes its slot while it drives its pins, in a race with a bridge."""
+    ls, rng, fresh = await begin(dut), random.Random(f"at-once-{SHARD}"), Counter()
+    names = [n for n, i in isa.SIGS.items() if i >= isa.SIGS["rule_d"]] + ["race"]
+    for _ in range(6):
+        await start_again(ls, (dictionary(rng), "halt"), 60)
+        for _ in range(4):
+            asked = [rng.sample(names, len(names)) for _ in range(2)]
+            slots = [[rng.randrange(8) for _ in names] for _ in range(2)]
+            await start_again(ls, tuple("\n".join(f"sput race, RACE_SLOT | {s} << 8\nsget x, {n}" for s, n in zip(slots[t], asked[t])) + "\nhalt" for t in range(2)), 0)
+            rules, was = ls.emu.rules, [None, None]
+            for _ in range(2 * len(names) + 4):
+                before = [ls.emu.race.lane[t].slot for t in range(2)]
+                await ls.clock()
+                for t in range(2):                 # did this read depend on the new slot?
+                    n = asked[t][min(ls.emu.th[t].pc // 2, len(names) - 1)]
+                    if n != "race" and before[t] != ls.emu.race.lane[t].slot:
+                        fresh[n] += rules.read(before[t], isa.SIGS[n]) != rules.read(ls.emu.race.lane[t].slot, isa.SIGS[n])
+            assert all(th.halted for th in ls.emu.th)
+        words = [rng.sample(("rule_line", "rule_frame", "rule_d", "rule_n"), 4) for _ in range(5)]
+        await start_again(ls, ("\n".join(f"sput {w}, {rng.getrandbits(16)}\nsget y, {rng.choice(names[:-1])}" for some in words for w in some) + "\nhalt", "halt"), 50)
+        await start_again(ls, ("sput race, RACE_ON | RACE_BRIDGE\nl: jmp l", "nop\nnop\n" + "\n".join(rng.choice((f"{rng.choice(('hi', 'lo'))} uo{rng.randrange(3)}", f"sput race, RACE_SLOT | {rng.randrange(8)} << 8")) for _ in range(56)) + "\nhalt"), 0)
+        pins = set()
+        for _ in range(64):
+            await ls.clock(ui=rng.getrandbits(8))
+            pins.add(ls.emu.uo_out & 15)
+        assert ls.emu.race.solo and len(pins) > 2
+    dut._log.info(f"{ls.compared} clocks compared, reads that depend on the new slot: {dict(fresh)}")
+    assert all(fresh[n] >= 3 for n in names[:-1]), dict(fresh)
 
 
 @cocotb.test()

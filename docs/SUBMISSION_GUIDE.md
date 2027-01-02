@@ -52,11 +52,13 @@ slot 2  DO 0x12  08aa 12bd 8820 1fd5  single       manchester 2.556 Mbit/s    8 
 ...
 slot 7  DO 0x77  0000 7700 0000 0000  empty: the learner puts its verdict here
 slot 2  crc16+ones+inv: a byte 00 or ff too many at an end of a frame is always noticed; as the proof says
+slot 2  and the seven rules that differ from it only in the inversion of the data, +ones or +inv: a frame that is good by one of them is never good by the other, but for frames of 4 bytes, if all three differ; as the proof says
 slot 4  crc8: a byte 00 or ff too many at an end of a frame is not noticed if it is 00 in front or 00 behind; as the proof says
+slot 4  and the seven rules that differ from it only in the inversion of the data, +ones or +inv: a frame that is good by one of them is never good by the other, but for frames of 2 bytes, if all three differ; as the proof says
 Then slot 5 gets another rate while thread 1 reads it 76 times: 17 x old, 2 x empty, 57 x new; half a rule never, that is proven
 ```
 
-`toolchain/rules.py` makes the bytes of a rule, `examples/rules.s` puts them into the slot, and a second program reads the four words back. The lines about a CRC are advice for whoever writes a rule: one that begins with zeros cannot see a `00` too many, and that is true of every such CRC (docs/FIRMWARE.md, "Which CRC a rule should have"). For a slot that is in use there is `rules.py --replace`: wherever the load stops, nobody sees half a rule (`whole`, and `reread` for a program that reads it word by word; docs/HOST.md, "Replace a rule"). The last line shows it: thread 0 takes the new rule from the host while thread 1 reads the slot.
+`toolchain/rules.py` makes the bytes of a rule, `examples/rules.s` puts them into the slot, and a second program reads the four words back. The lines about a CRC are advice for whoever writes a rule: one that begins with zeros cannot see a `00` too many, and that is true of every such CRC (docs/FIRMWARE.md, "Which CRC a rule should have"). Whoever does not know a CRC exactly can let several rules race, and the lines about the seven others say when that works: always, but for one length of a frame, and then no race can tell them apart (`apart`, "If nobody knows which CRC it is"). For a slot that is in use there is `rules.py --replace`: wherever the load stops, nobody sees half a rule (`whole`, and `reread` for a program that reads it word by word; docs/HOST.md, "Replace a rule"). The last line shows it: thread 0 takes the new rule from the host while thread 1 reads the slot.
 
 ### 3. The race and the data objects
 
@@ -104,6 +106,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 **What the demo does not hide**
 
 * The search costs bytes. They are counted in the lines above. Behind the first frame of a lead none are lost for lack of space, and the demo fails if one is. The second line of each device says how much room it leaves on `uo6`, and how much is proven to be enough for any signal (docs/FIRMWARE.md, "How fast `uo6` has to be"). Where it leaves less, that nothing is lost is an observation and no proof.
+* If a device is faster than that only for a while, bytes are lost, and the next three frames at most say so; behind them nothing is missing again (`settle`). The demo has no such device; `tb/adversary.py`, `hostile_burst`, has.
 * A wrong rule can lead for a while. Two UARTs differ in nothing but their stop bits. The demo lists such leads ("false lead") if they happen. One in front of the unknown UART is expensive: every slot is tried once more before the learner is asked, and with 24 seeds 309 to 607 of its 1,000 bytes went by, and 159 to 269 without such a lead. `--seed 104` shows one, `--seed 105` one of a rule whose device has gone.
 * The signals that the learner measures have no pauses inside the data other than whole bits. Pauses that are not whole bits make the measured rate up to 5 % wrong, and it takes longer or does not settle: docs/ARCHITECTURE_WHITEPAPER.md, section 5.4, 5.
 * All limits of the programs, with reasons: docs/FIRMWARE.md.
@@ -115,7 +118,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | Public repository, open source | [cop4047/jane-street-protocol-asic](https://github.com/cop4047/jane-street-protocol-asic) opened without a login on January 1, 2027 | **open**: no `LICENSE` file |
 | RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
-| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed nineteen times in a row, the last time for `cf528f2`, below |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed twenty-one times in a row, the last time for `8cfda43`, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
 | Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
 | Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
@@ -135,12 +138,12 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 |---|---|---|
 | Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone |
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
-| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | thirteen kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, rules that are replaced while a program reads them, and a dictionary full of rules that nobody has checked |
+| Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | fourteen kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, rules that are replaced while a program reads them, a device that is too fast for a while, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |
-| What do the three units promise, in short? | `python3 formal/run.py order age held receiver told leads resync enough_8 taker pace pace_16 lag lag_16 early early_17 dict whole whole_once whole_lost reread reread_four reread_slow agree` | the far ends: what a host reads on `uo6`, in the order of time and how old, where something is missing, that its serial port finds back into step, and how far apart bytes have to come so that none is lost; what thread 1 collects from the bridge, how fast it has to be and how far it may fall behind; that nobody sees half a rule, neither the race nor a program that reads it word by word; how long a lane that has lost the lead waits, when a frame may be empty, and that the frames of two leads never mix; how large the first objects of a device may be if none is to be missing behind the bridge; what a rule means to a receiver and a sender, which damage its CRC always finds and how much gets past it |
-| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 313 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
+| What do the three units promise, in short? | `python3 formal/run.py order age held receiver told leads resync enough_8 settle_8 taker pace pace_16 lag lag_16 again again_16 early early_17 dict apart apart_all whole whole_once whole_lost reread reread_four reread_slow agree` | the far ends: what a host reads on `uo6`, in the order of time and how old, where something is missing, that its serial port finds back into step, how far apart bytes have to come so that none is lost, and how soon that is so again behind a burst; what thread 1 collects from the bridge, how fast it has to be, how far it may fall behind and what it costs if it was too slow; that nobody sees half a rule, neither the race nor a program that reads it word by word; how long a lane that has lost the lead waits, when a frame may be empty, and that the frames of two leads never mix; how large the first objects of a device may be if none is to be missing behind the bridge; what a rule means to a receiver and a sender, which damage its CRC always finds and how much gets past it, and which two rules one frame cannot tell apart |
+| Would the proofs notice a mistake? | `python3 formal/run.py --faults` | 319 mistakes with a name, each has to break its proof; the proofs have to pass without them first |
 | Would the proofs notice a wrong wire? | `python3 formal/run.py --mutate core chip learner -k "port u_"` | every port of every instance, tied to 0 and to 1; six get through, all on two wires that nothing in the chip reads: the run bits at the top level, and the accumulators, which only the tests look at. |
-| Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time; hours. `-k left-out` and the like select a kind |
+| Would the tests? | `cd tb && make mutate-rtl` | one operator, one condition, one name, one lane or one wire at a time, or a wire that is a clock late; hours. `-k left-out`, `-k late` and the like select a kind |
 | Does it fit? | `scripts/fetch_cells.sh`, then `python3 scripts/area_report.py` | cells before placement |
 
 What none of these can show is in docs/ARCHITECTURE_WHITEPAPER.md, section 7, and docs/VERIFICATION.md, "What is not covered". Above all: **no silicon, no real device on the pins**, and that the race finds the right rule is measured, not proven.
@@ -164,7 +167,7 @@ Until the race begins, and again when it has ended, `uo6` is low: it is an outpu
 
 The first two are done and have to pass again after every change in `src/`:
 
-1. **GDS.** README.md, "Layout", names nineteen runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `cf528f2`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
+1. **GDS.** README.md, "Layout", names twenty-one runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `8cfda43`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
 2. **Precheck.** The same runs, 6 to 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
 3. **`docs/info.md`.** The data sheet is there. `.github/workflows/docs.yaml` checks it and `info.yaml` after each push to `main`, as in the template. Look at that run, too, before sending the form.

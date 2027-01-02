@@ -586,9 +586,10 @@ def test_a_ring_that_is_smaller_is_noticed(monkeypatch):
 
 
 def test_the_same_numbers_everywhere():
-    """In the proof, here, and in the table that a user reads."""
-    with open(os.path.join(ROOT, "formal", "run.py"), encoding="utf-8") as f:
-        assert f"ENOUGH = {ENOUGH}" in f.read()
+    """In the proof, here, in the attack, and in the table that a user reads."""
+    for path in ("formal/run.py", "tb/adversary.py"):
+        with open(os.path.join(ROOT, *path.split("/")), encoding="utf-8") as f:
+            assert f"ENOUGH = {ENOUGH}" in f.read(), path
     with open(os.path.join(ROOT, "docs", "FIRMWARE.md"), encoding="utf-8") as f:
         text = f.read()
     assert "| up to " + " | ".join(map(str, ENOUGH)) + " |\n" in text and "| " + " | ".join(map(str, ENOUGH.values())) + " |\n" in text

@@ -92,7 +92,10 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | Bits of `uo6` from one byte to the next | 26 | 29 | 34 | 41 | 57 | 103 |
 
 A UART makes an object of every byte, and each takes at least 10 of its bits. So `uo6` needs 2.6 times its rate, and a little more: the distance is the one between two `sput do` of the receiver, which follow the edges of the signal and move with them by a clock or two. With 3 Mbaud on `uo6` that is enough for a UART of 1.1 Mbaud without pauses. It is proven for any signal that keeps the distance (`enough_8` to `enough_13`, docs/ARCHITECTURE_WHITEPAPER.md, section 4.3), and signals that are 1 to 3 bits closer do lose a byte.
-Objects of 14 bytes have no such number: they fit, but one that waits beside them can be too much. A signal that is faster only for a while, or that has pauses between its objects, can do with less.
+Objects of 14 bytes have no such number: they fit, but one that waits beside them can be too much. A signal that has pauses between its objects can do with less.
+
+**If the signal is faster only for a while,** bytes are lost, and the frames say so. From the first byte on behind which the distances of the table hold again, for objects no larger than in its column, only the next three frames of the lead can have flag 3, and behind the third nothing is lost any more, although the ring was full and need not run empty (proven: `settle_8` to `settle_13`).
+The first of them can have been fixed with a full ring, the second one tells of what came while the first was sent, and the third one of the rest of an object that was broken then. `test_three_frames_behind_a_burst` has signals that need all three, on the RTL.
 
 **What the search costs behind a bridge.** Until the rules of thread 0 lead, every good object waits in the 16 words of the bridge. So the first objects of a device arrive whole only if all of those that win fit, without their CRC, and the CRC of the last one:
 
@@ -116,6 +119,9 @@ receives by the right slot: what went by while it tried other slots is lost in a
 | CRC-16 | 32,767 | 65,534 |
 
 **Without `+ones` a single zero too many in front is not noticed, nor is any number of them, and without `+inv` the same is true behind the frame.** A byte `00` can then be added or lost there, and the CRC fits. That is a property of every such CRC and not of this chip (proven for the numbers that a receiver gets from the dictionary: `dict`). `python3 scripts/demo_cli.py rules` tries it for its rules.
+
+**If nobody knows which CRC it is,** several rules with the same polynomial can race. They differ in the inversion of the data (`datainv`), in `+ones` or in `+inv`. Whether a frame can be good by two of them does not depend on its data, only on its length. For frames of whole bytes, up to 16 with the CRC, rules that differ in one of the three or in two never take the same frame for good.
+Rules that differ in all three do for one length, and there always: 9 bytes with a CRC-5, 2 with a CRC-8, 4 with a CRC-16, with their CRC; with a CRC-15 there is none. If all frames of a device have that length, no number of them tells the two rules apart, and lane 0 wins a race between them. So look at a device whose frames differ in length (proven: `apart`; the demo tries this for its rules, too).
 
 Both threads of `usb_ls.s` only build and check packets. Which packet follows which, addresses, retries and the 1 ms frames are the business of the host, and so is the turnaround time: a USB device has to answer
 within a few bit times, for which the packet has to be in the FIFO in time, or the program has to be extended. Ethernet and USB also need their analogue parts outside the chip: a line driver,

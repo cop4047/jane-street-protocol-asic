@@ -231,6 +231,36 @@ async def test_shortest_chip_select_times(dut):
         assert (await h.command(STATUS, 1, [0]))[1] == [0xC0], i
 
 
+@cocotb.test(skip=GATES)
+async def test_miso_moves_two_to_three_clocks_after_sck(dut):
+    """docs/HOST.md, "Speed".  A chip that is a clock slower passes everything else here: at clk / 6 there is a clock to spare, and the phases of these tests leave it unused."""
+    h = await boot(dut)
+    step, took = CLK_PS // 8, []
+    for i in range(40):
+        await h.select()
+        await Timer(1 + i * CLK_PS // 40, unit="ps")
+        await h.bits(ID << 4)
+        for byte in (0x50, 0x45, 0x04, 0x63):
+            for bit in range(7, -1, -1):
+                await Timer(h.half, unit="ps")
+                level = int(dut.uo_out.value) >> 7
+                assert level == byte >> bit & 1
+                h._pin(SCK, 1)
+                left = h.half
+                while left > step and bit:             # behind the last bit of a byte the next answer is loaded
+                    await Timer(step, unit="ps")
+                    left -= step
+                    if int(dut.uo_out.value) >> 7 != level:
+                        took.append((h.half - left) / CLK_PS)
+                        break
+                await Timer(left, unit="ps")
+                h._pin(SCK, 0)
+        await h.deselect()
+    dut._log.info(f"MISO moves {min(took):.2f} to {max(took):.2f} clocks after SCK, {len(took)} times")
+    assert len(took) == 40 * sum((b >> n ^ b >> n - 1) & 1 for b in (0x50, 0x45, 0x04, 0x63) for n in range(1, 8))
+    assert 2 <= min(took) < 2.3 and 2.8 < max(took) <= 3 + step / CLK_PS
+
+
 @cocotb.test()
 async def test_aborted_transactions(dut):
     h = await boot(dut)

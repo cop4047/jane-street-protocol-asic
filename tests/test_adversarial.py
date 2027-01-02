@@ -636,6 +636,63 @@ def load_fails(job):
         return why(s), s.seen
 
 
+# ------------------------------------------------------------------ a device that is too fast for uo6 for a while
+def report(change):
+    """change(lane, its bit 3 before, its `cut` before, the report) behind every report of a lane"""
+    def broken(m):
+        step = emu_model.Race._report
+
+        def more(self, n, c, *a):
+            lost, cut = n.lost, n.cut
+            step(self, n, c, *a)
+            change(n, lost, cut, c)
+        m.setattr(emu_model.Race, "_report", more)
+    return broken
+
+
+def refused(n, lost, cut, c):
+    if n.cut:
+        n.lost = lost
+
+
+def pushed_out(n, lost, cut, c):
+    if not n.cut:
+        n.lost = lost
+
+
+def never_whole(n, lost, cut, c):
+    if cut and c & emu_model.Race.GOOD:
+        n.cut = 1
+
+
+BROKEN_BURST = {
+    "a byte that finds no room is not told": report(refused),
+    "a byte that is pushed out is not told": report(pushed_out),
+    "a ring that has refused a byte refuses the next object": report(never_whole),
+    "behind the burst the bytes come twice as fast as the table allows": lambda m: m.setattr(adv, "ENOUGH", {most: apart // 2 for most, apart in adv.ENOUGH.items()}),
+}
+BURST_SEEDS = (3, 5, 14, 18)
+
+
+def burst_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_BURST[name](m)
+        s = adv.draw("hostile_burst", seed)
+        return why(s), s.told
+
+
+def test_a_burst_is_told_and_then_over():
+    """The controls of `hostile_burst`.  And without bytes that are lost behind the burst, too, it would be none."""
+    jobs = [(name, seed) for name in ("", *BROKEN_BURST) for seed in BURST_SEEDS]
+    results = dict(zip(jobs, parallel(burst_fails, jobs)))
+    assert not [reason for (name, _), (reason, _) in results.items() if not name and reason], "it has to pass as it is, or a failure means nothing"
+    assert max(n for (name, _), (_, told) in results.items() if not name for n in told) >= 2, "no burst was hard enough"
+    missed = [name for name in BROKEN_BURST if not any(results[name, s][0].startswith("AssertionError") for s in BURST_SEEDS)]
+    assert not missed, "not noticed"
+
+
 def chatty(race):
     """A leader that sends a frame for a bad report, too, although it has nothing to say."""
     for t, n in enumerate(race.lane):

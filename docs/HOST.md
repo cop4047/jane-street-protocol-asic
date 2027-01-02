@@ -149,4 +149,4 @@ Everything that runs, and what it cannot find: docs/VERIFICATION.md. In short:
   the model in every clock.
   `make gates` runs it on the synthesised netlist with IHP's cell models. There the program store is tested in eight parts, because the netlist is slow.
   `make timing LAYOUT=dir` runs it on the netlist of a finished layout, with the delays of its wires and cells in three corners; `dir` is the directory `final` of a LibreLane run, and Icarus has to be that of the OSS CAD Suite.
-* `test_random.py`: random boards, and random SPI traffic on the pins (docs/VERIFICATION.md).
+* `test_random.py`: random boards, and random SPI traffic on the pins (docs/VERIFICATION.md). `make gates` and `make timing` have four runs of that traffic, too.

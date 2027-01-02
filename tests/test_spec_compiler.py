@@ -763,6 +763,60 @@ def test_manchester_multiframe_msb_eof_and_spi_crc_cycle_budgets():
         assert c.validation.flags["shared_flags"] & 1
 
 
+def test_fractional_uart_manchester_idle_high_and_pwm_single_shot_rx():
+    """Verify exact fractional UART thalf/phase budget, idle-high Manchester framing,
+    and single-shot n=1 RX sampling for fractional pulse-width clocks."""
+    # Fractional UART: 8.75 clk/bit 8E1 satisfies t_tx_min - t_rx_stop >= 4 and validates cleanly
+    c_875 = sc.compile_spec(
+        {
+            "name": "uart_8e1_frac8p75",
+            "protocol": "uart",
+            "timing": {"symbol_clocks": "8.75"},
+            "framing": {"bits_per_word": 8, "parity": "even"},
+            "validation": {"payload": [0xFF, 0x00, 0x55, 0xAA]},
+        },
+        validate=True,
+    )
+    assert (c_875.tx_pll.n, c_875.tx_pll.d) == (4, 35)
+    assert c_875.validation.passed, c_875.validation.errors
+
+    # Idle-high Manchester (LSB & MSB, multi-frame + CRC): TX genuinely idles HIGH and uses 0x2A default SFD
+    for order in ("lsb", "msb"):
+        c_m1 = sc.compile_spec(
+            {
+                "name": f"manch_idle1_{order}",
+                "protocol": "manchester",
+                "timing": {"bit_rate_hz": 2_000_000},
+                "framing": {"idle_level": 1, "bit_order": order, "words_per_frame": 2, "crc": "crc8"},
+                "validation": {"payload_hex": "a53c815a"},
+            },
+            validate=True,
+        )
+        assert c_m1.spec.framing["sync_header"] == 0x2A
+        assert c_m1.validation.passed, (order, c_m1.validation.errors)
+        emu = emu_model.Emu()
+        emu.load(0, c_m1.program.words[0])
+        emu.start(0)
+        for _ in range(10):
+            emu.step()
+        assert (emu.uo_out & 1) == 1
+
+    # Pulse-width RX uses single-shot tstart every bit -> n=1 exact nearest clock (48 MHz WS2812B: 28.8 -> 29 clks)
+    c_pw48 = sc.compile_spec(
+        {
+            "name": "ws2812b_48m_rx_singleshot",
+            "protocol": "pulse_width",
+            "clock_hz": 48_000_000,
+            "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "tolerance_ns": 150, "reset_us": 20},
+            "validation": {"payload_hex": "a53c"},
+        },
+        validate=True,
+    )
+    assert (c_pw48.rx_pll.n, c_pw48.rx_pll.d) == (1, 29)
+    assert c_pw48.pulse_width_plan.realized_ns["rx_sample_ns"] == pytest.approx(29 * 1e9 / 48_000_000)
+    assert c_pw48.validation.passed, c_pw48.validation.errors
+
+
 # ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
 def test_simple_yaml_fallback_parser():
     yaml_text = """
@@ -779,9 +833,11 @@ framing:
 dictionary:
   slot: 0
   pin_roles: [data]
+validation: {}
 """
     parsed = sc._parse_simple_yaml(yaml_text)
     assert parsed["description"] == "UART #1 fallback test"
+    assert parsed["validation"] == {}
     compiled = sc.compile_spec(parsed, validate=True)
     assert compiled.validation.passed, compiled.validation.errors
 
@@ -809,6 +865,10 @@ dictionary:
             {"protocol": "uart", "timing": {"bit_rate_hz": 6_000_000}, "framing": {"bits_per_word": 7, "parity": "even", "idle_level": 0}},
             "must be >= 12 clocks",
         ),
+        (
+            {"protocol": "uart", "timing": {"symbol_clocks": "8.25"}, "framing": {"bits_per_word": 8, "parity": "even"}},
+            "violates 8-clock TX/RX framing budget",
+        ),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 115201, "tolerance_ppm": 0.001}}, "exceeds tolerance_ppm"),
         ({"protocol": "uart", "clock_hz": "fast", "timing": {"bit_rate_hz": 115200}}, "must be an integer"),
         ({"protocol": "uart", "clock_hz": True, "timing": {"bit_rate_hz": 115200}}, "must be an integer"),
@@ -816,6 +876,14 @@ dictionary:
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"preamble_bits": 0}}, "preamble_bits"),
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"eof_idle_symbols": 1}}, "eof_idle_symbols"),
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"sync_header": 0}}, "cannot be 0x00"),
+        (
+            {"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"idle_level": 1, "sync_header": 0xFF}},
+            "cannot be 0xff",
+        ),
+        (
+            {"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"idle_level": 1, "sync_header": 0xD5}},
+            "collides with idle/preamble",
+        ),
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"sync_header": 0x55}}, "collides with idle/preamble"),
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"sync_header": 0xAA}}, "collides with idle/preamble"),
         (

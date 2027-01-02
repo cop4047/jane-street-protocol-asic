@@ -159,7 +159,7 @@ def prove(name, src, base):
 
 
 # ------------------------------------------------------------------ do the proofs notice a change?  The changes are those of tb/mutation_test.py.
-JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["verdict"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["event", "alu", "timer", "handshake"],
+JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner", "verdict"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["event", "alu", "timer", "handshake"],
           "do_stream.sv": ["stream"], "proto_race.sv": ["race"], "rule_dict.sv": ["dict"], "crc_hunter.sv": ["hunter"], "proto_imem.sv": ["imem"], "thread_bridge.sv": ["bridge", "bridge_counts"],
           "proto_core.sv": ["core"], CHIP + ".v": ["chip"]}
 
@@ -543,6 +543,13 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "the learner looks at all pins": ("verdict", "proto_learner.sv", "mask  <= (arm_mask == 4'd0) ? 4'd15 : arm_mask;", "mask  <= 4'd15;"),
     "the highest of several busy pins is taken": ("verdict", "proto_learner.sv", "busy[0] ? 2'd0 : busy[1] ? 2'd1 : busy[2] ? 2'd2 : 2'd3;", "busy[3] ? 2'd3 : busy[2] ? 2'd2 : busy[1] ? 2'd1 : 2'd0;"),
     "a busier pin takes over although this one has 96 edges": ("verdict", "proto_learner.sv", "!(ep[7] || (ep[6] && ep[5]));", "!ep[7];"),
+    # the first version of `verdict` took it from the learner whether a run is a whole one, and passed with four of the next six
+    "the shortest run may be half a run": ("verdict", "proto_learner.sv", "TMIN: if (pe) begin\n                        synced <= 1'b1;\n                        if (synced) begin", "TMIN: begin\n                        synced <= 1'b1;\n                        if (pe && synced) begin"),
+    "what stands in front of the first edge can be the shortest run": ("verdict", "proto_learner.sv", "if (synced) begin\n                            if (rc < tm) tm <= rc;", "if (rc < tm) tm <= rc;\n                        if (synced) begin"),
+    "the measurement begins in the middle of a run": ("verdict", "proto_learner.sv", "state  <= MEAS;\n                            synced <= 1'b0;", "state  <= MEAS;"),
+    "the measurement never begins": ("verdict", "proto_learner.sv", "if (pe) synced <= 1'b1;", ""),
+    "a run that ends with the measurement is in the sums only": ("verdict", "proto_learner.sv", "syncbad <= 1'b1;\n                        sc      <= 3'd0;\n                        susp    <= 1'b0;\n                    end\n                end\n            end", "syncbad <= 1'b1;\n                        sc      <= 3'd0;\n                        susp    <= 1'b0;\n                    end\n                end\n            end else if (state == MEAS && synced && (stop || full) && pe && !gap && rc != 16'hFFFF && !clocks[16] && !units[8]) {fn, fd} <= {units[7:0], clocks[15:0]};"),
+    "the sums begin with half a run": ("verdict", "proto_learner.sv", "syncbad <= 1'b1;\n                        sc      <= 3'd0;\n                        susp    <= 1'b0;\n                    end\n                end\n            end", "syncbad <= 1'b1;\n                        sc      <= 3'd0;\n                        susp    <= 1'b0;\n                    end\n                end\n            end else if (state == MEAS && !synced && pe && !gap && rc != 16'hFFFF && !clocks[16] && !units[8]) {fn, fd} <= {units[7:0], clocks[15:0]};"),
 }
 
 

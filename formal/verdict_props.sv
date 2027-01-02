@@ -56,20 +56,51 @@ module verdict_props (
     logic                 burst, first_long, sync_seen, other;       // behind a pause, and not yet decided; its first run was no single symbol; a SYNC; something else
     logic [2:0]           singles;                                   // runs of one symbol in this burst so far
 
+    // Runs of the busiest pin, by its edges alone.  None of the numbers that the learner keeps for this is taken for granted.
+    logic        running;                                            // it has had an edge since this part of the measurement began, so the next one ends a whole run
+    logic [15:0] run_length, shortest;                                   // clocks since that edge, as far as 16 bits go; the shortest run
+    logic [7:0]  all_units;                                          // of all runs that were measured, but the pauses
+    logic [15:0] all_clocks;
+
     logic [3:0] has16, has128;
     always_comb for (int j = 0; j < 4; j++) begin
         has16[j]  = edges[j] >= 8'd16;
         has128[j] = edges[j] >= 8'd128;
     end
     wire        ends    = changed[prim];                             // a run of the busiest pin
-    wire        shorter = ends && synced && 18'(rc) * 4 < 18'(tm) * 3;                              // "shorter than 3/4 of the shortest one so far"
+    wire        shorter = ends && running && 18'(run_length) * 4 < 18'(shortest) * 3;                              // "shorter than 3/4 of the shortest one so far"
     wire        anew    = !stop && state == MEAS && shorter;
     wire        other_pin = !stop && state == MEAS && !shorter && has128 != '0 && edges[prim] < 8'd96;
     wire        found   = !stop && state == FIND && has16 != '0;
-    wire        counts  = !stop && (state == FIND || (state == MEAS && synced && !shorter && has128 == '0));
+    wire        counts  = !stop && (state == FIND || (state == MEAS && running && !shorter && has128 == '0));
     wire [3:0]  ticked  = u + 4'(tick && u != 4'd10);                // learner_props.sv, a_units: of this run
     wire [3:0]  long    = (ticked == '0) ? 4'd1 : ticked;
     wire        was     = !next[prim];
+    wire        taken   = state == MEAS && counts && ends && long != 4'd10 && run_length != 16'hFFFF && 17'(all_clocks) + 17'(run_length) < 17'd65536 && 9'(all_units) + 9'(long) < 9'd256;      // "up to 2^16 clocks or 255 symbols in all"
+    // "16 more of about that length for their average (it looks at up to 64 for that)"
+    wire        alike  = 18'(run_length) * 2 <= 18'(shortest) * 3 + 18'(shortest < 16'd4 ? 2 : 0);
+    wire        room   = 17'(unit_d) + 17'(run_length) < 17'd65536;
+    wire [7:0]  n_next = unit_n + 8'(alike && room);
+    wire [15:0] d_next = unit_d + ((alike && room) ? run_length : 16'd0);
+    wire        enough = n_next == 8'd16 || (alike && !room) || cnt == 6'd63;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) {running, run_length, shortest, all_units, all_clocks} <= '0;
+        else begin
+            run_length <= arm ? 16'd0 : ends ? 16'd1 : run_length + 16'(run_length != 16'hFFFF);
+            if (arm || found || other_pin)                             running <= 1'b0;
+            else if (state == AVG && ends && !shorter && enough)       running <= 1'b0;             // the measurement begins with an edge of its own
+            else if (state inside {TMIN, AVG, MEAS} && ends)           running <= 1'b1;
+            if (found || other_pin)                                    shortest <= 16'hFFFF;
+            else if (shorter && state inside {AVG, MEAS})              shortest <= run_length;
+            else if (state == TMIN && ends && running && run_length < shortest) shortest <= run_length;
+            if (arm || anew || other_pin)                              {all_units, all_clocks} <= '0;
+            else if (taken)                                            {all_units, all_clocks} <= {all_units + 8'(long), all_clocks + run_length};
+        end
+    wire        measures = state inside {TMIN, AVG, MEAS};
+    `IF_THEN(v_running, state == FIND || measures, synced == running)
+    `IF_THEN(v_length, measures && running, rc == run_length)
+    `IF_THEN(v_shortest, measures, tm == shortest)
+    `ALWAYS(v_sums, {fn, fd} == {all_units, all_clocks})
     always_ff @(posedge clk or negedge rst_n)
         if (!rst_n) begin
             {level, changed, looked, edges, low, equal} <= '0;
@@ -119,29 +150,22 @@ module verdict_props (
     `ALWAYS(v_equal, q == equal)
     `ALWAYS(v_runs, {w0, w1, hm, hg} == {uneven0, uneven1, longer, pauses})
     `ALWAYS(v_burst, sync == sync_seen && syncbad == other && susp == first_long && sc == (burst ? 3'd7 - singles : 3'd0) && singles <= 3'd6 && (burst || singles == '0) && (!first_long || (burst && singles == '0)))
-    `IF_THEN(v_empty, state inside {TMIN, AVG} || (state == MEAS && !synced), {edges, low, equal, uneven0, uneven1, longer, pauses, burst, first_long, sync_seen, other} == '0)
-    `IF_THEN(v_fresh, state == FIND, {uneven0, uneven1, longer, pauses, burst, first_long, sync_seen, other} == '0)
+    `IF_THEN(v_empty, state inside {TMIN, AVG} || (state == MEAS && !running), {all_units, all_clocks, edges, low, equal, uneven0, uneven1, longer, pauses, burst, first_long, sync_seen, other} == '0)
+    `IF_THEN(v_fresh, state == FIND, {all_units, all_clocks, uneven0, uneven1, longer, pauses, burst, first_long, sync_seen, other} == '0)
 
     // ------------------------------------------------------------------ 2. the way
-    `IF_NEXT(v_arm, arm, state == FIND && !done && prim == 2'd0 && !synced && {unit_n, unit_d, edges} == '0)
+    `IF_NEXT(v_arm, arm, state == FIND && !done && prim == 2'd0 && {unit_n, unit_d, edges} == '0)
     `IF_NEXT(v_find, !arm && state == FIND && !stop, state == ($past(found) ? TMIN : FIND))
-    `IF_NEXT(v_begin, !arm && (found || other_pin), state == TMIN && prim == lowest($past(found ? has16 : has128)) && !synced && tm == 16'hFFFF && cnt == '0)
+    `IF_NEXT(v_begin, !arm && (found || other_pin), state == TMIN && prim == lowest($past(found ? has16 : has128)) && cnt == '0)
     `IF_NEXT(v_prim, !arm && !found && !other_pin, prim == $past(prim))
-    `IF_NEXT(v_synced, !arm && !stop && state inside {TMIN, AVG} && ends, synced || state == MEAS)
     wire goes_on = !arm && !stop;
-    wire run16   = ends && synced && cnt == 6'd15;                   // "16 runs for the shortest one"
-    `IF_NEXT(v_sixteen, goes_on && state == TMIN, state == ($past(run16) ? AVG : TMIN) && cnt == ($past(run16) ? 6'd0 : $past(cnt) + 6'($past(ends && synced))) && (!$past(run16) || {unit_n, unit_d} == '0))
-    // "16 more of about that length for their average (it looks at up to 64 for that)"
-    wire        alike  = 18'(rc) * 2 <= 18'(tm) * 3 + 18'(tm < 16'd4 ? 2 : 0);
-    wire        room   = 17'(unit_d) + 17'(rc) < 17'd65536;
-    wire [7:0]  n_next = unit_n + 8'(alike && room);
-    wire [15:0] d_next = unit_d + ((alike && room) ? rc : 16'd0);
-    wire        enough = n_next == 8'd16 || (alike && !room) || cnt == 6'd63;
-    `IF_NEXT(v_again, goes_on && state inside {AVG, MEAS} && shorter, state == AVG && tm == $past(rc) && {unit_n, unit_d, cnt} == '0)
-    `IF_NEXT(v_average, goes_on && state == AVG && ends && !shorter, state == ($past(enough) ? MEAS : AVG) && cnt == ($past(enough) ? 6'd0 : $past(cnt) + 6'd1) && tm == $past(tm)
-                                                                     && {unit_n, unit_d} == (($past(enough) && $past(n_next) == '0) ? {8'd1, $past(tm)} : $past({n_next, d_next})))
-    `IF_NEXT(v_waits, goes_on && state == AVG && !ends, state == AVG && {unit_n, unit_d, cnt, tm} == $past({unit_n, unit_d, cnt, tm}))
-    `IF_NEXT(v_measured, goes_on && state == MEAS && !shorter && !other_pin, state == ($past(has128 != '0) ? EVAL : MEAS) && {unit_n, unit_d, tm} == $past({unit_n, unit_d, tm}))
+    wire run16   = ends && running && cnt == 6'd15;                   // "16 runs for the shortest one"
+    `IF_NEXT(v_sixteen, goes_on && state == TMIN, state == ($past(run16) ? AVG : TMIN) && cnt == ($past(run16) ? 6'd0 : $past(cnt) + 6'($past(ends && running))) && (!$past(run16) || {unit_n, unit_d} == '0))
+    `IF_NEXT(v_again, goes_on && state inside {AVG, MEAS} && shorter, state == AVG && {unit_n, unit_d, cnt} == '0)
+    `IF_NEXT(v_average, goes_on && state == AVG && ends && !shorter, state == ($past(enough) ? MEAS : AVG) && cnt == ($past(enough) ? 6'd0 : $past(cnt) + 6'd1)
+                                                                     && {unit_n, unit_d} == (($past(enough) && $past(n_next) == '0) ? {8'd1, $past(shortest)} : $past({n_next, d_next})))
+    `IF_NEXT(v_waits, goes_on && state == AVG && !ends, state == AVG && {unit_n, unit_d, cnt} == $past({unit_n, unit_d, cnt}))
+    `IF_NEXT(v_measured, goes_on && state == MEAS && !shorter && !other_pin, state == ($past(has128 != '0) ? EVAL : MEAS) && {unit_n, unit_d} == $past({unit_n, unit_d}))
     `IF_NEXT(v_judging, !arm && state == EVAL, ($past(k) == 4'd10) ? (state == IDLE && done && k == '0) : (state == EVAL && k == $past(k) + 4'd1))
     `IF_NEXT(v_rests, !arm && state == IDLE, state == IDLE && {done, result, roles, pairs, unit_n, unit_d} == $past({done, result, roles, pairs, unit_n, unit_d}))
 
@@ -199,7 +223,7 @@ module verdict_props (
             roles_are[2*j +: 2] = (2'(j) == prim) ? ((step == 4'd11) ? (mode_is == CLOCKED ? CLOCK : DATA) : 2'd0) : (pins_done[j] && edges[j] != '0) ? (frame[j] ? FRAME : DATA) : 2'd0;
     end
     wire [1:0] code_is = (mode_is == CLOCKED) ? 2'd0 : (twos * 8 >= all && 12'(longer) * 16 <= all) ? MANCH : (sync_seen && !other) ? USB : 2'd0;
-    wire       credible_is = all >= 16 && ones * 8 >= all && fn != '0 && (avg_n >= 8'd4 || avg_d >= 16'h8000);
+    wire       credible_is = all >= 16 && ones * 8 >= all && all_units != '0 && (avg_n >= 8'd4 || avg_d >= 16'h8000);
 
     wire answers = state == EVAL || (state == IDLE && done && judged);
     `IF_THEN(v_pairs, answers, pdiff == (differ & pairs_done) && psame == (same & pairs_done))
@@ -207,7 +231,7 @@ module verdict_props (
     `IF_THEN(v_roles, answers, roles == roles_are)
     `IF_THEN(v_code, answers, code == ((state == IDLE) ? code_is : 2'd0))
     `IF_THEN(v_credible, answers, credible == (state == IDLE && credible_is))
-    `IF_THEN(v_symbol, state == IDLE && done && judged, {unit_n, unit_d} == ((mode_is != CLOCKED && fn != '0) ? {fn, fd} : {avg_n, avg_d}))
+    `IF_THEN(v_symbol, state == IDLE && done && judged, {unit_n, unit_d} == ((mode_is != CLOCKED && all_units != '0) ? {all_units, all_clocks} : {avg_n, avg_d}))
     `IF_THEN(v_nothing, !answers, {mode, partner, code, credible, roles, pdiff, psame} == '0)
     // and this is what a program reads
     `ALWAYS(v_read, result == {done, state != IDLE, 5'd0, credible, partner, prim, code, mode} && pairs == {2'd0, psame, 2'd0, pdiff})

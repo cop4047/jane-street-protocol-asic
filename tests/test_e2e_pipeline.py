@@ -1136,14 +1136,14 @@ SECRET = {0: ("crc16+ones+inv", False), 1: ("crc8", True)}       # by the thread
 
 
 def race_with_the_hunter(t):
-    """examples/race.s, only its part for Manchester, for there is no room for more: thread t tells the CRC hunter where the frames begin and end, and the host what is left of the 16 hypotheses behind each."""
+    """examples/race.s, only its part for Manchester, for there is no room for more: thread t tells the CRC hunter where the frames begin and end, and the host behind each what is left of the 16 hypotheses, and what the hunter itself makes of that."""
     with open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8") as f:
         text = f.read()
     text = text[:text.index("        ; ---- UART")]
     on = f"HUNT_ON | {t} * HUNT_T1"
     for old, new in (("        bbc cfg, 13, frame              ; without the time base: clocked\n", ""), ("        bbc cfg, 12, start\n", f"        sput hunt, HUNT_ARM | {on}\n"),
                      ("        sget crcl, r_init\n", f"        sput hunt, HUNT_START | {on}\n        sget crcl, r_init\n"), ("end:    sget y, r_left\n", f"end:    sput hunt, HUNT_END | {on}\n        sget y, r_left\n"),
-                     ("        sput race, RACE_PROOF\n", "        sput race, RACE_PROOF\n        sget x, crcs\n        push x\n        push x.h\n")):
+                     ("        sput race, RACE_PROOF\n", "        sput race, RACE_PROOF\n        sget x, crcs\n        push x\n        push x.h\n        sget x, hunt\n        push x\n        push x.h\n")):
         assert text.count(old) == 1, old
         text = text.replace(old, new)
     return asm.assemble(text.replace(".thread both", f".thread {t}")).words[t]
@@ -1151,7 +1151,7 @@ def race_with_the_hunter(t):
 
 def a_secret_crc(program, t):
     """A device with a CRC, and a host that knows all of its rule but this.  A first race without a CRC in the rule, then the host writes the one that the chip has found, and examples/race.s races again.
-    (the messages of both races, what the chip has said about the CRC, the one that the host has written or None, the words of the slot then, the bytes on uo6 from both races)"""
+    (the messages of both races, what the chip has said about the CRC, as crcs and hunt behind each frame, the one that the host has written or None, the words of the slot then, the bytes on uo6 from both races)"""
     crc, msb = SECRET[t]
     rule = Rule(9.3, ("-", "data"), 0x60 | t, code="manchester", sync=0xBD, crc=crc, msb=msb)
     rng, chip, parts = random.Random(40 + t), Rtl(program), []
@@ -1177,8 +1177,9 @@ def a_secret_crc(program, t):
     for i in range(2):
         chip.e.start(i)
     sent = [one_race()]
-    said = [lo | hi << 8 for lo, hi in zip(chip.from_chip[t][::2], chip.from_chip[t][1::2], strict=True)]
-    left = [h for h in range(16) if said and said[-1] >> h & 1]
+    read = [lo | hi << 8 for lo, hi in zip(chip.from_chip[t][::2], chip.from_chip[t][1::2], strict=True)]
+    said = list(zip(read[::2], read[1::2], strict=True))
+    left = [h for h in range(16) if said and said[-1][0] >> h & 1]
     found = NAMES[left[0] >> 2] + "+ones" * (left[0] >> 1 & 1) + "+inv" * (left[0] & 1) if len(left) == 1 else None
     words = None
     if found:
@@ -1196,7 +1197,11 @@ def what_is_found(t, sent, said, found, words, parts):
     if len(said) < 8:
         return "no answer"
     if found != crc:
-        return "another CRC" if found else "every CRC is ruled out" if not said[-1] else "no CRC is ruled out" if said[-1] == 0xFFFF else "more than one CRC is left"
+        return "another CRC" if found else "every CRC is ruled out" if not said[-1][0] else "no CRC is ruled out" if said[-1][0] == 0xFFFF else "more than one CRC is left"
+    for n, (crcs, hunt) in enumerate(said, 1):            # docs/ISA.md, section 6: 3:0 the best one, which has the highest number, 4 there is one, 5 it is the only one, 11:8 frames judged, up to 15
+        alive = [h for h in range(16) if crcs >> h & 1]
+        if hunt != (max(alive) | 1 << 4 if alive else 0) | (len(alive) == 1) << 5 | min(n, 15) << 8:
+            return "the hunter says something else than its hypotheses"
     with_it = [o + words_on_the_wire(in_order(o, rule), rule)[len(o):] for o in sent[0]]
     # docs/ISA.md, section 7, "Race": 8 points win.  A good report is worth 1, or 4 if the CRC fits.  The first frame has what the ring has kept of all objects until then, and bit 3 if that is not all; behind it each object has a frame of its own
     for name, want, data, until in zip(("the first race", "the second race"), (with_it, sent[1]), parts, (8, 2), strict=True):
@@ -1237,6 +1242,8 @@ HUNTED = {
     "the hunter always takes the bits of thread 0": (1, ("proto_core.sv", "{hunt_on, hunt_t} <= hunt_d[4:3];", "{hunt_on, hunt_t} <= {hunt_d[4], 1'b0};"), "no CRC is ruled out"),
     "a CRC-16 that is sent inverted leaves something else": (0, ("crc_hunter.sv", "{16'hF0B8, 16'h300B,", "{16'hF0B9, 16'h300B,"), "every CRC is ruled out"),
     "the bits in front of a frame count": (1, ("crc_hunter.sv", "end else if (arm || start) begin\n                zeros", "end else if (arm) begin\n                zeros"), "every CRC is ruled out"),
+    "the hunter does not say that one CRC is left": (0, ("proto_core.sv", "2'd0, only, |crcs, best}", "2'd0, 1'b0, |crcs, best}"), "the hunter says something else than its hypotheses"),
+    "the hunter counts no frames": (1, ("crc_hunter.sv", "frames <= frames + 4'(frames != 4'd15);", "frames <= frames;"), "the hunter says something else than its hypotheses"),
     "a CRC-8 is not taken off": (1, ("proto_race.sv", "!proof ? 2'd0 : crc_id[l] == 2'd1 ? {1'b0, !cut[l]} :", "!proof ? 2'd0 : crc_id[l] == 2'd1 ? 2'd0 :"), "the second race"),
 }
 

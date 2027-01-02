@@ -326,6 +326,29 @@ def test_no_proof_is_only_searched_up_to_a_depth(monkeypatch, tmp_path):
     assert sum(not p.fails for p in formal_run.PROOFS.values()) > 40
 
 
+def test_a_change_is_called_the_same_only_by_an_induction(monkeypatch, tmp_path, capsys):
+    """formal/same.py: each comparison that has to pass is asked for an induction, and bounded model checking is for the controls, which have to fail at an output.  An induction that is lost is no pass, and neither is a control that passes."""
+    asked, answer = [], {}
+
+    def sby(p, mode, src, work):
+        asked.append(mode)
+        return answer[mode]
+    monkeypatch.setattr(same.run, "sby", sby)
+    changes = {file: [(what, text) for _, what, text in mutation_test.mutants(file)] for file in (*same.UNITS, *same.CHIPS)}
+    monkeypatch.setattr(mutation_test, "mutants", lambda file: [(None, *c) for c in changes[file]])
+    monkeypatch.setattr(sys, "argv", ["same.py", "-j", "1"])
+    compared = len(mutation_test.EQUIVALENT) - len(same.ALONE)
+    for proof, control in ((("PASS", ""), ("FAIL", "same_seen")), (("UNKNOWN", ""), ("PASS", "")), (("FAIL", "same_seen"), ("FAIL", "another line"))):
+        asked.clear()
+        answer.update(prove=proof, bmc=control)
+        code, said = same.main(), capsys.readouterr().out
+        lines = [line for line in said.splitlines() if line.startswith(("ok  ", "FAIL"))]
+        good = proof[0] == "PASS"
+        assert code == (not good) and len(lines) > compared and {line[:4] for line in lines} == {"ok  " if good else "FAIL"}
+        controls = [line for line in lines if "control, has to differ" in line]
+        assert len(lines) - len(controls) == compared and len(controls) == asked.count("bmc") and asked.count("prove") == compared * (2 if proof[0] == "UNKNOWN" else 1)      # a second try has a clock more, and is an induction as well
+
+
 def test_the_programs_have_the_lengths_of_the_table():
     # docs/FIRMWARE.md: "11 + 12" for both threads, "25 (CPHA 0), 21 (CPHA 1)", "63, the same for both"
     rows = dict(re.findall(r"^\| `(\w+\.s)` \| [^|]+ \| ([^|]+) \|", read("docs", "FIRMWARE.md"), re.M))

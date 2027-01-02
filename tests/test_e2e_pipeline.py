@@ -1255,6 +1255,142 @@ def test_a_mistake_in_the_hunt_for_a_crc_is_noticed(name, tmp_path):
     assert what_is_found(t, *a_secret_crc(build(str(tmp_path), *change), t)) == what
 
 
+# ------------------------------------------------------------------ words of more than a byte, and a dictionary that thread 1 writes
+# Three devices on the same pins with the same inversions.  Clocked rules know no rate, so nothing but "whole words up to the end of the frame" can tell the race which slot is right.
+WIDE = {slot: Rule(clocks, ("frame", "data", "-", "clock"), 0x40 | slot, "clocked", bits=bits, msb=msb, datainv=True) for slot, clocks, bits, msb in ((2, 10.3, 16, True), (5, 12.7, 12, False), (4, 11.1, 13, True))}
+WORDS_OF = {2: (1, 2, 4, 2, 1), 5: (1, 2, 3, 5, 1), 4: (1, 2, 3, 5, 1)}     # words of each object: never a number of bits that another slot can divide, and the first two fit into a ring together
+WIDE_BIT = 40                                           # clocks per bit of uo6: neither the speed of the other tests nor that behind a reset, and more than 5 bits
+
+
+def receiver_of_wide_words():
+    """examples/race.s, only its clocked part, for there is no room for more.  `do` takes one byte, so a word goes there in two, the high one first.
+    Each time it begins it also tries to take the pins out of its rule and to change the speed of uo6, which a race has to ignore."""
+    with open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8") as f:
+        text = f.read()
+    head, _, rest = text.partition("        bbc cfg, 13, frame ")
+    _, _, clocked = rest.partition("        ; ---- clocked.")
+    old = "        sput do, isr\n"
+    assert head and clocked.count(old) == 1
+    return asm.assemble(head + "        sput rule_line, 0\n        sput baud, 5\n        jmp frame\n        ;" + clocked.replace(old, "        shr y, isr, 8\n        sput do, y\n" + old), defines={"AUTO": 0}).words
+
+
+def wide_words(program, *plusargs):
+    """Three devices one after the other, with time for a frame behind each object.  The dictionary and the speed of uo6 come from examples/rules.s in thread 1, and thread 0 runs in a circle meanwhile.
+    ({slot: its objects as words}, {slot: [(first clock, last clock) of each object]}, {slot: the four words of each slot, read by thread 0}, uo6)"""
+    rng, chip = random.Random(17), Rtl(program, *plusargs)
+    with open(os.path.join(ROOT, "examples", "rules.s"), encoding="utf-8") as f:
+        text = f.read()
+    assert text.count(".thread 0\n") == 1
+    chip.e.load(1, asm.assemble(text.replace(".thread 0\n", ".thread 1\n"), defines={"BIT": WIDE_BIT}).words[1])
+    chip.e.load(0, asm.assemble(".thread 0\nhere: jmp here").words[0])
+    for t in range(2):
+        chip.e.start(t)
+    for slot in range(8):
+        chip.to_chip[1].extend(WIDE[slot].to_bytes(slot) if slot in WIDE else bytes([slot, 0, 0, 0, 0x77, 0, 0, 0, 0]))
+    assert chip.until(lambda: not chip.to_chip[1] and chip.e.tx[1].empty, 10_000)
+    chip.step(40)
+    words = {slot: demo_cli.read_back(chip, slot) for slot in range(8)}
+    for t in range(2):
+        chip.e.stop(t)
+    chip.step(2)
+    for t, w in enumerate(receiver_of_wide_words()):
+        chip.e.load(t, w)
+    for t in range(2):
+        chip.e.start(t)
+    chip.racing = True
+    at, talks = chip.c + 400, {slot: [] for slot in WIDE}
+    for slot, rule in WIDE.items():
+        for n in WORDS_OF[slot]:
+            talks[slot].append(Talk(rng, rule, [[rng.getrandbits(rule.bits) for _ in range(n)]], at))
+            at = talks[slot][-1].end + (8 + 2 * n + 1 + 3) * 10 * WIDE_BIT             # its frame, and three bytes more
+    chip.levels[:] = [1, 0, 1, 0]                       # the lines at rest, so that the race sees no edge before the first frame
+    chip.attach([talk for some in talks.values() for talk in some])
+    chip.step(int(at) + 3000 - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    chip.close()
+    return {slot: [talk.objects[0] for talk in some] for slot, some in talks.items()}, {slot: [(talk.starts[0], talk.end) for talk in some] for slot, some in talks.items()}, words, chip.uo6
+
+
+def in_bytes(words):
+    return b"".join(w.to_bytes(2, "big") for w in words)
+
+
+def what_the_wide_words_become(sent, spans, words, line):
+    """What is wrong with that, or None.  docs/ISA.md, section 7: a good report of clocked rules is worth 4 points of at most 15, 8 of them win, and a bad one takes 8 from the leader or the lead.  So each slot wins with its second object, and the one before it
+    loses the lead with the same object, in a last frame without a payload.  Lane 0 is at slot 4 when its device begins: it goes there when slot 2 has lost, and the device of slot 5 has three objects more, and only the fourth bad report would take it on."""
+    if words != {slot: WIDE[slot].words() if slot in WIDE else [0, 0x7700, 0, 0] for slot in range(8)}:
+        return "the rules"
+    line = line[line.index(1):]
+    edges = [i for i in range(1, len(line)) if line[i] != line[i - 1]]
+    if edges and min(b - a for a, b in zip(edges, edges[1:])) != WIDE_BIT:
+        return "the speed"
+    parser = Parser()
+    frames = parser.feed(bytes(uart_decode(line, WIDE_BIT)[0]))
+    if parser.skipped or parser.damaged or parser.buf or any((f.lane, f.do_id, f.mode, f.lost) != (f.slot & 1, WIDE[f.slot].do_id, "clocked", False) for f in frames if f.slot in WIDE):
+        return "the line"
+    if [(f.slot, f.won, f.lost_lead) for f in frames if f.won or f.lost_lead] != [(2, True, False), (2, False, True), (5, True, False), (5, False, True), (4, True, False)]:
+        return f"the leads: {[f.slot for f in frames if f.won]}"
+    want, before = [], None                             # slot, payload, more than one object, a bad report, whose report gives the time
+    for slot, objects in sent.items():
+        want += [(before, b"", False, True, (slot, 1))] if before else []
+        want += [(slot, in_bytes(objects[0] + objects[1]), True, False, (slot, 1))] + [(slot, in_bytes(o), False, False, (slot, i)) for i, o in enumerate(objects) if i > 1]
+        before = slot
+    if [(f.slot, f.payload) for f in frames] != [w[:2] for w in want]:
+        return "the payload of slot " + "".join(str(s) for s in WIDE if [f.payload for f in frames if f.slot == s] != [w[1] for w in want if w[0] == s])
+    if [(f.merged, f.errors) for f in frames] != [w[2:4] for w in want]:
+        return "the marks"
+    if not all(spans[s][i][0] / 60 - 1 <= f.time <= spans[s][i][1] / 60 + 1 for f, (*_, (s, i)) in zip(frames, want)):
+        return "the times"
+    return None
+
+
+def test_words_of_16_bits_and_a_dictionary_that_thread_1_writes(chip, tmp_path):
+    """ADCs with words of 16, 12 and 13 bits on the same pins.  The race finds each by the length of its words alone; all three programs get the words as two bytes each, and the visualizer names the three rules from what thread 0 has read."""
+    vcd, report = str(tmp_path / "pins.vcd"), str(tmp_path / "pins.json")
+    sent, spans, words, line = wide_words(chip, f"+vcd={vcd}")
+    assert what_the_wide_words_become(sent, spans, words, line) is None
+    data = bytes(uart_decode(line[line.index(1):], WIDE_BIT)[0])
+    frames, damaged = both(data, tmp_path)
+    assert not damaged and demo_cli.out_of_turn(frames) is None and all(demo_cli.anatomy(f, data, lambda text, **more: None) for f in frames)
+
+    run("tools/protocol_visualizer.py", "analyze", vcd, "--format", "vcd", "--signal", "uo_out", "--bit-clocks", str(WIDE_BIT), "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        seen = json.load(f)
+    the_same_frames(frames, seen["frames"])
+    streams = {x["slot"]: bytes.fromhex(x["payload_hex"]) for x in seen["streams"]}
+    for slot, objects in sent.items():                  # back to words, as a host does it
+        got, meant = streams[slot], in_bytes(w for o in objects for w in o)
+        assert [got[i] << 8 | got[i + 1] for i in range(0, len(got), 2)] == [w for o in objects for w in o]
+        assert demo_cli.tail(b"".join(f.payload for f in frames if f.slot == slot), meant) == (len(meant), 0)
+
+    run("tools/protocol_visualizer.py", "rule-decode", "--bytes", *(bytes([slot, *(b for w in words[slot] for b in (w & 0xFF, w >> 8))]).hex() for slot in words), "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        named = {x["slot"]: x for x in json.load(f)}
+    assert {slot for slot, x in named.items() if x["valid"]} == set(WIDE)
+    for slot, rule in WIDE.items():
+        x = named[slot]
+        assert (x["do_id"], x["mode"], x["bits"], x["msb"], [x["roles"][f"ui{i}"].replace("quiet", "-") for i in range(4)]) == (rule.do_id, rule.mode, rule.bits, rule.msb, list(rule.pins)), slot
+
+
+NARROW = {
+    "a word of 16 bits has none": (("rule_dict.sv", "4'd8:    q[l] = {11'd0, len == 4'd0, len};", "4'd8:    q[l] = {11'd0, 1'b0, len};"), "the leads: [5, 4]"),
+    "a word of 13 bits has 12": (("rule_dict.sv", "4'd8:    q[l] = {11'd0, len == 4'd0, len};", "4'd8:    q[l] = {11'd0, len == 4'd0, len[3:2], 2'd0};"), "the leads: [2, 5]"),
+    "a word that came lowest bit first is not shifted down": (("rule_dict.sv", "q[l] = msb ? 16'd0 : {12'd0, 4'd0 - len};", "q[l] = 16'd0;"), "the payload of slot 5"),
+    "a word that came highest bit first is shifted down, too": (("rule_dict.sv", "q[l] = msb ? 16'd0 : {12'd0, 4'd0 - len};", "q[l] = {12'd0, 4'd0 - len};"), "the payload of slot 4"),
+    "what thread 1 writes goes into the slot of thread 0": (("rule_dict.sv", "{slot[0], a[0][1:0]} : {slot[1], a[1][1:0]};", "{slot[0], a[0][1:0]} : {slot[0], a[1][1:0]};"), "the rules"),
+    "thread 1 cannot set the speed of uo6": (("proto_core.sv", ".baud_we(|baud_we)", ".baud_we(baud_we[0])"), "the speed"),
+    "a program changes the speed of uo6 during a race": (("proto_core.sv", "t_sig_r[t] == S_BAUD && !race_on;", "t_sig_r[t] == S_BAUD;"), "the speed"),
+    "a program changes its rule during a race": (("proto_core.sv", "t_sig_r[t][4:2] == 3'b100 && !race_on;", "t_sig_r[t][4:2] == 3'b100;"), "the leads: []"),
+}
+
+
+@pytest.mark.parametrize("name", NARROW)
+def test_a_mistake_in_wide_words_or_the_writes_of_thread_1_is_noticed(name, tmp_path):
+    """The controls."""
+    change, what = NARROW[name]
+    assert what_the_wide_words_become(*wide_words(build(str(tmp_path), *change))) == what
+
+
 # ------------------------------------------------------------------ TS overflows, and then there is a long silence
 SILENCE = 200_000                                       # microseconds, three times 65,536 and a little
 

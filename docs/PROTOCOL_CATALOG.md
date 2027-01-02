@@ -11,7 +11,7 @@ All instruction counts below are verified directly with `toolchain/asm.py`, and 
 | Resource | Specification |
 |---|---|
 | Core clock | 60 MHz (`CLK = 60000000`) |
-| Execution model | Two independent 32-bit threads (`thread 0`, `thread 1`), 1 instruction/clock + event wait |
+| Execution model | Two independent threads (`thread 0`, `thread 1`) with 32-bit instructions and 16-bit registers, 1 instruction/clock + event wait |
 | Program store | 64 × 32-bit instructions per thread (ISA branch target field supports up to 256) |
 | Host interface | SPI Mode 0 MSB-first on `ui[5]` (SCK), `ui[6]` (MOSI), `ui[7]` (CS#), `uo[7]` (MISO); up to 15 MHz write / 10 MHz read in simulation |
 | Host FIFOs | 8-byte TX (host → thread) and 8-byte RX (thread → host) per thread |
@@ -60,7 +60,7 @@ All 16 programs in `examples/` assemble with `python3 toolchain/asm.py examples/
   * **Host contract:** Push bytes to thread 0 TX FIFO to transmit back-to-back; pop received bytes from thread 1 RX FIFO. Bytes with a low stop bit are dropped; `rxovf` indicates host FIFO overflow.
 * **`examples/auto_uart.s`** — Rate-blind full-duplex 8N1 UART driven by the hardware learner and rational `DPLL` time base.
   * **Configurable `.equ`:** `TX` (`uo0`), `RX` (`ui0`).
-  * **Behavior:** Thread 1 arms `learn` on `RX`, waits for a credible plain-levels verdict (`~180` edges / `~50` bytes), loads `unit_n`/`unit_d` into its rational time base, waits for 11 consecutive high bit times to establish byte alignment, and signals thread 0 via shared flags `1` (rate known) and `2` (rate updated). A framing error (low stop bit) triggers re-learning.
+  * **Behavior:** Thread 1 arms `learn` on `RX`, waits for a credible plain-levels verdict (`~180` edges / `~50` bytes), signals thread 0 via shared flags `1` (rate known) and `2` (rate updated), and waits for 11 consecutive high bit times, sampled twice per bit, to establish byte alignment. Then it receives with `unit_n`/`unit_d` in its rational time base. A framing error (low stop bit) triggers re-learning.
   * **Caveats:** 1 or 2 stop bits are supported; 1.5 stop bits (inter-byte pauses near 0.5 symbol) are not supported.
 
 ### 3.2 Synchronous Clocked Buses (SPI & I2C)
@@ -140,7 +140,7 @@ Append `+ones` (all-ones initial remainder) and/or `+inv` (inverted transmitted 
 # Slot 0: 115200 baud 8N1 UART on ui0, DO_ID 0x10
 python3 toolchain/rules.py "slot=0 rate=115200 pins=data mode=single code=levels do=0x10"
 
-# Slot 1: 2 MHz clocked link (ui0=data, ui1=clock, ui2=frame), MSB-first, DO_ID 0x21
+# Slot 1: 1 MHz clocked link (ui0=data, ui1=clock, ui2=frame), MSB-first, DO_ID 0x21 (rate counts symbols, and a clock period has two)
 python3 toolchain/rules.py "slot=1 rate=2000000 pins=data,clock,frame mode=clocked msb do=0x21"
 
 # Slot 2: 1 Mbit/s Manchester bursts with SFD 0xD5 and X.25 CRC-16, DO_ID 0x32 (rate counts symbols, and a Manchester bit has two)
@@ -223,9 +223,9 @@ Evaluates 16 hypotheses simultaneously (`index = 4*p + 2*ones + inverted`) on th
 | `bridge` | `12` | T0 write / read | Write `7:0` byte + bit `8` (`BRIDGE_LAST`) outside a race; read current occupancy (`0..16`) |
 | `bridge` | `12` | T1 read | Pops next word: bit `15` valid, bit `14` discontinuity/drop preceding this word, bit `8` last byte of object, `7:0` byte (`0` when empty) |
 | `now` | `13` | read | 16-bit microsecond counter at 60 MHz (`cycles // 60 & 0xFFFF`), shared with DO timestamps |
-| `t_cfg` | `27` | read | Derived transmitter `cfg` for thread 1's active rule slot (`DPLL`, line code, `CRC_TX`, `CRCINV`, `TXMSB`, bit `5` = clocked) |
+| `t_cfg` | `27` | read | Derived transmitter `cfg` for the active rule slot of the thread that reads it, with a bridge thread 1 (`DPLL`, line code, `CRC_TX`, `CRCINV`, `TXMSB`, bit `5` = clocked) |
 | `t_shift` | `28` | read | Left-shift amount in `osr` (`16 - bits` if MSB-first, else `0`) |
-| `t_crc` | `29` | read | CRC bit width for thread 1's active rule slot (`0` if none) |
+| `t_crc` | `29` | read | CRC bit width for the same slot (`0` if none) |
 
 During `RACE_ON | RACE_BRIDGE`, only thread 0 receives (even slots) while thread 1 transmits on role-mapped `uo[3:0]`; confirmed objects cross atomically with 8- or 16-bit CRCs stripped by hardware, and objects that fail or overflow are discarded whole without partial leakage.
 

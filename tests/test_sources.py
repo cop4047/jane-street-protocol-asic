@@ -22,6 +22,7 @@ import layout_hash  # noqa: E402
 import layout_report  # noqa: E402
 import mutate_examples  # noqa: E402
 import mutation_test  # noqa: E402
+import rules  # noqa: E402
 
 
 def read(*path):
@@ -382,6 +383,16 @@ def test_the_counts_of_the_tests_are_those_of_the_test_programs():
     formal_run = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(formal_run)
     assert number("docs/ARCHITECTURE_WHITEPAPER.md", r"(?:There are|#) (\d+)(?:, of which| known mistakes)") == len(formal_run.FAULTS)
+
+
+def test_the_recipes_of_the_catalog_make_the_rates_that_they_name():
+    # `rate` counts symbols: a Manchester bit has two, and so has a period of a clock.  Both recipes had been written down at twice the rate of their rule.
+    unit = {"baud": 1, "MHz clocked": 2e6, "Mbit/s Manchester": 2e6}
+    recipes = re.findall(r'^# Slot \d: ([\d.]+) (baud|MHz clocked|Mbit/s Manchester).*\npython3 toolchain/rules.py "([^"]+)"', read("docs", "PROTOCOL_CATALOG.md").replace("\r\n", "\n"), re.M)
+    assert [kind for _, kind, _ in recipes] == list(unit)
+    for said, kind, spec in recipes:
+        _, rule = rules.parse(spec)
+        assert float(rules.CLK / rule.clocks) == float(said) * unit[kind], spec
 
 
 def test_what_the_documents_say_about_the_crc_hunter():

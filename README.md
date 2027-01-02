@@ -84,7 +84,7 @@ bit:    wait tick | out TX | djnz bit   ; eight data bits, one instruction
 | The *next* address goes to the program store | A taken branch costs no clock | Condition, next address and store have to fit in one clock |
 | A free-running timer with a fraction of 1/256 clock | Bit times do not depend on the code and do not drift | 25 flip-flops per thread |
 | A second time base with a rational rate, *n*/*d* | A measured rate can be used without rounding, and an edge puts the phase right in one clock | 49 flip-flops per thread |
-| Learner and CRC hunter beside the threads | They see all pins in every clock, while both threads work | 0.054 mm², with the learner's own time base |
+| Learner and CRC hunter beside the threads | The learner sees four pins in every clock and the hunter tests 16 hypotheses about the CRC at once, while both threads work | 0.054 mm², with the learner's own time base |
 | Two receivers race on the same signal | An answer after some words instead of after trying one rule at a time, and a second opinion that goes on behind the leader | While it lasts, both threads are busy |
 | A lane gets other rules by a restart of its thread | One mechanism for everything a program could be waiting for, and nothing old is left | Its program reads its rules first, about 12 clocks |
 | Rules name the role of each pin | One receiver of 63 instructions for every pin assignment | Rules, race and data objects together: 0.096 mm² |
@@ -147,7 +147,7 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Hold slack in the same corners, on top of 0.25 ns for the uncertainty of the clock ([the SRAMs in the fast corner](docs/VERIFICATION.md#what-is-not-covered)) | 0.54 ns, 0.23 ns, 0.07 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.507 mm², 42 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions; [every run](https://github.com/cop4047/jane-street-protocol-asic/actions/workflows/gds.yaml) from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) to [`3df8396`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53232957143) has passed, 26 in a row, the last 20, from [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599) on, with the margins of today | 27 to 44 min to the GDS, 6 to 10 min for the precheck, 3 to 5 min for the tests on the netlist |
+| Time in GitHub Actions; [every run](https://github.com/cop4047/jane-street-protocol-asic/actions/workflows/gds.yaml) from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) to [`6c3ac8f`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53249106189) has passed, 28 in a row, the last 22, from [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599) on, with the margins of today | 27 to 44 min to the GDS, 6 to 10 min for the precheck, 3 to 5 min for the tests on the netlist |
 | Pins with slower edges than their timing tables go, in all corners | 0; the slowest at an SRAM has 0.35 ns of 0.60 |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
 | Power in the typical corner while both threads run, with every edge of a simulation counted ([each program](docs/VERIFICATION.md#power)) | 10.7 to 12.4 mW, 10.6 of them for the clock alone |

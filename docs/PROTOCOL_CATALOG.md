@@ -35,7 +35,7 @@ All 16 programs in `examples/` assemble with `python3 toolchain/asm.py examples/
 | `examples/learn.s` | Signal Learner | 0 | 19 / 0 | `ui0`–`ui3` (listen only) | ≥ 4 clk/symbol (15 Mbit/s) |
 | `examples/rules.s` | Rule Loader | 0 | 22 / 0 | none (configures `uo6` baud) | — |
 | `examples/race.s` | Multi-Protocol Race | 0 & 1 (or 0 with `BRIDGE=1`) | 63 / 63 (63 / 0) | `ui0`–`ui3` in, `uo6` DO out | UART 5 Mbaud, clocked 5 MHz (8b) / 4 MHz (1b), Manchester 6 Mbit/s |
-| `examples/bridge.s` | Cross-Protocol Bridge | 1 (paired with `race.s -D BRIDGE=1`) | 0 / 63 | `ui0`–`ui3` in, `uo0`–`uo3` out, `uo6` DO | Same receiver limits; objects ≤ 16 B (incl. CRC), words ≤ 8 b |
+| `examples/bridge.s` | Cross-Protocol Bridge | 1 (paired with `race.s -D BRIDGE=1`) | 0 / 64 | `ui0`–`ui3` in, `uo0`–`uo3` out, `uo6` DO | Same receiver limits; objects ≤ 16 B (incl. CRC), words ≤ 8 b |
 | `examples/inline_stamp_relay.s` | Cut-Through Relay | 0 & 1 | 32 / 39 | `ui0`–`ui2` in, `uo0`–`uo2` out | Clock in ≤ 4 MHz (5 MHz found); clock out faster than in |
 | `examples/spi_controller.s` | SPI | 0 | 23 / 0 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | SCK ≤ 10 MHz (`clk/6`); gapless ≤ 6 MHz (`clk/10`) |
 | `examples/spi_target.s` | SPI | 1 | 0 / 25 (`CPHA=0`) or 0 / 21 (`CPHA=1`) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | SCK ≤ 5 MHz (`clk/12`) |

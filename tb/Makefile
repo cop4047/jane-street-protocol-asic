@@ -15,6 +15,7 @@
 #   make record LAYOUT=dir   every net of the layout while the programs of examples/ run, into build/record, for scripts/power.tcl and scripts/ir_drop.tcl; KEEP=1 keeps the VCD files for scripts/peak_drop.py; RECORD_CORNER=fast for another corner
 #   make lint            Verilator -Wall
 #   make formal          the proofs of formal/, and known mistakes that they have to notice (OSS CAD Suite on the PATH or in OSS_CAD_SUITE)
+#   make same            changes of the RTL that are listed as making no difference: proven for eight of its files, side by side with the original
 # CORE_SHARDS=n CORE_PROGRAMS=n   how many independent random runs, and how many programs in each
 # RANDOM_SHARDS=n RANDOM_CLOCKS=n RANDOM_TRANSACTIONS=n FUZZ_BOARDS=n   the same for `make random` and `make fuzz`
 SHELL       := /bin/bash
@@ -28,7 +29,7 @@ SHARDS := $(addprefix core-,$(shell seq 1 $(CORE_SHARDS)))
 RUN     = cd $(ROOT)/tb && python3 run.py
 export CORE_PROGRAMS
 
-.PHONY: all core units protocols random adversarial formal fuzz mutate mutate-rtl area top gates timing lint directed $(SHARDS)
+.PHONY: all core units protocols random adversarial formal same fuzz mutate mutate-rtl area top gates timing lint directed $(SHARDS)
 all: lint core units protocols random adversarial top
 core: directed $(SHARDS)
 directed:
@@ -62,6 +63,8 @@ adversarial-%:
 	$(RUN) adversarial test_$(basename $*) $(subst .,,$(suffix $*))
 formal:
 	cd $(ROOT) && python3 formal/run.py && python3 formal/run.py --faults
+same:
+	cd $(ROOT) && python3 formal/same.py
 fuzz:
 	cd $(ROOT)/tb && python3 fuzz.py $(FUZZ_BOARDS)
 mutate-rtl:

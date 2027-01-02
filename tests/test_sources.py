@@ -322,6 +322,16 @@ def test_the_programs_have_the_lengths_of_the_table():
         assert [(int(a), int(b)) for a, b in re.findall(r"(\d+) / (\d+)", said)] == there, name
 
 
+def test_every_change_without_a_difference_is_compared_or_named():
+    """formal/same.py: a file with entries in EQUIVALENT is proven there, or it says why not; and the documents have the numbers."""
+    tree = ast.parse(read("formal/same.py"))
+    units, elsewhere = ({key.value for key in node.value.keys} for name in ("UNITS", "ELSEWHERE") for node in tree.body if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name)
+    files = [f for f, _ in mutation_test.EQUIVALENT]
+    assert units | elsewhere == set(files) and not units & elsewhere
+    compared = sum(f in units for f in files)
+    assert f"{compared} of the {len(files)} changes in `EQUIVALENT`" in read("docs/VERIFICATION.md")
+
+
 def test_the_counts_of_the_tests_are_those_of_the_test_programs():
     # Counts only: that so many pass is known by running them.  Whoever adds a scenario, a fault or an exception has to run them, and then these documents change, too.
     def number(path, pattern):

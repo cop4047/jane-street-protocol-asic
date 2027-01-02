@@ -1838,6 +1838,29 @@ async def test_words_of_a_program_in_front_of_a_race(dut):
 
 
 @cocotb.test()
+async def test_a_lane_that_waits_takes_no_words(dut):
+    """The first instruction of thread 1 is `sget bridge`.  In a race without a bridge, with words of a program of thread 0 still in it, thread 1 leads and loses the lead.  While it waits for its last frame the store shows it that instruction, and both threads run,
+    so nothing empties the bridge.  No word may be taken until it starts again, and then one."""
+    ls, waited = await begin(dut), 0
+    await start_again(ls, (f"{CLOCKED_RULES}\nsput baud, 1\nhalt", "halt"), 20)
+    for own in (1, 2, 5):
+        for ahead in (0, 1, 9):                                     # clocks between the words and the race
+            first = "".join(f"sput bridge, {0x10 + i}\n" for i in range(own)) + "nop\n" * ahead
+            second = f"sget y, bridge\nbbc y, 15, go\npush y\ngo: mov x, {own + ahead + 9}\nw: djnz x, w\nsput do, 0xA1\nsput race, RACE_GOOD\nsput do, 0xA2\nsput race, RACE_GOOD\nmov x, 90\nv: djnz x, v\nsput race, RACE_BAD\nsput race, RACE_BAD\nh: jmp h"
+            await start_again(ls, (f"{first}sput race, RACE_ON\nh: jmp h", second), 0)
+            got = []
+            for _ in range(700 * (own + 1)):
+                waited += ls.emu.race.lane[1].drain
+                rx = ls.emu.rx[1]
+                if not rx.empty:
+                    got.append(rx.q[0])
+                await ls.clock(thr=1, pop=not rx.empty)
+            assert got == [0x10 + i for i in range(own)], (own, ahead, got)
+    assert waited > 1000, "the lane has to wait, or this says nothing"
+    dut._log.info(f"{ls.compared} clocks compared, {waited} of them with a lane that waits")
+
+
+@cocotb.test()
 async def test_a_frame_without_a_payload(dut):
     """formal/told_props.sv on the chip.  Two good bytes win the race.  Then more come that nobody has judged when the contents of the first frame are fixed, and push them out one after the other.  Behind it the lane loses the lead."""
     ls, seen = await begin(dut), Counter()

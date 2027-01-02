@@ -457,3 +457,108 @@ def test_a_sender_that_is_restarted_is_noticed(tmp_path):
     wrong = build(str(tmp_path), "proto_race.sv", "assign out[l]    = on && !sends && ", "assign out[l]    = on && ")
     sent, _, out = bridged_race(wrong)
     assert crossed(sent, out) == "the line"                                     # it begins again, by the rules of another slot, which has other pins
+
+
+# ------------------------------------------------------------------ a race that is stopped in the middle of a frame, and the next one
+def port(line):
+    """A serial port, which nobody tells that a race has ended: it samples each bit in its middle, and behind a byte without a stop bit it waits for a 1.  board.uart_decode wants every edge in its place, and a race can end between two of them."""
+    got, t = bytearray(), line.index(1) if 1 in line else len(line)
+    while t < len(line):
+        if line[t]:
+            t += 1
+        elif t + 10 * BIT > len(line):
+            break
+        else:
+            bits = [line[t + BIT * i + BIT // 2] for i in range(10)]
+            t += 9 * BIT + BIT // 2
+            if not bits[0] and bits[9]:
+                got.append(sum(b << i for i, b in enumerate(bits[1:9])))
+            else:
+                while t < len(line) and not line[t]:
+                    t += 1
+    return bytes(got)
+
+
+def two_races(program, *plusargs):
+    """A UART talks, and the host stops both threads while a frame is on the line.  It starts them again with the same rules, and an SPI controller talks.  ([what each has sent], the bytes on uo6 from both races, how many of them are from the first)"""
+    rng, chip = random.Random(5), Rtl(program, *plusargs)
+    demo_cli.fill(chip, RULES)
+    chip.load("race.s")
+    chip.settle()
+    uart = Talk(rng, RULES[2], [[rng.getrandbits(8)] for _ in range(60)], chip.c + 400)
+    chip.levels[2] = 1
+    chip.attach([uart])
+
+    def half_a_frame():
+        """Four frames, and of the next one all up to LEN."""
+        parser = Parser()
+        return len(parser.feed(port(chip.uo6))) >= 4 and len(parser.buf) >= 8
+    while not half_a_frame():
+        assert chip.c < uart.end, "no frame to be broken off"
+        chip.play([(100, CS_N)])
+    for t in range(2):
+        chip.e.stop(t)
+    chip.settle()
+    first = port(chip.uo6)
+    chip.events.clear()                                     # the UART is unplugged
+    chip.levels[:] = [1, 1, 1, 1]
+    chip.step(1000)
+    for t in range(2):
+        chip.e.start(t)
+    chip.settle()
+    spi = Talk(rng, RULES[5], [[rng.getrandbits(8) for _ in range(4)] for _ in range(12)], chip.c + 400)
+    chip.attach([spi])
+    chip.step(int(spi.end) + 3000 - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    chip.close()
+    return [bytes(b for o in talk.objects for b in o) for talk in (uart, spi)], port(chip.uo6), len(first)
+
+
+def after_the_break(sent, data, first):
+    """What is wrong with these bytes, or None."""
+    before, parser = Parser(), Parser()
+    whole = before.feed(data[:first])
+    frames = parser.feed(data)
+    if before.damaged or before.skipped or len(whole) < 4 or len(before.buf) < 8 or any((f.slot, f.do_id, f.mode) != (2, RULES[2].do_id, RULES[2].mode) for f in whole):
+        return "the first race"
+    if frames[:len(whole)] != whole or parser.damaged != 1 or parser.buf:      # the piece is refused once, and nothing else is
+        return "the line"
+    behind = frames[len(whole):]
+    if not behind or not behind[0].won or any((f.slot, f.do_id, f.mode) != (5, RULES[5].do_id, RULES[5].mode) for f in behind) or any(f.won for f in behind[1:]):
+        return "the second race"
+    if b"".join(f.to_bytes() for f in behind) != data[first:]:      # the second race sends its own frames, and nothing of the first one
+        return "the second race"
+    times = [f.time for f in frames]                        # the parser adds up the steps modulo 2^16: one step back would be 65 ms ahead
+    if times != sorted(times) or not times[len(whole) - 1] < times[len(whole)] or times[-1] - times[0] > 10_000:
+        return "the times"
+    for want, got in zip(sent, (whole, behind)):            # formal/told_props.sv: no hole that no frame tells of.  Only the first frame of a lead may do so here, for both devices are slow enough (formal/enough_props.sv)
+        if any(f.lost for f in got[1:]) or b"".join(f.payload for f in got) not in want:
+            return "the payload"
+    return None if sent[1].endswith(b"".join(f.payload for f in behind)[-16:]) else "the end"
+
+
+def test_a_race_that_is_stopped_in_the_middle_of_a_frame(chip, tmp_path):
+    """docs/ISA.md, section 7: "If the race ends, a frame that is being sent breaks off.  The parser finds the next one", and "TS never goes back, also if they are of two races".  For both programs, from their command lines and from a recording."""
+    vcd, report = str(tmp_path / "pins.vcd"), str(tmp_path / "pins.json")
+    sent, data, first = two_races(chip, f"+vcd={vcd}")
+    assert after_the_break(sent, data, first) is None
+    frames, damaged = both(data, tmp_path)
+    assert damaged == 1
+    run("tools/protocol_visualizer.py", "analyze", vcd, "--format", "vcd", "--signal", "uo_out", "--bit-clocks", str(BIT), "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        seen = json.load(f)
+    the_same_frames(frames, seen["frames"])
+    assert (seen["summary"]["damaged_frames"], seen["summary"]["trailing_bytes"]) == (1, 0)
+
+
+BROKEN = {
+    "the clock of the frames begins again with each race": (("do_stream.sv", "if (!rst_n) {now, pre} <= '0;", "if (!rst_n || !on) {now, pre} <= '0;"), "the times"),
+    "the next race goes on with the frame of the last one": (("do_stream.sv", "end else if (!on || off) begin\n            busy <= 1'b0;", "end else if (!on || off) begin\n            busy <= busy;"), "the second race"),
+}
+
+
+@pytest.mark.parametrize("name", BROKEN)
+def test_what_a_race_leaves_behind_is_noticed(name, tmp_path):
+    """The controls."""
+    change, what = BROKEN[name]
+    assert after_the_break(*two_races(build(str(tmp_path), *change))) == what

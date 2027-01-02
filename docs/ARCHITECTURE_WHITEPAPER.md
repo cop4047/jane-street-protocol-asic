@@ -19,7 +19,7 @@ yet. There is a finished layout, but no silicon.
 |---|---|---|
 | Threads, FIFOs, bit timer, host link | on `main` | lockstep, gate-level simulation, mutation, and the proofs of section 4 |
 | `proto_dpll`, rational time base (J6) | on `main` | the same, and a proof of its own, which assumes nothing about its inputs |
-| `proto_learner` (J6) | on `main` | lockstep, mutation, hostile lines. Proven: its numbers are always usable and it stops when told to. **Not proven: that its answer is right**, which is statistics |
+| `proto_learner` (J6) | on `main` | lockstep, mutation, hostile lines. Proven: its numbers are always usable, it stops when told to, and its verdict is the one that the table in docs/ISA.md, section 6, gives for the edges that were there. **Not proven: that this table fits a given protocol**, which is statistics |
 | `crc_hunter` (J6) | on `main` | lockstep and mutation (docs/VERIFICATION.md). Proven: what it is told, which bits it gets, what it makes of them, what a program reads of it |
 | Rule dictionary, race, data objects (J7) | on `main` | the same, and proofs of all three units and of the wires between them. **Not proven: that the race finds the right rules**, which is statistics, with a limit in section 5.5 |
 | `thread_bridge` (J8) | on `main` | lockstep, mutation, a hostile line, and proofs of the unit and of its wires, section 4.4. **Not proven: that `examples/bridge.s` sends what it takes out**; that is simulated |
@@ -149,6 +149,7 @@ A program can set 0 < *d* < *n*. Then there is a tick in every clock, the first 
 | `chip` | the top level | The host link and the core get the same signals from each other; SCK, MOSI, CS#, MISO and all other pins are where HOST.md says; the reset ends in step with the clock, two clocks late | – |
 | `dpll` | `proto_dpll` | Section 3; the time between two ticks is one of the two whole numbers next to *d/n*. Also what happens outside the contract. Free *n*, *d*, loads and resets in every clock | reset at the start |
 | `learner` | `proto_learner` with its `proto_dpll`, any levels in every clock | `unit_n` ≤ `unit_d` in every state, so neither its own time base nor that of a thread that copies the two numbers leaves the contract. "Credible" is said only of a finished answer and never of 0/0. The symbol is the sum of the clocks by the sum of the units of all whole runs but the pauses, as far as they fit. `LEARN_STOP` is answered within 12 clocks: at once, and not as credible, if no run of the last measurement has begun, and else by judging that measurement. The answer is that quotient, unless a clock was found, and it says "done" and "busy" when that is so. None of the counts behind the verdict wraps, and no subtraction in it goes below zero | reset at the start |
+| `verdict` | the same, with all properties of `learner` | **Which** answer it is. Counters of the checker's own take in the pins, and those of the chip are equal to them in every clock. The busiest pin, the shortest run, the first average and each new beginning are as docs/ISA.md, section 6, says. Behind a measurement that was judged, mode, partner, roles, pairs, line code, "credible" and the length of a symbol are what the table there makes of these counts, for any counts; without one they say nothing. Each of the five kinds of signal has a cover | reset at the start; that the table fits a protocol is not said |
 | `bridge_ref0` … `2`, `bridge_lazy0` … `2` | six reference bridges, **not part of the chip** | With room for 0, 1 and 2 bytes, at once or after up to 3 clocks of hesitation on each side, they keep the contract of section 4.4, and share both FIFOs with the host | reset at the start |
 
 ### 4.1 "Any byte" without a shadow FIFO
@@ -257,7 +258,7 @@ For `do_stream.sv`, `proto_learner.sv` and 8 changes of `proto_race.sv` "counter
 
 As long as the `dpll` proof assumed *n* ≤ *d*, two changes went unnoticed, and an earlier version of this paper explained that they make no difference. They do, outside the assumption. It is gone now, and so are they.
 
-The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 334, of which 71 came with J8, 5 with the SRAM of J9 and 85 with the last eighteen extensions. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
+The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 346, of which 71 came with J8, 5 with the SRAM of J9 and 97 with the last nineteen extensions. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
 
 | Search | Tried | Passed unnoticed |
 |---|---:|---:|
@@ -604,7 +605,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 ```
 python3 formal/run.py                          # all proofs; OSS CAD Suite on the PATH or in $OSS_CAD_SUITE
 python3 formal/run.py core --src DIR           # one proof, on another copy of the RTL
-python3 formal/run.py --faults                 # 334 known mistakes, each has to break its proof
+python3 formal/run.py --faults                 # 346 known mistakes, each has to break its proof
 python3 formal/run.py --engine "smtbmc bitwuzla"    # the same with another solver
 python3 formal/run.py race --engine "abc pdr"  # one proof without induction; section 4.5 says for which ones that ends
 python3 formal/run.py --mutate timer           # do the proofs notice changes?

@@ -1130,6 +1130,124 @@ def test_a_mistake_in_such_a_crc_is_noticed(name, tmp_path):
     assert what_the_crcs_let_through(sent, data) == what
 
 
+# ------------------------------------------------------------------ a CRC that nobody has told the chip
+NAMES = ("crc5", "crc8", "crc15", "crc16")              # docs/ISA.md, section 6: hypothesis 4 p + 2 (starts with ones) + (inverted)
+SECRET = {0: ("crc16+ones+inv", False), 1: ("crc8", True)}       # by the thread that receives and whose bits the CRC hunter gets
+
+
+def race_with_the_hunter(t):
+    """examples/race.s, only its part for Manchester, for there is no room for more: thread t tells the CRC hunter where the frames begin and end, and the host what is left of the 16 hypotheses behind each."""
+    with open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8") as f:
+        text = f.read()
+    text = text[:text.index("        ; ---- UART")]
+    on = f"HUNT_ON | {t} * HUNT_T1"
+    for old, new in (("        bbc cfg, 13, frame              ; without the time base: clocked\n", ""), ("        bbc cfg, 12, start\n", f"        sput hunt, HUNT_ARM | {on}\n"),
+                     ("        sget crcl, r_init\n", f"        sput hunt, HUNT_START | {on}\n        sget crcl, r_init\n"), ("end:    sget y, r_left\n", f"end:    sput hunt, HUNT_END | {on}\n        sget y, r_left\n"),
+                     ("        sput race, RACE_PROOF\n", "        sput race, RACE_PROOF\n        sget x, crcs\n        push x\n        push x.h\n")):
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    return asm.assemble(text.replace(".thread both", f".thread {t}")).words[t]
+
+
+def a_secret_crc(program, t):
+    """A device with a CRC, and a host that knows all of its rule but this.  A first race without a CRC in the rule, then the host writes the one that the chip has found, and examples/race.s races again.
+    (the messages of both races, what the chip has said about the CRC, the one that the host has written or None, the words of the slot then, the bytes on uo6 from both races)"""
+    crc, msb = SECRET[t]
+    rule = Rule(9.3, ("-", "data"), 0x60 | t, code="manchester", sync=0xBD, crc=crc, msb=msb)
+    rng, chip, parts = random.Random(40 + t), Rtl(program), []
+    chip.levels[1] = 0
+
+    def one_race():
+        talk = Talk(rng, rule, [[rng.getrandbits(8) for _ in range(rng.randrange(3, 7))] for _ in range(14)], chip.c + 400, gap=(10, 20))
+        begin, chip.racing = len(chip.uo6), True
+        chip.attach([talk])
+        while chip.c < talk.end + 3000:
+            chip.step(1000)                             # the host takes the two bytes behind each frame, or the thread would wait for it
+        assert not any(chip.status(i)["error"] for i in range(2))
+        line, chip.racing = chip.uo6[begin:], False
+        parts.append(bytes(uart_decode(line[line.index(1):], BIT)[0]) if 1 in line else b"")
+        return [bytes(o) for o in talk.objects]
+    demo_cli.fill(chip, {slot: replace(rule, crc="") if slot == t else None for slot in range(8)})
+    for i in range(2):
+        chip.e.stop(i)
+    chip.step(2)
+    del chip.from_chip[t][:]
+    chip.e.load(t, race_with_the_hunter(t))
+    chip.e.load(1 - t, asm.assemble(f".thread {1 - t}\nhere: jmp here").words[1 - t])          # its slots are empty, but a race needs both threads
+    for i in range(2):
+        chip.e.start(i)
+    sent = [one_race()]
+    said = [lo | hi << 8 for lo, hi in zip(chip.from_chip[t][::2], chip.from_chip[t][1::2], strict=True)]
+    left = [h for h in range(16) if said and said[-1] >> h & 1]
+    found = NAMES[left[0] >> 2] + "+ones" * (left[0] >> 1 & 1) + "+inv" * (left[0] & 1) if len(left) == 1 else None
+    words = None
+    if found:
+        demo_cli.fill(chip, {t: replace(rule, crc=found)})
+        words = demo_cli.read_back(chip, t)
+        chip.load("race.s", {"AUTO": 0})
+        sent.append(one_race())
+    chip.close()
+    return sent, said, found, words, parts
+
+
+def what_is_found(t, sent, said, found, words, parts):
+    """What is wrong with that, or None."""
+    (crc, msb), rule = SECRET[t], Rule(crc=SECRET[t][0], msb=SECRET[t][1])
+    if len(said) < 8:
+        return "no answer"
+    if found != crc:
+        return "another CRC" if found else "every CRC is ruled out" if not said[-1] else "no CRC is ruled out" if said[-1] == 0xFFFF else "more than one CRC is left"
+    with_it = [o + words_on_the_wire(in_order(o, rule), rule)[len(o):] for o in sent[0]]
+    # docs/ISA.md, section 7, "Race": 8 points win.  A good report is worth 1, or 4 if the CRC fits.  The first frame has what the ring has kept of all objects until then, and bit 3 if that is not all; behind it each object has a frame of its own
+    for name, want, data, until in zip(("the first race", "the second race"), (with_it, sent[1]), parts, (8, 2), strict=True):
+        parser = Parser()
+        first, *others = parser.feed(data) or [None]
+        if first is None or parser.skipped or parser.damaged or parser.buf or any((f.slot, f.lane, f.do_id, f.errors) != (t, t, 0x60 | t, False) for f in (first, *others)):
+            return name
+        held = b"".join(want[:until])
+        if not first.won or not first.merged or first.lost != (first.payload != held) or not held.endswith(first.payload) or len(first.payload) < min(len(held), 14):
+            return name
+        if [f.payload for f in others] != want[until:] or any(f.won or f.lost or f.merged for f in others):
+            return name
+    return None
+
+
+@pytest.mark.parametrize("t", SECRET)
+def test_the_chip_finds_a_crc_and_the_next_race_takes_it_off(t, chip, tmp_path):
+    """The CRC hunter, which no program of examples/ uses, for the bits of either thread.  The visualizer has only the data objects of the first race, in whose payload the CRC still is, and has to name the same one.  Then it is in the rule, and the payload is what the device has meant."""
+    sent, said, found, words, parts = result = a_secret_crc(chip, t)
+    assert what_is_found(t, *result) is None
+    for data, objects in zip(parts, sent, strict=True):
+        frames, damaged = both(data, tmp_path)
+        assert not damaged and demo_cli.out_of_turn(frames) is None and all(demo_cli.anatomy(f, data, lambda text, **more: None) for f in frames)
+    meant = b"".join(sent[1])
+    assert demo_cli.tail(b"".join(f.payload for f in frames), meant) == (len(meant), 0)            # the demo finds all of it
+    rule = Rule(9.3, ("-", "data"), 0x60 | t, code="manchester", sync=0xBD, crc=found, msb=SECRET[t][1])
+    assert words == rule.words() and all(check(t, rule, words, lambda text, **more: None) for check in (demo_cli.ends, demo_cli.twins))
+
+    mine, report = [f for f in Parser().feed(parts[0]) if f.payload and not f.merged], str(tmp_path / "crc.json")
+    assert len(mine) == 6
+    run("tools/protocol_visualizer.py", "crc", *("".join(map(str, in_order(f.payload, rule))) for f in mine), "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        seen = json.load(f)
+    assert seen["unique"] and seen["best"]["key"] == found == SECRET[t][0], seen
+
+
+HUNTED = {
+    "the hunter always takes the bits of thread 0": (1, ("proto_core.sv", "{hunt_on, hunt_t} <= hunt_d[4:3];", "{hunt_on, hunt_t} <= {hunt_d[4], 1'b0};"), "no CRC is ruled out"),
+    "a CRC-16 that is sent inverted leaves something else": (0, ("crc_hunter.sv", "{16'hF0B8, 16'h300B,", "{16'hF0B9, 16'h300B,"), "every CRC is ruled out"),
+    "the bits in front of a frame count": (1, ("crc_hunter.sv", "end else if (arm || start) begin\n                zeros", "end else if (arm) begin\n                zeros"), "every CRC is ruled out"),
+    "a CRC-8 is not taken off": (1, ("proto_race.sv", "!proof ? 2'd0 : crc_id[l] == 2'd1 ? {1'b0, !cut[l]} :", "!proof ? 2'd0 : crc_id[l] == 2'd1 ? 2'd0 :"), "the second race"),
+}
+
+
+@pytest.mark.parametrize("name", HUNTED)
+def test_a_mistake_in_the_hunt_for_a_crc_is_noticed(name, tmp_path):
+    """The controls, each with the one verdict that it has to get."""
+    t, change, what = HUNTED[name]
+    assert what_is_found(t, *a_secret_crc(build(str(tmp_path), *change), t)) == what
+
+
 # ------------------------------------------------------------------ TS overflows, and then there is a long silence
 SILENCE = 200_000                                       # microseconds, three times 65,536 and a little
 

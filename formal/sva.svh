@@ -50,6 +50,9 @@
 `ifdef AGAIN_MOST                           // and here
 `define NO_REACH
 `endif
+`ifdef VERDICT_ALONE                        // `learner` has the covers of learner_props.sv; verdict_props.sv has its own
+`define NO_REACH
+`endif
 `ifdef NO_REACH
 `define REACH(NAME, B)
 `else

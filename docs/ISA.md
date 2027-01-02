@@ -336,10 +336,11 @@ It watches `ui0`–`ui3` after the synchroniser. Without knowing a protocol it s
 | mode 0, single | none of these |
 | role frame | at least 15/16 of the edges of the busiest pin fall into one level of this pin, and it has at most a quarter as many edges |
 | line code 2, `MANCH` | runs of one and two symbols, at least 1/8 of two, at most 1/16 of longer ones; pauses do not count. The symbol is half a bit |
-| line code 3, `USB` | after a pause of ten symbols or more come six runs of one symbol and a longer one, the SYNC, and no burst begins in another way. A single pulse between two pauses is no burst |
+| line code 3, `USB` | after a pause of ten symbols or more come six runs of one symbol and a longer one, the SYNC, and no burst begins in another way. A single pulse between two pauses is no burst, and neither are up to six runs of one symbol that end with a pause |
 | credible | at least 16 edges, 1/8 of the runs last one symbol, some run was measured from end to end (less than 2^16 clocks), and the first average had four runs, or 2^15 clocks |
 
 * The line code has the numbers of `cfg` 12:11, so a program can shift it there. NRZI without a SYNC cannot be told from plain levels, and is reported as 0.
+* If several pins could be the partner, or are the busiest one at the same time, it is the lowest of them.
 * Clocked has priority. Data of an SPI bus that look like its clock, or an inverted copy of a clock, are still in `pairs`.
 * The symbol is an average over the runs that are not pauses, without rounding, up to 2^16 clocks or 255 symbols in all. For clocked signals it is the shorter phase of the clock.
 * A pin has to keep a new level for two clocks, else it was a glitch. The two pins of a pair may change one clock apart.

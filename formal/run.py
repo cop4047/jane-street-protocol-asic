@@ -89,6 +89,7 @@ PROOFS = {
     "chip": Proof(CHIP, [CHIP + ".v", "proto_rst_sync.sv", "proto_host_spi.sv", *CORE], ["any_program.sv", "core_env.sv", "fifo_props.sv", "host_props.sv", "top_props.sv"], cover=56, define="IN_TOP", search=False),
     "dpll": Proof("proto_dpll", ["proto_dpll.sv"], ["dpll_props.sv"], cover=24),
     "learner": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv"], cover=160, define="IN_LEARNER", witness="WITNESS", search=False),
+    "verdict": Proof("proto_learner", ["proto_learner.sv", "proto_dpll.sv"], ["learner_props.sv", "dpll_props.sv", "verdict_props.sv"], cover=1000, define="IN_LEARNER -D VERDICT_ALONE", witness="VERDICT_SIGNAL", search=False, engine="smtbmc bitwuzla"),      # and which answer it is
     **{f"bridge_ref{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r}) for r in (0, 1, 2)},
     **{f"bridge_lazy{r}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"REG": r, "STALL": 3}) for r in (0, 1, 2)},
     # controls: these have to fail, and at this assertion
@@ -158,12 +159,9 @@ def prove(name, src, base):
 
 
 # ------------------------------------------------------------------ do the proofs notice a change?  The changes are those of tb/mutation_test.py.
-JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["learner"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["event", "alu", "timer", "handshake"],
+JUDGES = {"proto_fifo.sv": ["fifo_8"], "proto_dpll.sv": ["dpll"], "proto_learner.sv": ["verdict"], "proto_host_spi.sv": ["host"], "proto_thread.sv": ["event", "alu", "timer", "handshake"],
           "do_stream.sv": ["stream"], "proto_race.sv": ["race"], "rule_dict.sv": ["dict"], "crc_hunter.sv": ["hunter"], "proto_imem.sv": ["imem"], "thread_bridge.sv": ["bridge", "bridge_counts"],
           "proto_core.sv": ["core"], CHIP + ".v": ["chip"]}
-# proto_learner.sv: only the lines that measure, count and take the steps, not
-# the comparisons that make the verdict
-SCOPE = {"proto_learner.sv": r"\b(unit_n|unit_d|fn|fd|rc|tm|total|fits|last|ticks|un|clocks|units|counting|restart|refind|synced|waited|w0|w1|hm|hg) *(<=|=[^=])|\bstate *<=|\bdone *<=|\bk *<=|m\[4\*i|q\[p\]"}
 
 
 # Mistakes that reviews put to these proofs; earlier versions let nearly all of them pass.  Each of them has to break the proof that is named.
@@ -532,6 +530,19 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "the CRC of a frame begins with SLOT": ("damage", "do_stream.sv", "if (idx >= 4'd2) crc", "if (idx >= 4'd3) crc"),
     "the CRC of a frame has no term x": ("damage", "do_stream.sv", "(crc8[7] ? 8'h07 : 8'h00)", "(crc8[7] ? 8'h05 : 8'h00)"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
+    # which answer the learner gives: `learner` passes with every one of these
+    "no pair of pins is differential": ("verdict", "proto_learner.sv", "wire       is_diff = alike && ", "wire       is_diff = 1'b0 && "),
+    "two pins are a pair if half of the edges agree": ("verdict", "proto_learner.sv", "wire       is_same = alike && ({eb - qk, 2'b00} <= {2'b00, eb});", "wire       is_same = alike && ({1'b0, eb - qk, 1'b0} <= {2'b00, eb});"),
+    "a frame signal may have half as many edges as the clock": ("verdict", "proto_learner.sv", "({ej, 2'b00} <= {2'b00, ep});", "({1'b0, ej, 1'b0} <= {2'b00, ep});"),
+    "a clock has to be even at both levels": ("verdict", "proto_learner.sv", "({w0, 4'b0000} <= {4'b0000, ep}) || ({w1,", "({w0, 4'b0000} <= {4'b0000, ep}) && ({w1,"),
+    "runs of any length are Manchester": ("verdict", "proto_learner.sv", "is_manch = ({hm, 4'b0000} <= {4'b0000, ep}) && ", "is_manch = "),
+    "one SYNC makes USB of any signal": ("verdict", "proto_learner.sv", "is_usb   = sync && !syncbad;", "is_usb   = sync;"),
+    "an answer without single symbols is credible": ("verdict", "proto_learner.sv", " && ({ones, 3'b000} >= {3'b000, ep});", ";"),
+    "edges count while the other pin is high": ("verdict", "proto_learner.sv", "(i == j || !now[i])", "(i == j || now[i])"),
+    "the last of several partners of a clock is taken": ("verdict", "proto_learner.sv", "if (!is_frame && clocked && mode != CLOCKED) begin", "if (!is_frame && clocked) begin"),
+    "the learner looks at all pins": ("verdict", "proto_learner.sv", "mask  <= (arm_mask == 4'd0) ? 4'd15 : arm_mask;", "mask  <= 4'd15;"),
+    "the highest of several busy pins is taken": ("verdict", "proto_learner.sv", "busy[0] ? 2'd0 : busy[1] ? 2'd1 : busy[2] ? 2'd2 : 2'd3;", "busy[3] ? 2'd3 : busy[2] ? 2'd2 : busy[1] ? 2'd1 : 2'd0;"),
+    "a busier pin takes over although this one has 96 edges": ("verdict", "proto_learner.sv", "!(ep[7] || (ep[6] && ep[5]));", "!ep[7];"),
 }
 
 
@@ -585,8 +596,7 @@ def mutate(src, names, text_filter, jobs):
     for file in JUDGES:
         if os.path.exists(os.path.join(src, file)) and (not names or set(names) & set(JUDGES[file])):
             for n, what, text in mt.mutants(file):
-                line = re.sub(r"//.*", "", text.split("\n")[n - 1])
-                if mt.wanted(text_filter, what) and (what.startswith("port ") or re.search(SCOPE.get(file, ""), line)):
+                if mt.wanted(text_filter, what):
                     work.append((file, n, what, text))
 
     def one(job):

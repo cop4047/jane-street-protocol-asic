@@ -3,7 +3,7 @@
 //
 //   unit_n <= unit_d in every state     its own time base never leaves the contract of proto_dpll, nor does that of a thread that copies the two numbers
 //   credible                            is said only of a finished answer, and never of a symbol 0/0
-//   LEARN_STOP                          has its answer at most 12 clocks later
+//   LEARN_STOP                          has its answer at most 12 clocks later: in the next one, and not credible, if no run of the last measurement has begun; else that measurement is judged
 //   no counter wraps, and no subtraction in EVAL goes below zero
 //
 // It does not say that the answer is right.  That is statistics (docs/ISA.md, section 6); for that there are tb/test_units.py and tb/adversary.py.
@@ -76,6 +76,7 @@ module learner_props (
         else if (stop || waited != '0)          waited <= waited + 4'(waited != 4'd15);
     `IF_THEN(a_answer, waited != '0 && !done, state == EVAL && waited <= k + 4'd1)
     `ALWAYS(a_bound, waited <= 4'd12)
+    `IF_NEXT(a_which, stop && !arm && !(state inside {IDLE, EVAL}), $past(state == MEAS && synced) ? state == EVAL : state == IDLE && done && !result[8])
     `ALWAYS(a_state, state <= EVAL && (k == '0 || state == EVAL) && k <= 4'd10)
     `IF_THEN(a_done, done, state == IDLE)
 

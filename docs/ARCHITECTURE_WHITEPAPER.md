@@ -148,7 +148,7 @@ A program can set 0 < *d* < *n*. Then there is a tick in every clock, the first 
 | `imem` | `proto_imem` with IHP's model of the SRAM | Any word is the last one written to it, it comes a clock after its address, and a write leaves the output as it is | – |
 | `chip` | the top level | The host link and the core get the same signals from each other; SCK, MOSI, CS#, MISO and all other pins are where HOST.md says; the reset ends in step with the clock, two clocks late | – |
 | `dpll` | `proto_dpll` | Section 3; the time between two ticks is one of the two whole numbers next to *d/n*. Also what happens outside the contract. Free *n*, *d*, loads and resets in every clock | reset at the start |
-| `learner` | `proto_learner` with its `proto_dpll`, any levels in every clock | `unit_n` ≤ `unit_d` in every state, so neither its own time base nor that of a thread that copies the two numbers leaves the contract. "Credible" is said only of a finished answer and never of 0/0. The symbol is the sum of the clocks by the sum of the units of all whole runs but the pauses, as far as they fit. `LEARN_STOP` is answered within 12 clocks. The answer is that quotient, unless a clock was found, and it says "done" and "busy" when that is so. None of the counts behind the verdict wraps, and no subtraction in it goes below zero | reset at the start |
+| `learner` | `proto_learner` with its `proto_dpll`, any levels in every clock | `unit_n` ≤ `unit_d` in every state, so neither its own time base nor that of a thread that copies the two numbers leaves the contract. "Credible" is said only of a finished answer and never of 0/0. The symbol is the sum of the clocks by the sum of the units of all whole runs but the pauses, as far as they fit. `LEARN_STOP` is answered within 12 clocks: at once, and not as credible, if no run of the last measurement has begun, and else by judging that measurement. The answer is that quotient, unless a clock was found, and it says "done" and "busy" when that is so. None of the counts behind the verdict wraps, and no subtraction in it goes below zero | reset at the start |
 | `bridge_ref0` … `2`, `bridge_lazy0` … `2` | six reference bridges, **not part of the chip** | With room for 0, 1 and 2 bytes, at once or after up to 3 clocks of hesitation on each side, they keep the contract of section 4.4, and share both FIFOs with the host | reset at the start |
 
 ### 4.1 "Any byte" without a shadow FIFO
@@ -257,7 +257,7 @@ For `do_stream.sv`, `proto_learner.sv` and 8 changes of `proto_race.sv` "counter
 
 As long as the `dpll` proof assumed *n* ≤ *d*, two changes went unnoticed, and an earlier version of this paper explained that they make no difference. They do, outside the assumption. It is gone now, and so are they.
 
-The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 332, of which 71 came with J8, 5 with the SRAM of J9 and 83 with the last seventeen extensions. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
+The third check is `run.py --faults`: mistakes with a name, such as "a halted thread forgets its errors" or "the run bits are swapped", each of which has to break the proof that is responsible for it. There are 334, of which 71 came with J8, 5 with the SRAM of J9 and 85 with the last eighteen extensions. Most of the others were found by searching for changes that *no* proof would notice, and each search was made on proofs that had passed until then:
 
 | Search | Tried | Passed unnoticed |
 |---|---:|---:|
@@ -553,6 +553,9 @@ What was missing was at the other end. No test had taken the RTL over the overfl
 **A twenty-third round** found no bounded proof either, and `tests/test_sources.py` keeps it so: a proof of `formal/run.py` that has to pass is asked for an induction and its covers, and only a control for a search up to a depth. Nothing was added to the proofs.
 Of the demo only `stream` had seen the RTL. `learn` and `rules` do now, and the visualizer reads the same pins and the same words, and both sides of a bridge (docs/VERIFICATION.md, "From the pins to the three programs"). The chip was right.
 
+**A twenty-fourth round** found no bounded proof, as before, but one that said too little. `learner` proved that `LEARN_STOP` is answered within 12 clocks, and not with what. A learner that judges a measurement without a single run passed it, and so did the test that was written for stops at a bad moment; of ten tests of the units that were tried with it, two noticed, those with random and with extreme inputs. The second model had named that change when it was asked what the new end-to-end tests would pass.
+The proof says now which answer comes, by induction. The change is one of the faults, and so is a stop that is lost in the clock of the sixteenth edge, which the proof had noticed before. Both have a way from the reset. The new tests are about the pins and the stop of the learner and about CRC-5 and CRC-15 in a race. The chip was right. The first version of the tests was not: it asked `race.s` for Manchester words of 5 bits, which docs/FIRMWARE.md excludes, and for a rate within 1 % from a signal with pauses of a part of a symbol.
+
 **What went wrong on the way, and what noticed it**
 
 | Mistake | Noticed by |
@@ -601,7 +604,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 ```
 python3 formal/run.py                          # all proofs; OSS CAD Suite on the PATH or in $OSS_CAD_SUITE
 python3 formal/run.py core --src DIR           # one proof, on another copy of the RTL
-python3 formal/run.py --faults                 # 332 known mistakes, each has to break its proof
+python3 formal/run.py --faults                 # 334 known mistakes, each has to break its proof
 python3 formal/run.py --engine "smtbmc bitwuzla"    # the same with another solver
 python3 formal/run.py race --engine "abc pdr"  # one proof without induction; section 4.5 says for which ones that ends
 python3 formal/run.py --mutate timer           # do the proofs notice changes?

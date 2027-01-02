@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 from collections import deque
+from dataclasses import replace
 
 import pytest
 
@@ -22,7 +23,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import asm  # noqa: E402
 import demo_cli  # noqa: E402
 import do_parser  # noqa: E402
-from board import Listener, Talk, bridge_rules, uart_decode, words_of  # noqa: E402
+from board import Listener, Talk, bridge_rules, in_order, textbook_crc, uart_decode, words_of  # noqa: E402
 from do_parser import Parser  # noqa: E402
 from rules import Rule  # noqa: E402
 from signals import Board  # noqa: E402
@@ -401,6 +402,121 @@ def test_a_mistake_in_the_learner_or_the_dictionary_is_noticed(name, tmp_path, m
     assert code == 1 and [x.get("signal", x["kind"]) for x in wrong] == what
     if part == "rules":
         assert list(wrong[0]["seen"]) == ["old", "half a rule", "new"]          # and not for want of a look at the slot in time
+
+
+# ------------------------------------------------------------------ the two orders to the learner that the demo never gives: these pins only, and answer now
+STOP = 2                                                # examples/learn.s: 1 + 16 * pins begins, 2 ends
+
+
+def asked(program, tape, talks, pins=0, stop=None):
+    """(the answer, the clock in which the recording has the order to stop, or None).  With `stop` nothing may come before it: an answer that is there without the order says nothing about it."""
+    rtl = Turns(program, f"+vcd={tape}")
+    rtl.load("learn.s")
+    rtl.step()
+    rtl.attach([talk(rtl.c + 400) for talk in talks])
+    rtl.to_chip[0].append(demo_cli.LEARN_ARM | pins << 4)
+    if stop is not None:
+        rtl.step(stop)
+        while rtl.events:
+            rtl.step(320)
+        assert not rtl.from_chip[0], "it has answered by itself"
+        stop = rtl.c
+        rtl.to_chip[0].append(STOP)
+    there = rtl.until(lambda: len(rtl.from_chip[0]) == 8, 100_000 if stop is None else 100)
+    rtl.close()
+    return (rtl.from_chip[0] if there else None), stop
+
+
+def verdict_by_order(tape, *order):
+    report = tape + ".json"
+    if os.path.exists(report):                          # or an old one could be read again
+        os.remove(report)
+    run("tools/protocol_visualizer.py", "learn", tape, "--signal", "ui_in[3:0]", "--json-out", report, *order)
+    with open(report, encoding="utf-8") as f:
+        return json.load(f)
+
+
+CALM, BUSY = Rule(41.3, ("-", "-", "data")), Rule(13.7, ("data",))      # without pauses, as in the demo: those of a part of a symbol make the symbol longer, docs/ISA.md, section 6, here by up to 1.3 %
+
+
+OTHERS = Rule(19.1, ("-", "data")), Rule(27.9, ("-", "-", "-", "data"))
+
+
+def four_uarts(program, tape, pins):
+    rng = random.Random(17)
+    return asked(program, tape, [lambda t: Talk(rng, CALM, [[rng.getrandbits(8)] for _ in range(90)], t, gap=(0, 0)), lambda t: Talk(rng, BUSY, [[rng.getrandbits(8)] for _ in range(270)], t, gap=(0, 0)),
+                                 *(lambda t, rule=rule: Talk(rng, rule, [[rng.getrandbits(8)] for _ in range(130)], t, gap=(0, 0)) for rule in OTHERS)], pins)[0]
+
+
+def the_same_answer(seen, answer):
+    """All but the two numbers of the rate, which depend on the clock of the order to begin."""
+    registers = seen["raw_registers"]
+    return (registers["learn"], registers["roles"], registers["pairs"]) == (answer[0] | answer[1] << 8, answer[2], pairs_of(answer))
+
+
+def what_is_measured(answer, rule):
+    """What is wrong with this answer, if the chip was asked for the device with this rule; or None."""
+    if answer is None:
+        return "no answer"
+    lo, hi, roles, p_lo, p_hi, n, d_lo, d_hi = answer
+    if hi != 0x81:                                      # done, not busy any more, and credible
+        return "not credible"
+    pin = rule.pins.index("data")
+    if lo >> 4 & 3 != pin or not .99 < (d_lo | d_hi << 8) / n / float(rule.clocks) < 1.01:
+        return "another device"
+    return None if roles >> 2 * pin & 3 == 2 and not (lo & 0xCF or p_lo or p_hi) else "the verdict"
+
+
+def test_the_learner_looks_only_at_the_pins_it_is_told(chip, tmp_path):
+    """Four UARTs that have nothing to do with each other.  Without an order for the pins the busiest one is measured; with one the slowest, and the other three pins count as quiet.  The visualizer says the same of the recording, with --mask."""
+    for pins, rule in ((0, BUSY), (1 << 2, CALM)):
+        tape = str(tmp_path / f"pins{pins}.vcd")
+        answer = four_uarts(chip, tape, pins)
+        assert what_is_measured(answer, rule) is None, answer
+        assert answer[2] == (2 << 4 if pins else 0xAA)
+        seen = verdict_by_order(tape, "--mask", str(pins))
+        assert the_same_answer(seen, answer) and abs(seen["symbol_clocks"] / float(rule.clocks) - 1) < .01
+
+
+def a_short_message(program, tape, size=24):
+    rng = random.Random(8)
+    return asked(program, tape, [lambda t: Talk(rng, CALM, [[rng.getrandbits(8)] for _ in range(size)], t, gap=(0, 0))], stop=2000)
+
+
+def test_the_learner_answers_when_it_is_told_to(chip, tmp_path):
+    """A device that says too little and is silent then: no answer for ever, docs/ISA.md, section 6, until the host asks for one.  It is as good as any other, and the visualizer has it for the same clock.  A line that has said nothing at all gets an answer, too: not credible."""
+    tape = str(tmp_path / "short.vcd")
+    answer, stop = a_short_message(chip, tape)
+    assert what_is_measured(answer, CALM) is None, answer
+    seen = verdict_by_order(tape, "--stop-cycle", str(stop))
+    assert answer[2] == 2 << 4 and the_same_answer(seen, answer) and abs(seen["symbol_clocks"] / float(CALM.clocks) - 1) < .01      # the chip has the order some hundred clocks later, by SPI, and the line has been still since
+    assert not verdict_by_order(tape)["done"], "it would have had an answer without the order"
+
+    tape = str(tmp_path / "silent.vcd")
+    answer, stop = a_short_message(chip, tape, 0)
+    assert what_is_measured(answer, CALM) == "not credible" and answer[1] >> 7 and answer[2] == 0
+    seen = verdict_by_order(tape, "--stop-cycle", str(stop))
+    assert seen["done"] and not seen["credible"] and seen["raw_registers"]["roles"] == 0
+    assert not verdict_by_order(tape)["done"]
+
+
+ORDERS = {
+    "all pins are looked at": ("mask  <= (arm_mask == 4'd0) ? 4'd15 : arm_mask;", "mask  <= 4'd15;", "another device"),
+    "two pins are always looked at": ("mask  <= (arm_mask == 4'd0) ? 4'd15 : arm_mask;", "mask  <= (arm_mask == 4'd0) ? 4'd15 : arm_mask | 4'b1010;", "another device"),
+    "the order to stop is lost": ("if (stop && state != EVAL) begin", "if (1'b0) begin", "no answer"),
+    "the order to stop throws the measurement away": ("if (state == MEAS && synced)\n", "if (1'b0)\n", "not credible"),
+}
+
+
+@pytest.mark.parametrize("name", ORDERS)
+def test_an_order_that_is_not_obeyed_is_noticed(name, tmp_path):
+    """The controls, each with the one verdict that it has to get."""
+    old, new, what = ORDERS[name]
+    wrong, tape = build(str(tmp_path), "proto_learner.sv", old, new), str(tmp_path / "pins.vcd")
+    if "pins" in name:
+        assert what_is_measured(four_uarts(wrong, tape, 1 << 2), CALM) == what
+    else:
+        assert what_is_measured(a_short_message(wrong, tape)[0], CALM) == what
 
 
 # ------------------------------------------------------------------ a short race, recorded by the simulator
@@ -923,6 +1039,95 @@ def test_a_broken_object_that_is_taken_is_noticed(name, tmp_path):
     """The controls."""
     change, what = REFUSED[name]
     assert what_is_refused(*broken_objects(build(str(tmp_path), *change))) == what
+
+
+# ------------------------------------------------------------------ CRCs that are no whole bytes
+# One signal but for the CRC and the order of the bits: the same pin, rate and sync header, which is the same from both ends.  So nothing but the CRC can tell the race which slot is right.
+ODD_CRCS = {slot: Rule(9.3, ("data",), 0x50 | slot, code="manchester", sync=0xBD, crc=crc, msb=msb) for slot, crc, msb in ((0, "crc5+ones+inv", False), (2, "crc15", True), (4, "crc5", True), (6, "crc15+ones+inv", False))}
+WHOLE = {0: 5, 2: 15}                                   # of these devices each message has whole bytes with its CRC, as a token of USB has with 11 bits; of the others without it
+
+
+def words_on_the_wire(bits, rule):
+    """The whole words of a frame with its CRC, by the textbook.  docs/ISA.md, section 7, takes off a CRC of 8 or 16 bits and no other, so these are the payload; a rest of less than a word is none."""
+    bits = bits + textbook_crc(bits, rule.crc)
+    return bytes(sum(b << (7 - i if rule.msb else i) for i, b in enumerate(bits[at:at + 8])) for at in range(0, len(bits) - 7, 8))
+
+
+def odd_crcs(program):
+    """Four devices, one after the other.  ({slot: what of each message has to arrive}, the words of each slot as a program reads them, the bytes on uo6)"""
+    rng, chip, talks = random.Random(1), Rtl(program), {}
+    demo_cli.fill(chip, {slot: ODD_CRCS.get(slot) for slot in range(8)})
+    chip.load("race.s")
+    at = chip.c + 400
+    for slot, rule in ODD_CRCS.items():
+        messages = [[rng.getrandbits(1) for _ in range(8 * rng.randrange(4, 7) - WHOLE.get(slot, 0))] for _ in range(20)]
+        talks[slot] = Talk(rng, replace(rule, bits=1), messages, at, gap=(10, 20))        # bit by bit, so a message can have any length
+        at = talks[slot].end + 2000
+    chip.levels[0] = 0
+    chip.attach(talks.values())
+    chip.step(int(at) + 3000 - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    line = chip.uo6[chip.uo6.index(1):]
+    chip.racing = False
+    words = {slot: demo_cli.read_back(chip, slot) for slot in ODD_CRCS}
+    chip.close()
+    return {slot: [words_on_the_wire(o, ODD_CRCS[slot]) for o in talk.objects] for slot, talk in talks.items()}, words, bytes(uart_decode(line, BIT)[0])
+
+
+def what_the_crcs_let_through(sent, data):
+    """What is wrong with these bytes, or None.  Each slot leads once, in the order of the devices, and has sent all objects of its own from some point of the first 15 on, a frame for each behind the first one, and nothing else."""
+    parser = Parser()
+    frames = parser.feed(data)
+    if parser.skipped or parser.damaged or parser.buf or any((f.lane, f.do_id, f.mode, f.lost) != (0, ODD_CRCS[f.slot].do_id, "single", False) for f in frames):
+        return "the line"
+    if [f.slot for f in frames if f.won] != list(sent):
+        return f"the leads: {[f.slot for f in frames if f.won]}"
+    for slot, objects in sent.items():
+        mine = [f for f in frames if f.slot == slot and f.payload]
+        if not any(b"".join(f.payload for f in mine) == b"".join(objects[i:]) for i in range(15)):
+            return f"the payload of slot {slot}"
+        if any(f.merged != f.won for f in mine) or not all(f.payload in objects for f in mine if not f.won):
+            return f"the objects of slot {slot}"
+    return None
+
+
+def test_a_crc_that_is_no_whole_byte(chip, tmp_path):
+    """CRC-5 and CRC-15, which the demo does not have.  The race finds each slot by its CRC alone.  The bits of such a CRC stay in the payload, and where these are whole bytes, the visualizer names the CRC from the data objects of the RTL: which of 16, and no other."""
+    sent, words, data = odd_crcs(chip)
+    assert what_the_crcs_let_through(sent, data) is None
+    frames, damaged = both(data, tmp_path)
+    assert not damaged and demo_cli.out_of_turn(frames) is None
+    said = []
+    for slot, rule in ODD_CRCS.items():
+        assert words[slot] == rule.words()
+        for check in demo_cli.ends, demo_cli.twins:     # what the demo asks about the CRC of a rule, with the words of the RTL
+            assert check(slot, rule, words[slot], lambda text, **more: said.append(more)), (slot, said[-1])
+        mine = [f for f in frames if f.slot == slot and f.payload and not f.won]
+        assert len(mine) >= 4 and all(demo_cli.anatomy(f, data, lambda text, **more: None) for f in mine)
+        if slot in WHOLE:
+            report = str(tmp_path / f"crc{slot}.json")
+            run("tools/protocol_visualizer.py", "crc", *("".join(map(str, in_order(f.payload, rule))) for f in mine), "--json-out", report)
+            with open(report, encoding="utf-8") as f:
+                seen = json.load(f)
+            assert seen["unique"] and seen["best"]["key"] == rule.crc and seen["frames_judged"] == min(len(mine), 15), seen
+    assert len(said) == 8
+
+
+ODD = {
+    "a CRC-15 has another polynomial": (("rule_dict.sv", "{16'h8408, 16'h4CD1, 16'h00E0, 16'h0014};      // as in", "{16'h8408, 16'h4CD3, 16'h00E0, 16'h0014};      // as in"), "the leads: [0, 4]"),
+    "a CRC-5 that is sent inverted leaves something else": (("rule_dict.sv", "16'h00CF, 16'h0006};", "16'h00CF, 16'h0007};"), "the leads: [2, 4, 6]"),
+    "a CRC-15 that is sent inverted leaves something else": (("rule_dict.sv", "{16'hF0B8, 16'h300B,", "{16'hF0B8, 16'h300A,"), "the leads: [0, 2, 4]"),
+    "a CRC-15 is taken off as if it had 8 bits": (("proto_race.sv", "crc_id[l] == 2'd3 ? {!cut[l], cut[l]} : 2'd0;", "crc_id[l] == 2'd3 ? {!cut[l], cut[l]} : {1'b0, crc_id[l] == 2'd2};"), "the payload of slot 2"),
+    "a CRC-5 is taken off as if it had 8 bits": (("proto_race.sv", "crc_id[l] == 2'd3 ? {!cut[l], cut[l]} : 2'd0;", "crc_id[l] == 2'd3 ? {!cut[l], cut[l]} : {1'b0, crc_id[l] == 2'd0};"), "the payload of slot 0"),
+}
+
+
+@pytest.mark.parametrize("name", ODD)
+def test_a_mistake_in_such_a_crc_is_noticed(name, tmp_path):
+    """The controls: a slot whose CRC is wrong never leads, and a word too few is missed."""
+    change, what = ODD[name]
+    sent, _, data = odd_crcs(build(str(tmp_path), *change))
+    assert what_the_crcs_let_through(sent, data) == what
 
 
 # ------------------------------------------------------------------ TS overflows, and then there is a long silence

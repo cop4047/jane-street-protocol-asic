@@ -412,6 +412,40 @@ def _parse_crc_spec(raw):
     raise SpecError(f"crc specification must be a string, got {raw!r}")
 
 
+def _require_mapping(raw, key):
+    val = raw.get(key)
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise SpecError(f"'{key}' section must be a mapping/object, got {type(val).__name__}")
+    return dict(val)
+
+
+def _to_int(val, what):
+    if isinstance(val, bool):
+        raise SpecError(f"{what} must be an integer, got boolean {val!r}")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val.strip(), 0)
+        except ValueError:
+            pass
+    raise SpecError(f"{what} must be an integer, got {val!r}")
+
+
+def _to_float(val, what):
+    if isinstance(val, bool) or not isinstance(val, (int, float, str, Fraction)):
+        raise SpecError(f"{what} must be numeric, got {val!r}")
+    try:
+        out = float(val)
+    except ValueError:
+        raise SpecError(f"invalid {what} '{val}'") from None
+    if not math.isfinite(out):
+        raise SpecError(f"{what} must be finite, got {val!r}")
+    return out
+
+
 def _to_fraction(val, what):
     if isinstance(val, bool) or not isinstance(val, (int, float, str, Fraction)):
         raise SpecError(f"{what} must be numeric, got {val!r}")
@@ -436,18 +470,18 @@ def normalize_spec(raw):
         raise SpecError(f"unsupported protocol '{proto_raw}'; expected one of {sorted(PROTOCOLS)}")
     protocol = "clocked" if proto_raw == "spi" else proto_raw
 
-    clock_hz = int(raw.get("clock_hz", DEFAULT_CLK))
+    clock_hz = _to_int(raw.get("clock_hz", DEFAULT_CLK), "clock_hz")
     if clock_hz <= 0:
         raise SpecError(f"clock_hz must be positive, got {clock_hz}")
 
-    timing_in = dict(raw.get("timing") or {})
-    framing_in = dict(raw.get("framing") or {})
-    pins_in = dict(raw.get("pins") or {})
-    dict_in = dict(raw.get("dictionary") or {})
-    val_in = dict(raw.get("validation") or {})
+    timing_in = _require_mapping(raw, "timing")
+    framing_in = _require_mapping(raw, "framing")
+    pins_in = _require_mapping(raw, "pins")
+    dict_in = _require_mapping(raw, "dictionary")
+    val_in = _require_mapping(raw, "validation")
 
     # Normalize framing
-    bits_per_word = int(framing_in.get("bits_per_word", 8))
+    bits_per_word = _to_int(framing_in.get("bits_per_word", 8), "framing.bits_per_word")
     if not 1 <= bits_per_word <= 16:
         raise SpecError(f"bits_per_word must be 1..16, got {bits_per_word}")
 
@@ -457,7 +491,7 @@ def normalize_spec(raw):
         raise SpecError(f"bit_order must be 'msb' or 'lsb', got '{bit_order}'")
 
     default_idle = 1 if protocol in ("uart", "nrzi", "usb") else 0
-    idle_level = int(framing_in.get("idle_level", default_idle))
+    idle_level = _to_int(framing_in.get("idle_level", default_idle), "framing.idle_level")
     if idle_level not in (0, 1):
         raise SpecError(f"idle_level must be 0 or 1, got {idle_level}")
 
@@ -477,11 +511,13 @@ def normalize_spec(raw):
 
     differential = bool(framing_in.get("differential", False))
     default_sync = 0xD5 if protocol == "manchester" else (0x80 if protocol in ("nrzi", "usb") else 0)
-    sync_header = int(framing_in.get("sync_header", default_sync))
+    sync_header = _to_int(framing_in.get("sync_header", default_sync), "framing.sync_header")
     if not 0 <= sync_header <= 255:
         raise SpecError(f"sync_header must be 0..255, got {sync_header}")
     if protocol in ("nrzi", "usb") and sync_header == 0xFF:
         raise SpecError(f"{protocol} sync_header cannot be 0xFF (contains no transitions)")
+    if protocol == "manchester" and sync_header == 0:
+        raise SpecError("manchester sync_header cannot be 0x00 (conflicts with idle line)")
 
     crc = _parse_crc_spec(framing_in.get("crc", ""))
     if crc is not None and protocol in ("pulse_width", "uart"):
@@ -491,9 +527,9 @@ def normalize_spec(raw):
         )
     words_per_frame = framing_in.get("words_per_frame")
     if words_per_frame is not None:
-        words_per_frame = int(words_per_frame)
-        if words_per_frame <= 0:
-            raise SpecError(f"words_per_frame must be positive, got {words_per_frame}")
+        words_per_frame = _to_int(words_per_frame, "framing.words_per_frame")
+        if not 1 <= words_per_frame <= 0xFFFF:
+            raise SpecError(f"words_per_frame must be 1..65535, got {words_per_frame}")
 
     framing = {
         "bits_per_word": bits_per_word,
@@ -504,10 +540,10 @@ def normalize_spec(raw):
         "differential": differential,
         "sync_header": sync_header,
         "words_per_frame": words_per_frame,
-        "stop_bits": int(framing_in.get("stop_bits", 1)),
+        "stop_bits": _to_int(framing_in.get("stop_bits", 1), "framing.stop_bits"),
         "parity": str(framing_in.get("parity", "none")).strip().lower(),
-        "preamble_bits": int(framing_in.get("preamble_bits", 16)),
-        "eof_idle_symbols": int(framing_in.get("eof_idle_symbols", 8)),
+        "preamble_bits": _to_int(framing_in.get("preamble_bits", 16), "framing.preamble_bits"),
+        "eof_idle_symbols": _to_int(framing_in.get("eof_idle_symbols", 8), "framing.eof_idle_symbols"),
     }
     if framing["stop_bits"] not in (1, 2):
         raise SpecError(f"stop_bits must be 1 or 2, got {framing['stop_bits']}")
@@ -515,6 +551,11 @@ def normalize_spec(raw):
         raise SpecError(f"parity must be 'none', 'even', or 'odd', got '{framing['parity']}'")
     if protocol == "uart" and framing["bits_per_word"] < 5:
         raise SpecError("uart bits_per_word must be 5..16")
+    if protocol == "manchester":
+        if not 1 <= framing["preamble_bits"] <= 64:
+            raise SpecError(f"manchester preamble_bits must be 1..64, got {framing['preamble_bits']}")
+        if not 3 <= framing["eof_idle_symbols"] <= 0xFFFF:
+            raise SpecError(f"manchester eof_idle_symbols must be 3..65535, got {framing['eof_idle_symbols']}")
 
     # Normalize timing
     timing = dict(timing_in)
@@ -558,11 +599,13 @@ def normalize_spec(raw):
         min_gap = min(t0h_ns, t1h_ns, abs(t1h_ns - t0h_ns), t0l_ns, t1l_ns)
         tol_ns = _to_fraction(timing["tolerance_ns"], "tolerance_ns") if "tolerance_ns" in timing else min_gap / 2
         reset_ns = Fraction(0)
-        if "reset_ns" in timing:
-            reset_ns = Fraction(str(timing["reset_ns"])) if timing["reset_ns"] else Fraction(0)
-        elif "reset_us" in timing:
-            reset_ns = Fraction(str(timing["reset_us"])) * 1000 if timing["reset_us"] else Fraction(0)
-        if reset_ns < 0:
+        if "reset_ns" in timing and timing["reset_ns"] not in (None, 0):
+            reset_ns = _to_fraction(timing["reset_ns"], "reset_ns")
+        elif "reset_us" in timing and timing["reset_us"] not in (None, 0):
+            reset_ns = _to_fraction(timing["reset_us"], "reset_us") * 1000
+        elif timing.get("reset_ns", 0) == 0 and timing.get("reset_us", 0) == 0:
+            reset_ns = Fraction(0)
+        else:
             raise SpecError("reset_us/reset_ns cannot be negative")
         timing = {
             "t0h_ns": t0h_ns,
@@ -589,13 +632,16 @@ def normalize_spec(raw):
             bit_clks = Fraction(clock_hz) * bp / Fraction(1_000_000_000)
         else:
             raise SpecError(f"{protocol} timing requires 'bit_rate_hz', 'bit_period_ns', or 'symbol_clocks'")
+        tol_ppm = _to_float(timing.get("tolerance_ppm", 5000.0), "timing.tolerance_ppm")
+        if tol_ppm < 0:
+            raise SpecError(f"tolerance_ppm cannot be negative, got {tol_ppm}")
         timing = {
             "bit_rate_hz": bit_rate_hz,
             "bit_clocks": bit_clks,
-            "cpol": int(timing.get("cpol", 0)),
-            "cpha": int(timing.get("cpha", 0)),
+            "cpol": _to_int(timing.get("cpol", 0), "timing.cpol"),
+            "cpha": _to_int(timing.get("cpha", 0), "timing.cpha"),
             "cs_active_low": bool(timing.get("cs_active_low", True)),
-            "tolerance_ppm": float(timing.get("tolerance_ppm", 5000.0)),
+            "tolerance_ppm": tol_ppm,
         }
         if timing["cpol"] not in (0, 1) or timing["cpha"] not in (0, 1):
             raise SpecError("clocked cpol and cpha must be 0 or 1")
@@ -627,10 +673,10 @@ def normalize_spec(raw):
             pins["tx_n"] = partner_pin
 
     # Normalize dictionary section
-    slot = int(dict_in.get("slot", 0))
+    slot = _to_int(dict_in.get("slot", 0), "dictionary.slot")
     if not 0 <= slot <= 7:
         raise SpecError(f"dictionary slot must be 0..7, got {slot}")
-    do_id = int(dict_in.get("do_id", 0x10))
+    do_id = _to_int(dict_in.get("do_id", 0x10), "dictionary.do_id")
     if not 0 <= do_id <= 255:
         raise SpecError(f"dictionary do_id must be 0..255, got {do_id}")
 
@@ -672,7 +718,9 @@ def normalize_spec(raw):
         except ValueError as e:
             raise SpecError(f"invalid validation.payload_hex: {e}") from None
     elif "payload" in val_in:
-        payload = [int(b) for b in val_in["payload"]]
+        if not isinstance(val_in["payload"], list):
+            raise SpecError("validation.payload must be a list of integers")
+        payload = [_to_int(b, "validation.payload item") for b in val_in["payload"]]
     else:
         if framing["bits_per_word"] <= 8:
             mask = (1 << framing["bits_per_word"]) - 1
@@ -682,17 +730,33 @@ def normalize_spec(raw):
             payload = [b & mask for b in base]
         else:
             mask = (1 << framing["bits_per_word"]) - 1
-            payload = [0xA53C & mask, 0x1234 & mask]
+            base = [0xA53C & mask, 0x1234 & mask]
+            if framing["words_per_frame"]:
+                base = (base * ((framing["words_per_frame"] + 1) // 2))[: framing["words_per_frame"]]
+            payload = base
     if not payload:
         raise SpecError("validation payload must not be empty")
     word_max = (1 << framing["bits_per_word"]) - 1
     if any(not 0 <= w <= word_max for w in payload):
         raise SpecError(f"validation payload values must be in 0..0x{word_max:x} for {framing['bits_per_word']}-bit words")
+    if (
+        protocol in ("clocked", "manchester", "nrzi", "usb")
+        and framing["words_per_frame"] is not None
+        and len(payload) % framing["words_per_frame"] != 0
+    ):
+        raise SpecError(
+            f"validation payload length ({len(payload)}) must be a multiple of words_per_frame ({framing['words_per_frame']})"
+        )
+    max_cycles = None
+    if "max_cycles" in val_in and val_in["max_cycles"] is not None:
+        max_cycles = _to_int(val_in["max_cycles"], "validation.max_cycles")
+        if max_cycles <= 0:
+            raise SpecError(f"validation.max_cycles must be positive, got {max_cycles}")
     validation = {
         "payload": payload,
         "loopback": bool(val_in.get("loopback", True)),
         "check_reset": bool(val_in.get("check_reset", protocol == "pulse_width" and timing.get("reset_ns", 0) > 0)),
-        "max_cycles": int(val_in["max_cycles"]) if "max_cycles" in val_in else None,
+        "max_cycles": max_cycles,
     }
 
     return ProtocolSpec(
@@ -893,23 +957,31 @@ def solve_pulse_width_timing(spec):
             k3 = m - k1 - k2
             if k3 < 2:
                 continue
+
+        pll = solve_bresenham(tq, max_n=0xFFFF, min_d=1, max_d=0xFFFF)
+        act_tq = pll.actual_clocks
+        if m == 3:
+            if math.floor(act_tq) < min_tq_compact:
+                continue
+        else:
+            if math.floor(act_tq) < min_tq_multi:
+                continue
             if fast_pull:
-                # Case A: pull happens before tick 1; after tick 1 we need 2*k3 clocks <= (k3-1)*tq
-                if k3 >= 3 and math.floor((k3 - 1) * tq) < 2 * k3:
+                # Case A: pull happens before tick 1; after tick 1 we need 2*k3 clocks <= (k3-1)*act_tq
+                if k3 >= 3 and math.floor((k3 - 1) * act_tq) < 2 * k3:
                     continue
             else:
                 # Case B: pull happens after tick 1
                 if k3 == 2:
-                    if math.floor(tq) < pull_insns + 3:
+                    if math.floor(act_tq) < pull_insns + 3:
                         continue
                 else:
-                    if math.floor(2 * tq) < pull_insns + 4:
+                    if math.floor(2 * act_tq) < pull_insns + 4:
                         continue
-                    if math.floor((k3 - 1) * tq) < pull_insns + 2 * k3:
+                    if math.floor((k3 - 1) * act_tq) < pull_insns + 2 * k3:
                         continue
 
-        pll = solve_bresenham(tq, max_n=0xFFFF, min_d=1, max_d=0xFFFF)
-        actual_tq_ns = float(pll.actual_clocks * Fraction(1_000_000_000, clk))
+        actual_tq_ns = float(act_tq * Fraction(1_000_000_000, clk))
         real_short_h = k1 * actual_tq_ns
         real_long_h = (k1 + k2) * actual_tq_ns
         real_short_l = (k2 + k3) * actual_tq_ns
@@ -1091,6 +1163,21 @@ def encode_dictionary(spec):
 
 
 # ------------------------------------------------------------------ VLIW Assembly Synthesizers
+def _pull_word_insns(bits, msb, invert=False):
+    base = (1 if (not msb or bits == 8) else 2) if bits <= 8 else (3 if (not msb or bits == 16) else 4)
+    return base + (1 if invert else 0)
+
+
+def _push_word_insns(bits, msb, invert=False):
+    if bits <= 8:
+        if msb:
+            return (1 if invert else 0) + (1 if bits < 8 else 0) + 1
+        if bits == 8:
+            return (1 if invert else 0) + 1
+        return 1 + (1 if invert else 0) + 1
+    return (1 if (not msb and bits < 16) else 0) + (1 if invert else 0) + (1 if bits < 16 else 0) + 2
+
+
 def _emit_pull_word(lines, bits, msb, invert=False):
     """Emit instructions to pull one word (1..16 bits) into OSR ready for shifting."""
     if bits <= 8:
@@ -1606,13 +1693,23 @@ def _synth_manchester(spec, tx_pll, rx_pll):
     else:
         lines.append("        pull y")
         lines.append("        beq y, 0, idle")
+    peel_tx = bits > 1 and _pull_word_insns(bits, msb, False) == 1
     lines += [
         f"        mov cfg, {' | '.join(tx_flags)}",
-        f"        mov osr, 0x{tx_preamble_val:04x}",
-        f"        mov x, {preamble}",
         "        sput pll_d, TX_D",
         "        tstart",
-        f"pre:    wait tick | {out_op} TX | djnz pre",
+    ]
+    rem_pre = preamble
+    pre_idx = 0
+    while rem_pre > 0:
+        chunk = min(rem_pre, 16)
+        lbl = "pre" if pre_idx == 0 else f"pre{pre_idx}"
+        lines.append(f"        mov osr, 0x{tx_preamble_val:04x}")
+        lines.append(f"        mov x, {chunk}")
+        lines.append(f"{lbl}:    wait tick | {out_op} TX | djnz {lbl}")
+        rem_pre -= chunk
+        pre_idx += 1
+    lines += [
         f"        mov osr, 0x{tx_sync_val:04x}",
         "        mov x, 8",
         f"shdr:   wait tick | {out_op} TX | djnz shdr",
@@ -1621,13 +1718,23 @@ def _synth_manchester(spec, tx_pll, rx_pll):
         lines.append("        crc1" if crc.init_ones else "        crc0")
     lines.append("word:")
     _emit_pull_word(lines, bits, msb, invert=False)
-    lines.append("        mov x, BITS")
-    lines.append(f"bit:    wait tick | {out_op} TX | djnz bit")
+    if peel_tx:
+        lines.append(f"        wait tick | {out_op} TX")
+        lines.append(f"        mov x, {bits - 1}")
+        lines.append(f"bit:    wait tick | {out_op} TX | djnz bit")
+    else:
+        lines.append("        mov x, BITS")
+        lines.append(f"bit:    wait tick | {out_op} TX | djnz bit")
     lines.append("        djnz y, word")
     if crc:
         lines.append("        or cfg, cfg, TXCRC")
-        lines.append(f"        mov x, {crc.width}")
-        lines.append(f"cbit:   wait tick | {out_op} TX | djnz cbit")
+        if peel_tx and crc.width > 1:
+            lines.append(f"        wait tick | {out_op} TX")
+            lines.append(f"        mov x, {crc.width - 1}")
+            lines.append(f"cbit:   wait tick | {out_op} TX | djnz cbit")
+        else:
+            lines.append(f"        mov x, {crc.width}")
+            lines.append(f"cbit:   wait tick | {out_op} TX | djnz cbit")
     lines += [
         "        wait tick | hi TX" + (f" | lo {spec.pins['tx_n']}" if diff else ""),
         f"        mov x, {eof_syms}",
@@ -1650,11 +1757,9 @@ def _synth_manchester(spec, tx_pll, rx_pll):
     ]
     if rx_sync_shift:
         lines.append(f"        shr y, isr, {rx_sync_shift}")
-        lines.append("        xor y, y, SYNC")
     else:
-        lines.append("        xor y, isr, SYNC")
-    lines.append("        and y, y, 0xFF")
-    lines.append("        bne y, 0, hunt")
+        lines.append("        and y, isr, 0xFF")
+    lines.append("        bne y, SYNC, hunt")
     if crc:
         lines.append("        crc1" if crc.init_ones else "        crc0")
     lines += [
@@ -1705,9 +1810,14 @@ def _synth_nrzi(spec, pll):
         if crc.invert:
             tx_flags.append("CRCINV")
 
+    idle = f["idle_level"]
+    idle_n = 1 - idle
+    start_edge = "fall" if idle == 1 else "rise"
+    idle_drive = f"drive TX, IDLE | drive {spec.pins['tx_n']}, {idle_n}" if diff else "drive TX, IDLE"
+
     tx_sync_val = (sync << 8) if msb else sync
     rx_sync_shift = 0 if msb else 8
-    crc_bytes = (crc.width + 7) // 8 if crc else 0
+    crc_words = (crc.width // bits) if (crc and crc.width % bits == 0) else 0
 
     lines = [
         f"; Auto-generated by toolchain/spec_compiler.py for '{spec.name}' ({spec.protocol})",
@@ -1718,6 +1828,7 @@ def _synth_nrzi(spec, pll):
         f"        .equ TX       {spec.pins['tx']}",
         f"        .equ RX       {spec.pins['rx']}",
         f"        .equ BITS     {bits}",
+        f"        .equ IDLE     {idle}",
         f"        .equ SYNC     0x{sync:02x}",
         f"        .equ PLLN     {pll.n}",
         f"        .equ PLLD     {pll.d}",
@@ -1726,7 +1837,7 @@ def _synth_nrzi(spec, pll):
         "",
         f"        ; ---- Thread 0: {lc_flag} framed transmitter",
         "        .thread 0",
-        "        hi TX" + (f" | lo {spec.pins['tx_n']}" if diff else ""),
+        f"        {idle_drive}",
         f"        mov cfg, {' | '.join(tx_flags)}",
     ]
     if crc:
@@ -1743,7 +1854,7 @@ def _synth_nrzi(spec, pll):
         lines.append("        beq y, 0, idle")
     lines += [
         f"        mov cfg, {' | '.join(tx_flags)}",
-        "        hi TX" + (f" | lo {spec.pins['tx_n']}" if diff else ""),
+        f"        {idle_drive}",
         "        sput pll_d, PLLD",
         "        tstart",
         f"        mov osr, 0x{tx_sync_val:04x}",
@@ -1770,7 +1881,7 @@ def _synth_nrzi(spec, pll):
         lines.append(f"        mov x, {crc.width}")
         lines.append(f"cbit:   wait tick | {out_op} TX | djnz cbit")
     lines += [
-        "        wait tick | hi TX" + (f" | lo {spec.pins['tx_n']}" if diff else ""),
+        f"        wait tick | {idle_drive}",
         "        mov x, 4",
         "gap:    wait tick | djnz gap",
         "        jmp idle",
@@ -1785,18 +1896,16 @@ def _synth_nrzi(spec, pll):
         "        sput pll_n, PLLN",
         "        sput pll_d, PLLD",
         "        tstart",
-        "rxidle: wait high RX | in",
+        "rxidle: wait level RX, IDLE | in",
         "        mov isr, 0xFFFF",
-        "        wait fall RX",
+        f"        wait {start_edge} RX",
         "hunt:   wait tick | in",
     ]
     if rx_sync_shift:
         lines.append(f"        shr y, isr, {rx_sync_shift}")
-        lines.append("        xor y, y, SYNC")
     else:
-        lines.append("        xor y, isr, SYNC")
-    lines.append("        and y, y, 0xFF")
-    lines.append("        bne y, 0, hunt")
+        lines.append("        and y, isr, 0xFF")
+    lines.append("        bne y, SYNC, hunt")
     lines.append("        clrerr")
     if crc:
         lines.append("        crc1" if crc.init_ones else "        crc0")
@@ -1807,10 +1916,10 @@ def _synth_nrzi(spec, pll):
             lines.append("        and z, isr, 0xFF")
         else:
             lines.append("        shr z, isr, 8")
-        if crc and crc.width % bits == 0:
-            lines.append(f"        add z, z, {crc_bytes}")
+        if crc_words > 0:
+            lines.append(f"        add z, z, {crc_words}")
     else:
-        total_rx_words = fixed_n + (crc_bytes if crc and crc.width % bits == 0 else 0)
+        total_rx_words = fixed_n + crc_words
         lines.append(f"        mov z, {total_rx_words}")
     lines += [
         "rxwd:   mov x, BITS",
@@ -1852,17 +1961,34 @@ def _synth_nrzi(spec, pll):
 def synthesize_assembly(spec):
     """Solve Bresenham N/D parameters and synthesize VLIW assembly for `spec`."""
     plan = None
+    f = spec.framing
+    bits = f["bits_per_word"]
+    msb = f["msb"]
     if spec.protocol == "pulse_width":
         plan = solve_pulse_width_timing(spec)
         tx_pll, rx_pll = plan.tx_pll, plan.rx_pll
         source = _synth_pulse_width(spec, plan)
     elif spec.protocol == "uart":
         bit_clks = spec.timing["bit_clocks"]
-        min_uart_clks = 10 if (spec.framing["bits_per_word"] > 8 or spec.framing["parity"] != "none") else 8
+        inv = f["idle_level"] == 0
+        has_par = f["parity"] != "none"
+        tx_stop_need = _pull_word_insns(bits, msb, inv) + (5 if has_par else 4)
+        rx_post_insns = 1 + (1 if has_par else 0) + _push_word_insns(bits, msb, inv)
+        rx_window = Fraction(f["stop_bits"]) - Fraction(1, 2)
+        rx_need = math.ceil(Fraction(rx_post_insns + 1, 1) / rx_window)
+        min_uart_clks = max(8, tx_stop_need, rx_need)
         if bit_clks < min_uart_clks:
             raise SpecError(f"uart bit period ({float(bit_clks):.2f} clocks) must be >= {min_uart_clks} clocks")
         tx_pll = solve_bresenham(bit_clks)
         rx_pll = tx_pll
+        if (
+            math.floor(tx_pll.actual_clocks) < tx_stop_need
+            or math.floor(rx_window * tx_pll.actual_clocks) < rx_post_insns + 1
+        ):
+            raise SpecError(
+                f"uart realized bit period ({float(tx_pll.actual_clocks):.2f} clocks) "
+                f"violates {min_uart_clks}-clock TX/RX framing budget"
+            )
         source = _synth_uart(spec, tx_pll)
     elif spec.protocol == "clocked":
         half_clks = spec.timing["bit_clocks"] / 2
@@ -1873,21 +1999,48 @@ def synthesize_assembly(spec):
         source = _synth_clocked(spec, tx_pll)
     elif spec.protocol == "manchester":
         half_clks = spec.timing["bit_clocks"] / 2
-        if half_clks < 3:
-            raise SpecError(f"manchester half-bit ({float(half_clks):.2f} clocks) must be >= 3 clocks")
+        pull_n = _pull_word_insns(bits, msb, False)
+        push_n = _push_word_insns(bits, msb, False)
+        peel_tx = bits > 1 and pull_n == 1
+        tx_half_need = 3 if peel_tx else max(3, pull_n + 2)
+        rx_half_need = max(3, math.ceil((push_n + 4) / 2))
+        min_half = max(tx_half_need, rx_half_need)
+        if half_clks < min_half:
+            raise SpecError(f"manchester half-bit ({float(half_clks):.2f} clocks) must be >= {min_half} clocks")
         tx_pll = solve_bresenham(half_clks, max_d=rule_mod.MOST_MANCHESTER)
+        if math.floor(tx_pll.actual_clocks) < tx_half_need or math.floor(2 * tx_pll.actual_clocks) < push_n + 4:
+            raise SpecError(
+                f"manchester realized half-bit ({float(tx_pll.actual_clocks):.2f} clocks) "
+                f"violates {min_half}-clock cycle budget"
+            )
         # Receiver 3/4-bit window = 3/2 * half-bit
         rx_pll = solve_bresenham(tx_pll.actual_clocks * Fraction(3, 2))
         source = _synth_manchester(spec, tx_pll, rx_pll)
     elif spec.protocol in ("nrzi", "usb"):
         bit_clks = spec.timing["bit_clocks"]
-        if bit_clks < 6:
-            raise SpecError(f"{spec.protocol} bit period ({float(bit_clks):.2f} clocks) must be >= 6 clocks")
+        tx_need = _pull_word_insns(bits, msb, False) + 3
+        rx_need = _push_word_insns(bits, msb, False) + (1 if spec.protocol == "usb" else 0) + 3
+        min_clks = max(6, tx_need, rx_need)
+        if bit_clks < min_clks:
+            raise SpecError(f"{spec.protocol} bit period ({float(bit_clks):.2f} clocks) must be >= {min_clks} clocks")
         tx_pll = solve_bresenham(bit_clks)
+        if math.floor(tx_pll.actual_clocks) < min_clks:
+            raise SpecError(
+                f"{spec.protocol} realized bit period ({float(tx_pll.actual_clocks):.2f} clocks) "
+                f"must be >= {min_clks} clocks"
+            )
         rx_pll = tx_pll
         source = _synth_nrzi(spec, tx_pll)
     else:  # pragma: no cover
         raise SpecError(f"unhandled protocol '{spec.protocol}'")
+
+    if spec.protocol != "pulse_width":
+        tol_ppm = spec.timing["tolerance_ppm"]
+        if abs(tx_pll.error_ppm) > tol_ppm + 1e-9:
+            raise SpecError(
+                f"{spec.protocol} Bresenham timing error ({tx_pll.error_ppm:+.3f} ppm) "
+                f"exceeds tolerance_ppm ({tol_ppm:.3f} ppm)"
+            )
     return tx_pll, rx_pll, plan, source
 
 
@@ -2096,13 +2249,15 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
     if spec.validation["max_cycles"] is not None:
         max_cycles = spec.validation["max_cycles"]
 
-    # Expected RX byte count (framed protocols with CRC also push whole CRC words on RX)
+    # Expected RX byte count (framed protocols with CRC also push whole CRC words per frame on RX)
+    fixed_framed = spec.protocol in ("clocked", "manchester", "nrzi", "usb") and f["words_per_frame"] is not None
+    n_frames = (len(payload_words) // f["words_per_frame"]) if fixed_framed else 1
     crc_extra_bytes = 0
     if spec.crc and spec.protocol in ("clocked", "manchester", "nrzi", "usb"):
         if spec.protocol in ("clocked", "manchester") or spec.crc.width % bits == 0:
             crc_words = spec.crc.width // bits
             crc_extra_bytes = crc_words * (2 if bits > 8 else 1)
-    expected_rx_bytes = len(fifo_bytes) + crc_extra_bytes
+    expected_rx_bytes = len(fifo_bytes) + n_frames * crc_extra_bytes
     has_frame_flags = spec.protocol in ("manchester", "nrzi", "usb") or (spec.protocol == "clocked" and spec.crc is not None)
 
     tx_idx = 0
@@ -2160,7 +2315,11 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
                 if (emu.flags & 0x3) != 0:
                     if done_at is None:
                         done_at = cyc
-                    if cyc - done_at >= 20:
+                    tail = 20
+                    if n_frames > 1:
+                        crc_bits = spec.crc.width if spec.crc else 0
+                        tail = max(tail, int(math.ceil(float(spec.timing["bit_clocks"]) * (bits + crc_bits + 16))))
+                    if cyc - done_at >= tail:
                         break
             elif spec.protocol == "pulse_width":
                 if done_at is None:
@@ -2179,7 +2338,14 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
                     break
 
     total_cycles = emu.cycle
-    received_payload_bytes = rx_bytes[: len(fifo_bytes)]
+    if n_frames > 1 and crc_extra_bytes > 0:
+        frame_pay_bytes = f["words_per_frame"] * (2 if bits > 8 else 1)
+        stride = frame_pay_bytes + crc_extra_bytes
+        received_payload_bytes = []
+        for idx in range(n_frames):
+            received_payload_bytes.extend(rx_bytes[idx * stride : idx * stride + frame_pay_bytes])
+    else:
+        received_payload_bytes = rx_bytes[: len(fifo_bytes)]
     received_words = _fifo_bytes_to_words(received_payload_bytes, bits)
     if spec.validation["loopback"]:
         payload_match = (received_words == payload_words)

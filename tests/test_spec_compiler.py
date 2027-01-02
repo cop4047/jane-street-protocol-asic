@@ -540,6 +540,126 @@ def test_validator_catches_out_of_spec_ws2812b_pulse_timing():
     assert any("outside" in err or "mismatch" in err for err in report.errors)
 
 
+def test_manchester_10base_t_10mhz_differential_and_long_preamble():
+    """Verify exact 10 MHz (3-clock half-bit) 10BASE-T-rate Manchester with 32-bit preamble and CRC-16."""
+    spec = {
+        "name": "manch_10m_diff",
+        "protocol": "manchester",
+        "clock_hz": 60_000_000,
+        "timing": {"bit_rate_hz": 10_000_000},
+        "framing": {
+            "bits_per_word": 8,
+            "bit_order": "lsb",
+            "differential": True,
+            "preamble_bits": 32,
+            "sync_header": 0xD5,
+            "crc": "crc16+ones+inv",
+        },
+        "validation": {"payload_hex": "deadbeef01"},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert (compiled.tx_pll.n, compiled.tx_pll.d) == (1, 3)
+    assert (compiled.rx_pll.n, compiled.rx_pll.d) == (2, 9)
+    assert compiled.validation.passed, compiled.validation.errors
+    assert compiled.validation.flags["t0_overrun"] is False
+    assert compiled.validation.flags["shared_flags"] & 1
+
+
+def test_nrzi_non_8bit_crc_and_idle_low_wire_polarity():
+    """Verify NRZI/USB with non-8-bit words dividing CRC width (16b/CRC-16, 4b/CRC-8) and idle_level=0."""
+    for bits, crc_name, payload in (
+        (16, "crc16", [0x1234, 0xABCD]),
+        (4, "crc8", [0xA, 0x5, 0xF, 0x1]),
+    ):
+        spec = {
+            "name": f"nrzi_{bits}b_{crc_name}",
+            "protocol": "nrzi",
+            "timing": {"bit_rate_hz": 1_500_000},
+            "framing": {"bits_per_word": bits, "crc": crc_name},
+            "validation": {"payload": payload},
+        }
+        c = sc.compile_spec(spec, validate=True)
+        assert c.validation.passed, c.validation.errors
+
+    # Verify idle_level=0 genuinely idles LOW on TX and begins with a rising edge
+    idle0_spec = {
+        "name": "nrzi_idle_low",
+        "protocol": "nrzi",
+        "timing": {"bit_rate_hz": 1_500_000},
+        "framing": {"idle_level": 0, "crc": "crc8"},
+        "validation": {"payload_hex": "a53c"},
+    }
+    c0 = sc.compile_spec(idle0_spec, validate=True)
+    assert c0.validation.passed, c0.validation.errors
+    emu = emu_model.Emu()
+    emu.load(0, c0.program.words[0])
+    emu.start(0)
+    for _ in range(16):
+        emu.step()
+        assert (emu.uo_out & 1) == 0
+    for b in (2, 0xA5, 0x3C):
+        emu.host_push(0, b)
+    wire = []
+    for _ in range(300):
+        wire.append(emu.uo_out & 1)
+        emu.step()
+    first_edge = next((wire[i - 1], wire[i]) for i in range(1, len(wire)) if wire[i] != wire[i - 1])
+    assert first_edge == (0, 1)
+
+
+def test_uart_exact_framing_cycle_budgets_and_multi_frame_fixed_protocols():
+    """Verify tight UART stop-bit/RX-push boundaries and multi-frame fixed-length CRC validation."""
+    # 9E1 at 14 clk/bit, 9E2 at 10 clk/bit, and 7E1 inverted at 12 clk/bit all meet their exact budgets
+    for name, spec in (
+        (
+            "uart_9e1_14clk",
+            {
+                "protocol": "uart",
+                "timing": {"symbol_clocks": 14},
+                "framing": {"bits_per_word": 9, "parity": "even"},
+                "validation": {"payload": [0x155, 0x0AA, 0x1FF, 0x000]},
+            },
+        ),
+        (
+            "uart_9e2_10clk",
+            {
+                "protocol": "uart",
+                "timing": {"symbol_clocks": 10},
+                "framing": {"bits_per_word": 9, "parity": "even", "stop_bits": 2},
+                "validation": {"payload": [0x155, 0x0AA, 0x1FF]},
+            },
+        ),
+        (
+            "uart_7e1_inv_12clk",
+            {
+                "protocol": "uart",
+                "timing": {"symbol_clocks": 12},
+                "framing": {"bits_per_word": 7, "parity": "even", "idle_level": 0},
+                "validation": {"payload": [0x55, 0x2A, 0x7F]},
+            },
+        ),
+    ):
+        c = sc.compile_spec(spec, validate=True)
+        assert c.validation.passed, (name, c.validation.errors)
+
+    # Multi-frame fixed-length validation (2 frames x 2 bytes each) with per-frame CRC
+    for proto, crc_name in (
+        ("spi", "crc8"),
+        ("manchester", "crc8"),
+        ("nrzi", "crc8"),
+        ("usb", "crc5+ones+inv"),
+    ):
+        spec = {
+            "name": f"{proto}_2x2_{crc_name}",
+            "protocol": proto,
+            "timing": {"bit_rate_hz": 2_000_000},
+            "framing": {"bits_per_word": 8, "words_per_frame": 2, "crc": crc_name},
+            "validation": {"payload_hex": "ff55a53c"},
+        }
+        c = sc.compile_spec(spec, validate=True)
+        assert c.validation.passed, (proto, c.validation.errors)
+
+
 # ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
 def test_simple_yaml_fallback_parser():
     yaml_text = """
@@ -578,6 +698,25 @@ dictionary:
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"crc": "crc8"}}, "does not support framed CRC"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"line_code": "manchester"}}, "requires line_code='levels'"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 15_000_000}}, "must be >= 8 clocks"),
+        (
+            {"protocol": "uart", "timing": {"bit_rate_hz": 6_000_000}, "framing": {"bits_per_word": 9, "parity": "even"}},
+            "must be >= 14 clocks",
+        ),
+        (
+            {"protocol": "uart", "timing": {"bit_rate_hz": 6_000_000}, "framing": {"bits_per_word": 7, "parity": "even", "idle_level": 0}},
+            "must be >= 12 clocks",
+        ),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 115201, "tolerance_ppm": 0.001}}, "exceeds tolerance_ppm"),
+        ({"protocol": "uart", "clock_hz": "fast", "timing": {"bit_rate_hz": 115200}}, "must be an integer"),
+        ({"protocol": "uart", "clock_hz": True, "timing": {"bit_rate_hz": 115200}}, "must be an integer"),
+        ({"protocol": "uart", "timing": "bad"}, "must be a mapping"),
+        ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"preamble_bits": 0}}, "preamble_bits"),
+        ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"eof_idle_symbols": 1}}, "eof_idle_symbols"),
+        ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"sync_header": 0}}, "cannot be 0x00"),
+        (
+            {"protocol": "spi", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"words_per_frame": 4}, "validation": {"payload_hex": "aabb"}},
+            "multiple of words_per_frame",
+        ),
         ({"protocol": "nrzi", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"sync_header": 0xFF}}, "contains no transitions"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "validation": {"payload": []}}, "must not be empty"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"bits_per_word": 7}, "validation": {"payload": [0x80]}}, "0..0x7f"),

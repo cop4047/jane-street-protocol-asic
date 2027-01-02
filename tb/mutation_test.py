@@ -251,7 +251,7 @@ EQUIVALENT.update({
     ("proto_core.sv", "crc_id[t] a clock later: "): NEW_SLOT,
     ("proto_core.sv", "do_id[t] a clock later: "): "it changes only with the slot, and when the line takes this byte of the header the slot has been the same for a clock or more",
     ("do_stream.sv", "head[l] a clock later: "): "nothing is pushed out of the lane that is on the line, and between two bytes of a frame there are ten bits",
-    ("proto_host_spi.sv", "h_pop a clock later: "): "the byte that it takes was copied when the answer was loaded, and the next one is looked at a byte later; the proof `host` notices it",
+    ("proto_host_spi.sv", "h_pop a clock later: "): "the host gets the same bytes: the one that it takes was copied when the answer was loaded, and the next one is looked at a byte later.  The chip is not the same: a thread that pushes into a full FIFO finds room a clock later, as if SCK had come a clock later; the proof `host` notices it",
     ("proto_core.sv", "h_prog_q a clock later: "): "as for `h_prog_re`: a thread that stands still has the same word at its output for the whole byte before the host link takes it",
     ("proto_host_spi.sv", "h_prog_re a clock later: "): "its address has been there for a byte before anybody looks at the word, so a clock does not matter",
 })

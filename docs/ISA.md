@@ -375,6 +375,7 @@ It takes in the decoded bits that `in` delivers in one thread, without stuffed b
 * `HUNT_END` judges the bits before this clock; a bit in the same clock is not part of that frame. A bit in the clock of `HUNT_START` or `HUNT_ARM` is dropped. `HUNT_END` without a bit since the last command does nothing.
 * `HUNT_END | HUNT_START` ends one frame and begins the next.
 * If several hypotheses are left, the best one is that with the highest number, which has the longest CRC. Messages of zeros only cannot tell the start values apart.
+* No program in `examples/` uses it, and neither does the race: a rule has the CRC that the host has written into it, and the one that the learner makes for slot 7 has none.
 * CRC-16 of USB data (`0xA001`) and CRC-32 are not among the four. They are only tested by a program that suspects them, with the CRC of its thread.
 
 ## 7. Rules, race and data objects
@@ -421,7 +422,7 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
   gets the next slot.
 * The other lane gets its next slot after 4 bad reports, or after 256 edges without a sign of life (64 with clocked rules). It cannot win after 63 silent ones. Edges in the same clock count as one.
 * Behind 14 bytes without a report, or behind one that found no space, more of them are no sign of life, and both patiences are 256 edges. So a frame may be some 25 bytes long, and one that never ends does not keep a lane.
-* With `RACE_AUTO`: when nobody leads and both lanes have tried all of their slots, the learner measures. Its verdict becomes **slot 7**, whose DO_ID stays, and lane 1 takes it at once. If all slots have failed once more, it measures again, and the data of every
+* With `RACE_AUTO`: when nobody leads and both lanes have tried all of their slots, the learner measures. Its verdict becomes **slot 7**, with words of 8 bits, the lowest bit first or, if it is clocked, the highest, and without a CRC. The DO_ID of the slot stays, and lane 1 takes it at once. If all slots have failed once more, it measures again, and the data of every
   second verdict since `RACE_ON` are inverted, but not if it is a clocked one. A clock never is: at the wrong edge the words are just as whole. Not taken: a verdict that is not credible, one with a line code, because nobody knows the sync header, and a clocked one without a frame signal.
 
 ### Data objects

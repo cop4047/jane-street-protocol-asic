@@ -4,7 +4,7 @@ An entry for the Jane Street ASIC Competition: Tiny Tapeout, IHP 130 nm CMOS5L, 
 
 Instead of one circuit per protocol, the chip has two small processors whose instructions are made of what serial protocols are made of: wait for an edge or for the
 bit timer, drive two pins, shift a bit out, shift a bit in, update a CRC, count, branch, all in **one clock**. A protocol is a program of 11 to 64 instructions that a host
-loads over SPI. For a signal that nobody has described, the chip measures it first: which pin is the clock, which pins are a pair, how long a bit is, which line code and which CRC.
+loads over SPI. For a signal that nobody has described, the chip measures it first: which pin is the clock, which pins are a pair, how long a bit is and which line code. Which CRC its frames end with is found by another circuit, for a program that asks it; none of the programs here does.
 
 If it is not known which of several protocols is on the wire, or if that changes while it runs, both processors race: each receives the same signal with other rules from a dictionary, the one whose words are
 right leads, and what it receives leaves the chip as numbered, time-stamped data objects on one pin, without a host. Or one processor receives and the other one sends the same objects on by the rules of another protocol. These work today:

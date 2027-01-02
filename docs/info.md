@@ -5,7 +5,7 @@
 Two small processors, each with 64 instructions of 32 bits, work beside each other at 60 MHz. One instruction does in one clock what belongs to one bit of a serial protocol: wait for an edge or for the bit timer, drive two pins, shift, update a CRC,
 count and branch. So a protocol is a program of 11 to 64 instructions. There are programs for UART, SPI, I2C, 10BASE-T frames, low-speed USB packets, CAN, JTAG and PS/2.
 
-If the protocol on the pins is not known, circuits beside the processors measure it (clock, data and frame pins, symbol length, line code, CRC), and both processors race with different rules from a dictionary. The one with the good words leads,
+If the protocol on the pins is not known, circuits beside the processors measure it (clock, data and frame pins, symbol length, line code), and both processors race with different rules from a dictionary. The one with the good words leads,
 and what it receives leaves the chip as data objects with a number, a time stamp and a CRC on `uo[6]`. Or the second processor sends the same objects on in another protocol.
 
 Each program is stored in two SRAM macros of 64 x 16 bits from IHP's PDK.

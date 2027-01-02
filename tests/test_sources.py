@@ -325,3 +325,16 @@ def test_the_counts_of_the_tests_are_those_of_the_test_programs():
     formal_run = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(formal_run)
     assert number("docs/ARCHITECTURE_WHITEPAPER.md", r"(?:There are|#) (\d+)(?:, of which| known mistakes)") == len(formal_run.FAULTS)
+
+
+def test_what_the_documents_say_about_the_crc_hunter():
+    # docs/VERIFICATION.md had "16 polynomials", and README.md a CRC that the chip finds on its way into the race.  The circuit has four, and nothing here asks it.
+    polynomials = len(re.search(r"POLYS *= *\{([^}]+)\}", read("src", "crc_hunter.sv"))[1].split(","))
+    words = {4: "four"}[polynomials]
+    assert f"{4 * polynomials} hypotheses at once: {words} polynomials" in read("docs", "VERIFICATION.md")
+    assert f"{words} polynomials, {4 * polynomials} hypotheses" in read("docs", "HOST.md")
+    for path in ("README.md", "docs/info.md", "docs/HOST.md", "docs/ISA.md", "docs/FIRMWARE.md", "docs/VERIFICATION.md", "docs/ARCHITECTURE_WHITEPAPER.md"):
+        assert not re.search(r"\b16 (?:CRCs|polynomials)\b", read(*path.split("/"))), path
+    users = [f for f in os.listdir(os.path.join(ROOT, "examples")) if re.search(r"^[^;\n]*\bs(?:put +hunt|get +\w+ *, *(?:hunt|crcs))\b", read("examples", f), re.M)]
+    assert users == [], "a program uses it now: README.md, docs/ISA.md and docs/VERIFICATION.md say that none does"
+    assert "none of the programs here does" in read("README.md") and "No program in `examples/` uses it" in read("docs", "ISA.md") and "no program in `examples/` does" in read("docs", "VERIFICATION.md")

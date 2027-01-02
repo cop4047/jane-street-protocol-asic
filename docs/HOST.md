@@ -77,7 +77,7 @@ more clocks of hold time, and the synchroniser has almost a whole period instead
 | `src/proto_fifo.sv` | 8-byte FIFO, two per thread |
 | `src/proto_dpll.sv` | rational time base; one per thread and one in the learner |
 | `src/proto_learner.sv` | what is on `ui[3:0]`: clock, data, frame, pairs, symbol length, line code |
-| `src/crc_hunter.sv` | which of 16 CRCs the frames end with |
+| `src/crc_hunter.sv` | which CRC the frames end with: four polynomials, 16 hypotheses |
 | `src/rule_dict.sv` | dictionary: eight rules of 64 bits, and what a receiver reads from them |
 | `src/proto_race.sv` | which of two rules fits the signal: scores, watchdog, next slot, learner |
 | `src/do_stream.sv` | data objects: buffers of the lanes, frames, UART on `uo6` |

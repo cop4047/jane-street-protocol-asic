@@ -703,12 +703,43 @@ def normalize_spec(raw):
     if mode not in rule_mod.MODES:
         raise SpecError(f"unsupported dictionary mode '{mode}'; expected one of {sorted(rule_mod.MODES)}")
 
-    default_roles = {
-        "single": ("data",),
-        "clocked": ("data", "clock", "frame"),
-        "differential": ("data", "data"),
-        "redundant": ("data", "data"),
-    }[mode]
+    def _ui_index(pin_str):
+        m = PIN_RE.fullmatch(pin_str)
+        if m and m[1] == "ui" and int(m[2]) <= 3:
+            return int(m[2])
+        return None
+
+    def _derive_default_roles():
+        if mode == "clocked" and protocol == "clocked":
+            idxs = (_ui_index(pins["rx"]), _ui_index(pins["rx_sck"]), _ui_index(pins["rx_cs"]))
+            if all(i is not None for i in idxs):
+                arr = ["-", "-", "-", "-"]
+                arr[idxs[0]] = "data"
+                arr[idxs[1]] = "clock"
+                arr[idxs[2]] = "frame"
+                while len(arr) > 1 and arr[-1] == "-":
+                    arr.pop()
+                return tuple(arr)
+            return ("data", "clock", "frame")
+        if mode == "single":
+            rx_i = _ui_index(pins["rx"])
+            if rx_i is not None:
+                arr = ["-"] * (rx_i + 1)
+                arr[rx_i] = "data"
+                return tuple(arr)
+            return ("data",)
+        if mode in ("differential", "redundant"):
+            rx_i = _ui_index(pins["rx"])
+            if rx_i is not None:
+                pair_lo = rx_i & ~1
+                arr = ["-"] * (pair_lo + 2)
+                arr[pair_lo] = "data"
+                arr[pair_lo + 1] = "data"
+                return tuple(arr)
+            return ("data", "data")
+        return ("data", "clock", "frame")
+
+    default_roles = _derive_default_roles()
     raw_roles = dict_in.get("pin_roles", default_roles)
     if isinstance(raw_roles, str):
         pin_roles = tuple(r.strip() for r in raw_roles.split(",") if r.strip())
@@ -717,7 +748,12 @@ def normalize_spec(raw):
     else:
         raise SpecError("dictionary pin_roles must be a list or comma-separated string")
 
-    clkinv = bool(dict_in.get("clkinv", bool(timing.get("cpol", 0)) if protocol == "clocked" else False))
+    clkinv = bool(
+        dict_in.get(
+            "clkinv",
+            bool(timing.get("cpol", 0) ^ timing.get("cpha", 0)) if protocol == "clocked" else False,
+        )
+    )
     datainv = bool(dict_in.get("datainv", (framing["idle_level"] == 0) if protocol == "uart" else False))
 
     dictionary = {
@@ -1185,11 +1221,32 @@ def encode_dictionary(spec):
             "datainv": datainv,
         },
     }
-    # race.s natively decodes UART (levels, single, 5..8b), clocked (1..8b), Manchester (8b)
+    # race.s natively decodes UART (5..8b, no parity), clocked (1..8b, active-low CS, no CRC), Manchester (8b, idle-low)
     race_compatible = (
-        (spec.protocol == "uart" and 5 <= bits <= 8 and (not msb or bits == 8) and f_cfg["parity"] == "none")
-        or (spec.protocol == "clocked" and 1 <= bits <= 8 and mode == "clocked")
-        or (spec.protocol == "manchester" and bits == 8)
+        (
+            spec.protocol == "uart"
+            and mode != "clocked"
+            and 5 <= bits <= 8
+            and (not msb or bits == 8)
+            and f_cfg["parity"] == "none"
+            and d_cfg["datainv"] == (f_cfg["idle_level"] == 0)
+        )
+        or (
+            spec.protocol == "clocked"
+            and mode == "clocked"
+            and 1 <= bits <= 8
+            and spec.timing["cs_active_low"]
+            and spec.crc is None
+            and d_cfg["clkinv"] == bool(spec.timing["cpol"] ^ spec.timing["cpha"])
+            and not d_cfg["datainv"]
+        )
+        or (
+            spec.protocol == "manchester"
+            and mode != "clocked"
+            and bits == 8
+            and f_cfg["idle_level"] == 0
+            and not d_cfg["datainv"]
+        )
     )
     return DictionaryEncoding(
         slot=slot,
@@ -1976,9 +2033,10 @@ def _synth_nrzi(spec, pll):
     else:
         lines.append("        and y, isr, 0xFF")
     lines.append("        bne y, SYNC, hunt")
-    lines.append("        clrerr")
     if crc:
-        lines.append("        crc1" if crc.init_ones else "        crc0")
+        lines.append("        clrerr | " + ("crc1" if crc.init_ones else "crc0"))
+    else:
+        lines.append("        clrerr")
     if fixed_n is None:
         lines.append("        mov x, 8")
         lines.append("rlen:   wait tick | in | djnz rlen")

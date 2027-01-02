@@ -518,6 +518,155 @@ def test_compiled_uart_dictionary_wins_hardware_race_and_emits_do_frames():
     assert bytes(payload[-6:]) in reassembled
 
 
+@pytest.mark.parametrize(
+    "cpol, cpha, rx_pins, want_roles",
+    [
+        (0, 0, {}, ["data", "clock", "frame", "-"]),
+        (0, 1, {}, ["data", "clock", "frame", "-"]),
+        (1, 0, {}, ["data", "clock", "frame", "-"]),
+        (1, 1, {"rx": "ui1", "rx_sck": "ui0", "rx_cs": "ui2"}, ["clock", "data", "frame", "-"]),
+    ],
+)
+def test_compiled_spi_all_modes_and_custom_pins_win_hardware_race(cpol, cpha, rx_pins, want_roles):
+    """Verify compiled SPI 8-rule Dictionary sets clkinv = cpol^cpha and derives pin_roles from
+    ui0..ui3 so examples/race.s cleanly decodes external SPI waveforms with clock-to-out skew."""
+    import do_parser
+
+    payload = list(range(0x10, 0x20))
+    spec = {
+        "name": f"race_spi_m{cpol}{cpha}",
+        "protocol": "spi",
+        "clock_hz": 60_000_000,
+        "timing": {"bit_rate_hz": 1_500_000, "cpol": cpol, "cpha": cpha},
+        "framing": {"bits_per_word": 8, "bit_order": "msb", "words_per_frame": 4},
+        "pins": rx_pins,
+        "dictionary": {"slot": 0, "do_id": 0x21},
+        "validation": {"payload": payload},
+    }
+    compiled = sc.compile_spec(spec, validate=False)
+    assert compiled.dictionary.race_compatible is True
+    assert compiled.dictionary.rules_map["2_pin_role_map"] == want_roles
+    assert compiled.dictionary.rules_map["8_bit_order_polarity"]["clkinv"] is bool(cpol ^ cpha)
+
+    # Synthesize an external SPI waveform where MOSI settles 3 clocks after the shift edge
+    data_bit = want_roles.index("data")
+    clk_bit = want_roles.index("clock")
+    cs_bit = want_roles.index("frame")
+    shift_lvl = cpol ^ cpha
+    sample_lvl = shift_lvl ^ 1
+    half, t_co = 20, 3
+
+    def pack(cs, sck, mosi):
+        return (cs << cs_bit) | (sck << clk_bit) | (mosi << data_bit)
+
+    sck, mosi, cs = cpol, 0, 1
+    wire = [pack(cs, sck, mosi)] * 40
+    for fidx in range(0, len(payload), 4):
+        cs = 0
+        wire += [pack(cs, sck, mosi)] * half
+        for b in payload[fidx : fidx + 4]:
+            for bit_i in range(7, -1, -1):
+                sck = shift_lvl
+                wire += [pack(cs, sck, mosi)] * t_co
+                mosi = (b >> bit_i) & 1
+                wire += [pack(cs, sck, mosi)] * (half - t_co)
+                sck = sample_lvl
+                wire += [pack(cs, sck, mosi)] * half
+        sck = cpol
+        wire += [pack(cs, sck, mosi)] * half
+        cs = 1
+        wire += [pack(cs, sck, mosi)] * (half * 2)
+    idle_bus = pack(1, cpol, 0)
+    wire += [idle_bus] * 1000
+
+    race_src = open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8").read()
+    race_prog = asm.assemble(race_src, defines={"AUTO": 0})
+    emu_rx = emu_model.Emu()
+    emu_rx.rules.slots[0] = list(compiled.dictionary.words)
+    emu_rx.load(0, race_prog.words[0])
+    emu_rx.load(1, race_prog.words[1])
+    emu_rx.start(0)
+    emu_rx.start(1)
+
+    uo6_samples = []
+    for bus in wire:
+        emu_rx.step(ui_in=bus)
+        uo6_samples.append((emu_rx.uo_out >> 6) & 1)
+    for _ in range(4000):
+        emu_rx.step(ui_in=idle_bus)
+        uo6_samples.append((emu_rx.uo_out >> 6) & 1)
+
+    start = uo6_samples.index(1)
+    line = uo6_samples[start:]
+    decoded_bytes, t = [], 1
+    while (t := next((i for i in range(t, len(line)) if line[i - 1] and not line[i]), len(line))) + 200 <= len(line):
+        bits = [line[t + i * 20 + 10] for i in range(10)]
+        if not bits[0] and bits[9]:
+            decoded_bytes.append(sum(b << i for i, b in enumerate(bits[1:9])))
+        t += 191
+
+    frames = do_parser.Parser().feed(bytes(decoded_bytes))
+    assert frames and any(f.won for f in frames)
+    assert all(f.slot == 0 and f.do_id == 0x21 for f in frames)
+    assert bytes(payload) in b"".join(f.payload for f in frames)
+
+
+def test_dictionary_pin_roles_and_race_compatibility_accuracy():
+    """Verify automatic ui0..ui3 pin_roles mapping and exact race_compatible boundaries."""
+    c_u1 = sc.compile_spec(
+        {
+            "name": "uart_on_ui1",
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 1_000_000},
+            "pins": {"tx": "uo1", "rx": "ui1"},
+        },
+        validate=False,
+    )
+    assert c_u1.dictionary.rules_map["2_pin_role_map"] == ["-", "data", "-", "-"]
+    assert c_u1.dictionary.race_compatible is True
+
+    # Non-race.s configurations must report race_compatible = False
+    for bad_race_spec in (
+        {
+            "name": "spi_cs_high",
+            "protocol": "spi",
+            "timing": {"bit_rate_hz": 1_500_000, "cs_active_low": False},
+        },
+        {
+            "name": "spi_with_crc",
+            "protocol": "spi",
+            "timing": {"bit_rate_hz": 2_000_000},
+            "framing": {"crc": "crc8"},
+        },
+        {
+            "name": "manch_idle_high",
+            "protocol": "manchester",
+            "timing": {"bit_rate_hz": 2_000_000},
+            "framing": {"idle_level": 1},
+        },
+    ):
+        c = sc.compile_spec(bad_race_spec, validate=False)
+        assert c.dictionary.race_compatible is False, bad_race_spec["name"]
+
+
+@pytest.mark.parametrize("proto,crc_name", [("nrzi", "crc8"), ("usb", "crc5+ones+inv"), ("usb", "crc16+ones+inv")])
+def test_nrzi_and_usb_10mhz_fixed_frame_crc(proto, crc_name):
+    """Verify 10 MHz (6 clocks/bit) NRZI/USB fixed-frame + CRC uses fused clrerr|crc and passes cleanly."""
+    spec = {
+        "name": f"{proto}_10m_{crc_name}",
+        "protocol": proto,
+        "timing": {"symbol_clocks": 6},
+        "framing": {"bits_per_word": 8, "words_per_frame": 2, "crc": crc_name},
+        "validation": {"payload_hex": "ffff55aa"},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert "clrerr | crc" in compiled.assembly
+    assert compiled.validation.passed, compiled.validation.errors
+    assert compiled.validation.flags["t0_overrun"] is False
+    assert compiled.validation.flags["t1_stufferr"] is False
+    assert compiled.validation.flags["shared_flags"] & 1
+
+
 def test_validator_catches_out_of_spec_ws2812b_pulse_timing():
     """Negative control: tampering with compiled TX pll_d so pulses exceed +/-150 ns MUST fail validation."""
     compiled = sc.compile_file(WS2812B_SPEC, validate=False)

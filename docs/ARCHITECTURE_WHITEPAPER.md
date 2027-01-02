@@ -189,7 +189,7 @@ There is one precise limit. The instruction in the *last clock before a stop* st
 * Behind a word that is not the last one of its object the next one is there already. So an object crosses as a whole or not at all, which `bridge.s` takes for granted.
 * The next word that thread 1 gets from behind a hole has bit 14. Nothing is missing in silence.
 
-Bit 14 says a little more than docs/ISA.md, section 8: it is also set behind a bad report, a lost lead or the end of a race if no byte was waiting then. The proof fixes this as the RTL does it. For a program that is the safe side, a warning too many and none too few.
+Bit 14 says a little more than that, and docs/ISA.md, section 8, has it too: it is also set behind a bad report, a lost lead or the end of a race if no byte was waiting then. The proof fixes this as the RTL does it. For a program that is the safe side, a warning too many and none too few.
 
 Three things are assumed: a race ends with its last clock and only so, a thread does not write a byte and a report in the same clock, and a report is good or bad. `joint` has the same lines as assertions, with the real race and any program.
 
@@ -208,16 +208,16 @@ This validates the contract. It says nothing about `thread_bridge`, which works 
 
 ### 4.5 A second solver
 
-`run.py --engine "smtbmc bitwuzla"` repeats all proofs with one solver, and `smtbmc yices` with the other. All 27 proofs and nine controls that there were with J9 passed with both. Since then `race`, `dict`, `bridge`, `bridge_counts`, `stream_any`, `stream` and `core` were repeated with Bitwuzla, and `joint`, which uses it now, with Yices. `agree`, `pace`, `lag`, `whole`, `reread`, `age`, `held`, the `enough` proofs and the newest lines of `dict` have only been proven with Bitwuzla; Yices did not finish `agree`, `dict` and `enough_8` in the time it was given, which was under a minute for the last two. That protects against a mistake in a solver, not against one in the translation of the RTL, which both share, nor against one in the method.
+`run.py --engine "smtbmc bitwuzla"` repeats all proofs with one solver, and `smtbmc yices` with the other. All 27 proofs and nine controls that there were with J9 passed with both. Since then `race`, `dict`, `bridge`, `bridge_counts`, `stream_any`, `stream` and `core` were repeated with Bitwuzla, and `joint`, which uses it now, with Yices. `leads`, `early`, `again`, `apart`, `settle_8` and `settle_13`, which use it as well, have been proven with Yices, too. `agree`, `taker`, `pace`, `lag`, `whole`, `reread`, `age`, `held`, the `enough` proofs, `settle_9` to `settle_12` and the newest lines of `dict` have only been proven with Bitwuzla; Yices did not finish `agree`, `taker`, `dict` and `enough_8` in the time it was given, which was 25 minutes for `taker` and under a minute for the last two. That protects against a mistake in a solver, not against one in the translation of the RTL, which both share, nor against one in the method.
 
-For the method there is `--engine "abc pdr"`. It does not use k-induction but looks for an invariant of its own, bit by bit. Each proof had 25 minutes, several side by side on a shared machine. The first two rows were repeated on the version with all proofs of today; the third is from the 27 proofs of J9:
+For the method there is `--engine "abc pdr"`. It does not use k-induction but looks for an invariant of its own, bit by bit. Each proof had 25 minutes, several side by side on a shared machine. The first two rows are from the version with all proofs but `settle`, `again` and `apart`, which were tried when they had been added; the third is from the 27 proofs of J9:
 
 | | Proofs |
 |---|---|
 | Confirmed without induction, 20 | `fifo_2` … `fifo_16`, `handshake`, `alu`, `event`, `hunter`, `race`, `dict`, `whole`, `reread`, `imem`, `host`, and the six bridges |
-| Not finished, 5 | `bridge`, `taker`, `pace`, `lag`, `early` |
+| Not finished, 8 | `bridge`, `taker`, `pace`, `lag`, `early`, `again`, `apart`, `settle_8` |
 | Not finished with J9, 9 | `timer`, `stream` (and `stream_any`, the same proof), `thread_bridge`, which is called `bridge_counts` today, `dpll`, `learner`, `joint`, `core`, `chip` |
-| Not tried | `agree`, and the newer proofs about `do_stream`: `receiver`, `order`, `age`, `told`, `held`, `leads`, `resync`, `enough_8` … `enough_13` |
+| Not tried | `agree`, and the newer proofs about `do_stream`: `receiver`, `order`, `age`, `told`, `held`, `leads`, `resync`, `enough_8` … `enough_13`, `settle_9` … `settle_13` |
 
 So for all but the first row there is one method. `--engine "aiger rIC3 -e ic3"`, another program of the same kind, did not finish the nine of the third row in 20 minutes either. Without `-e ic3` it does, but for `core`, where it was stopped because the memory of that machine ran short, 15 GB and shared: then it tries several methods at once, k-induction among them, so that is a third opinion about the solver and not a second one about the method.
 
@@ -341,7 +341,7 @@ On the RTL every register of both threads, all pins and the state of the signal 
 | Run | Scenarios | Clocks | Failed |
 |---|---:|---:|---:|
 | RTL in lockstep with the model, `make adversarial` | 96 | 5,283,692 | 0 |
-| Model alone, `adversary.py 200 1000`, before `hostile_bridge`, `hostile_rules` and `hostile_target` were added | 1,600 | 164,171,651 | 0 |
+| Model alone, `adversary.py 200 1000`, before the six attacks from `hostile_bridge` to `hostile_burst` were added | 1,600 | 164,171,651 | 0 |
 | Model alone, `hostile_bridge`, wide, seeds 5000 to 5095 | 96 | 22,668,965 | 0 |
 | Model alone, `hostile_stop`, wide, seeds 0 to 15 | 16 | 2,664,942 | 0 |
 
@@ -557,7 +557,7 @@ The pattern is the same in most of them. Generated tests and proofs look right a
 * **No silicon.** The layout has no rule, LVS or timing errors in the three corners of the PDK (README.md), with 0.74 ns left in the slow one. That is an analysis with the models of the PDK, not a measurement. The gate-level tests ran on the routed netlist with these models' delays as well, which shows the paths that the tests use ([VERIFICATION.md](VERIFICATION.md#with-the-delays-of-the-layout)).
 * **Metastability** is not modelled. Inputs change at any phase, but a flip-flop always sees a clean level.
 * **There is a proof about every file of the RTL, but not of everything in it.** Of the learner only that its numbers are usable, not that its verdict is right. Of the race only that it follows its rules, not that these find the right slot: that is measured, on simulated signals. Of the CRC hunter that it never rules out the right CRC, not how soon it rules out the wrong ones. That a whole program is right is not proven for any program.
-* **Nine searches for faults that no proof notices have each found some.** A tenth, by reading alone and about J7 and J8, found none. A twelfth, once more by reading, named one that they do notice, and the last seven, about three of the units, found no new hole. Nothing says that the next one would not find more.
+* **Ten of the 18 searches for faults that no proof notices have each found some,** the first nine and the eleventh. The tenth, by reading alone and about J7 and J8, found none. The twelfth, once more by reading, named one that they do notice, and the last six, about three of the units, found no new hole. Nothing says that the next one would not find more.
 * **The checkers and the model are read from the same ISA.md.** A mistake in that document is a mistake in all of them.
 * **Assumptions of the tools:** Yosys and its SystemVerilog frontend translate the RTL for every proof, and no second frontend has checked that. The solvers are two, the methods two only for 20 of the proofs: section 4.5.
 * **The learner has met hostile lines on one pin only,** as the rate finder of `auto_uart.s`. Its verdict about several pins (clock, pairs, frames) is tested in `tb/test_units.py`, with sound signals and jitter.

@@ -11,7 +11,7 @@ A chip for pins, not for protocols: two small processors whose instructions are 
 
 | | What is new | Where |
 |---|---|---|
-| **It learns** | Nobody tells it what is on four pins. It finds clock, data, frame signal and pairs, the length of a symbol, the line code and the CRC | `proto_learner`, `crc_hunter`; docs/ISA.md, section 6 |
+| **It learns** | Nobody tells it what is on four pins. It finds clock, data, frame signal and pairs, the length of a symbol and the line code. Another circuit finds which CRC the frames end with, for a program that asks it; none of the programs here does | `proto_learner`, `crc_hunter`; docs/ISA.md, section 6 |
 | **It holds eight rules** | A rule is data, 8 bytes: rate, role of each pin, words, line code, sync header, CRC. Two receivers race on the same signal with different rules, and the one whose words are right leads. If the protocol changes, the watchdog lets go and the race finds the next rule, without a host | `rule_dict`, `proto_race`; section 7 |
 | **It reports by itself** | What it receives leaves on one pin as binary data objects with number, time and CRC, and says when something was lost | `do_stream`; section 7 |
 
@@ -107,7 +107,7 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 
 * The search costs bytes. They are counted in the lines above. Behind the first frame of a lead none are lost for lack of space, and the demo fails if one is. The second line of each device says how much room it leaves on `uo6`, and how much is proven to be enough for any signal (docs/FIRMWARE.md, "How fast `uo6` has to be"). Where it leaves less, that nothing is lost is an observation and no proof.
 * If a device is faster than that only for a while, bytes are lost, and the next three frames at most say so; behind them nothing is missing again (`settle`). The demo has no such device; `tb/adversary.py`, `hostile_burst`, has.
-* A wrong rule can lead for a while. Two UARTs differ in nothing but their stop bits. The demo lists such leads ("false lead") if they happen. One in front of the unknown UART is expensive: every slot is tried once more before the learner is asked, and with 24 seeds 309 to 607 of its 1,000 bytes went by, and 159 to 269 without such a lead. `--seed 104` shows one, `--seed 105` one of a rule whose device has gone.
+* A wrong rule can lead for a while. Two UARTs differ in nothing but their stop bits. The demo lists such leads if they happen: "led for a while, though no device follows it", or the kind `false lead` with `--json`. One in front of the unknown UART is expensive: every slot is tried once more before the learner is asked, and with 24 seeds 309 to 607 of its 1,000 bytes went by, and 159 to 269 without such a lead. `--seed 104` shows one, `--seed 105` one of a rule whose device has gone.
 * The signals that the learner measures have no pauses inside the data other than whole bits. Pauses that are not whole bits make the measured rate up to 5 % wrong, and it takes longer or does not settle: docs/ARCHITECTURE_WHITEPAPER.md, section 5.4, 5.
 * All limits of the programs, with reasons: docs/FIRMWARE.md.
 
@@ -118,14 +118,14 @@ A frame on `uo6` is `AA 55 | DO_ID | SLOT | FLAGS | TS16 | LEN | payload | CRC-8
 | Public repository, open source | [cop4047/jane-street-protocol-asic](https://github.com/cop4047/jane-street-protocol-asic) opened without a login on January 1, 2027 | **open**: no `LICENSE` file |
 | RTL | `src/`, 15 files, SystemVerilog, and a black box for the SRAM macro | there |
 | Tests, if possible with open tools | `tb/` (cocotb, Icarus Verilog), `tests/` (pytest), `formal/` (SymbiYosys) | there |
-| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed twenty-three times in a row, the last time for `f71f404`, below |
+| Passing GDS and precheck of the Tiny Tapeout flow | `.github/workflows/gds.yaml`; README.md, "Layout", links the run | passed thirty times in a row, the last time for `56cd7ab`, below |
 | Architecture and instruction set | docs/ISA.md, docs/HOST.md, docs/ARCHITECTURE_WHITEPAPER.md | there |
 | Assembler or toolchain, example programs | `toolchain/`, `examples/`, 16 programs | there |
 | Write-up of the verification | docs/VERIFICATION.md, docs/ARCHITECTURE_WHITEPAPER.md, sections 4 to 7 | there |
 | How AI tools were used | docs/ARCHITECTURE_WHITEPAPER.md, section 6 | there |
 | External parts that the design needs | docs/FIRMWARE.md; README.md, "What this is not" | there |
 | 8x4 tiles in `info.yaml` | `tiles: "8x4"` | there |
-| Gate-level simulation, recommended | `make gates`, unit delays; README.md: 37 of 37 tests on the synthesised netlist and on the routed one | there |
+| Gate-level simulation, recommended | `make gates`, unit delays; README.md: 39 of 39 tests on the synthesised netlist and on the routed one | there |
 | Demo, optional | `scripts/demo_cli.py` | there |
 
 The page names flexibility as the main criterion: can the chip be programmed for protocols it was not designed for? The shortest evidence is `examples/`: CAN, JTAG and PS/2 were added as programs. It also favours designs that make the most of the area, and weighs the write-up heavily. For the area: README.md, "Layout", with what the standard cells and the SRAM macros take and what is left. For the write-up: it says what is *not* shown, too.
@@ -155,7 +155,7 @@ No chip exists, so nobody has done this. It follows from docs/HOST.md.
 1. Select the design, set the clock to 60 MHz, release the reset. A design that is deselected loses power and with it its programs and rules.
 2. SPI mode 0 on `ui5` (SCK), `ui6` (MOSI), `ui7` (CS#), `uo7` (MISO); up to clk / 4 to the chip and clk / 6 from it.
 3. Send `60`: the answer repeats `50 45 04 63`. If not, stop here.
-4. Load `examples/rules.s`, start thread 0 (`50 01`), push nine bytes for each rule, the slot and the eight that `toolchain/rules.py` makes. Wait until the FIFO to it is empty, then stop it (`50 00`).
+4. Load `examples/rules.s`, start thread 0 (`50 01`), push the nine bytes that `toolchain/rules.py` prints for each rule, the slot and its four words. Wait until the FIFO to it is empty, then stop it (`50 00`).
 5. Load both threads of `examples/race.s`, start them in the same clock (`50 03`), connect the signal to `ui0` to `ui3` and a serial port at the rate given to `rules.s` to `uo6`.
 6. `python3 toolchain/do_parser.py` reads what that port has recorded.
 
@@ -167,7 +167,7 @@ Until the race begins, and again when it has ended, `uo6` is low: it is an outpu
 
 The first two are done and have to pass again after every change in `src/`:
 
-1. **GDS.** README.md, "Layout", names twenty-three runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `f71f404`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
+1. **GDS.** README.md, "Layout", names thirty runs in a row in which the job `gds` has passed, in 27 to 44 minutes, the last one for commit `56cd7ab`. A run of the same flow on a PC has 0.74 ns left at 60 MHz in the slow corner. Look at the run of the commit that is sent in: it has to pass, too.
 2. **Precheck.** The same runs, 6 to 10 minutes. The [template](https://github.com/TinyTapeout/ttihp-verilog-template/blob/main/.github/workflows/gds.yaml) also has `gl_test` and `viewer`, and uses the release `ttihp27a` of the action, where `gds.yaml` here has `main`.
    `gl_test` expects a `test/` directory like that of the template; the tests here are in `tb/`, so it needs an adapter.
 3. **`docs/info.md`.** The data sheet is there. `.github/workflows/docs.yaml` checks it and `info.yaml` after each push to `main`, as in the template. Look at that run, too, before sending the form.

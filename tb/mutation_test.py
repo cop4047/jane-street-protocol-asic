@@ -42,7 +42,7 @@ TALKS = [("protocols", f"test_race_{t}", "1") for t in ("faults_1", "unknown_2",
 BRIDGE = units("bridge_corners", "bridge_between_two_programs", "bridge_soak", "thread_1_keeps_pace_with_thread_0", "how_far_thread_1_may_fall_behind", "words_of_a_program_in_front_of_a_race", "what_waits_for_the_win", "thread_1_stands_still_for_once") + [("protocols", f"test_bridge_{t}", "1") for t in ("1", "3", "hot_0")]
 PINS = [*(("link", "test_host_link", str(i)) for i in range(1, 5)), ("top", "all", "0")]
 TESTS = {
-    "proto_thread.sv": CORE + HUNTER,          # the bits that it gives to the hunter
+    "proto_thread.sv": CORE + HUNTER + units("a_lane_that_waits_takes_no_words"),          # the bits that it gives to the hunter
     "proto_learner.sv": LEARNER + SHARED,
     "crc_hunter.sv": HUNTER + SHARED,
     "rule_dict.sv": RACE + BRIDGE + TALKS + CORE,
@@ -122,7 +122,6 @@ EQUIVALENT = {
     ("proto_thread.sv", "is_fifo[&& ff_ready -> ]"): "a FIFO takes nothing when it is full and gives nothing when it is empty; the proof `handshake` notices it, because there the FIFO is not asked",
     ("proto_thread.sv", "lc_usb[&& (is_out || ev_in) -> ] && usb_bit"): "`hold` asks for `is_out` and the others for `usb_go`, which has the same condition",
     ("proto_thread.sv", "!a_rel[&& !a_val -> ]"): "where both say so, high wins: `(out_d & ~dr_lo) | dr_hi`",
-    ("proto_thread.sv", "assign sig_re = [done && -> ]"): "`sget` waits for nothing, so this is a thread that is stopped, and then the bridge, which alone looks at it, is held empty; the proof `handshake` notices it",
     ("proto_thread.sv", "wire consume = [done && -> ]"): "who waits for a tick goes on as soon as there is one, so there is none to take or to lose while it waits",
     ("proto_learner.sv", "if (!rst_n) f <= ["): COPY,
     ("proto_learner.sv", "if (!rst_n) [f <="): COPY,
@@ -252,7 +251,7 @@ EQUIVALENT.update({
     ("proto_core.sv", "crc_id[t] a clock later: "): NEW_SLOT,
     ("proto_core.sv", "do_id[t] a clock later: "): "it changes only with the slot, and when the line takes this byte of the header the slot has been the same for a clock or more",
     ("do_stream.sv", "head[l] a clock later: "): "nothing is pushed out of the lane that is on the line, and between two bytes of a frame there are ten bits",
-    ("proto_host_spi.sv", "h_pop a clock later: "): "the byte that it takes was copied when the answer was loaded, and the next one is looked at a byte later; the proof `host` notices it",
+    ("proto_host_spi.sv", "h_pop a clock later: "): "the host gets the same bytes: the one that it takes was copied when the answer was loaded, and the next one is looked at a byte later.  The chip is not the same: a thread that pushes into a full FIFO finds room a clock later, as if SCK had come a clock later; the proof `host` notices it",
     ("proto_core.sv", "h_prog_q a clock later: "): "as for `h_prog_re`: a thread that stands still has the same word at its output for the whole byte before the host link takes it",
     ("proto_host_spi.sv", "h_prog_re a clock later: "): "its address has been there for a byte before anybody looks at the word, so a clock does not matter",
 })

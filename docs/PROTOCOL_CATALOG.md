@@ -11,7 +11,7 @@ All instruction counts below are verified directly with `toolchain/asm.py`, and 
 | Resource | Specification |
 |---|---|
 | Core clock | 60 MHz (`CLK = 60000000`) |
-| Execution model | Two independent 32-bit threads (`thread 0`, `thread 1`), 1 instruction/clock + event wait |
+| Execution model | Two independent threads (`thread 0`, `thread 1`) with 32-bit instructions and 16-bit registers, 1 instruction/clock + event wait |
 | Program store | 64 × 32-bit instructions per thread (ISA branch target field supports up to 256) |
 | Host interface | SPI Mode 0 MSB-first on `ui[5]` (SCK), `ui[6]` (MOSI), `ui[7]` (CS#), `uo[7]` (MISO); up to 15 MHz write / 10 MHz read in simulation |
 | Host FIFOs | 8-byte TX (host → thread) and 8-byte RX (thread → host) per thread |
@@ -35,7 +35,7 @@ All 16 programs in `examples/` assemble with `python3 toolchain/asm.py examples/
 | `examples/learn.s` | Signal Learner | 0 | 19 / 0 | `ui0`–`ui3` (listen only) | ≥ 4 clk/symbol (15 Mbit/s) |
 | `examples/rules.s` | Rule Loader | 0 | 22 / 0 | none (configures `uo6` baud) | — |
 | `examples/race.s` | Multi-Protocol Race | 0 & 1 (or 0 with `BRIDGE=1`) | 63 / 63 (63 / 0) | `ui0`–`ui3` in, `uo6` DO out | UART 5 Mbaud, clocked 5 MHz (8b) / 4 MHz (1b), Manchester 6 Mbit/s |
-| `examples/bridge.s` | Cross-Protocol Bridge | 1 (paired with `race.s -D BRIDGE=1`) | 0 / 63 | `ui0`–`ui3` in, `uo0`–`uo3` out, `uo6` DO | Same receiver limits; objects ≤ 16 B (incl. CRC), words ≤ 8 b |
+| `examples/bridge.s` | Cross-Protocol Bridge | 1 (paired with `race.s -D BRIDGE=1`) | 0 / 64 | `ui0`–`ui3` in, `uo0`–`uo3` out, `uo6` DO | Same receiver limits; objects ≤ 16 B (incl. CRC), words ≤ 8 b |
 | `examples/inline_stamp_relay.s` | Cut-Through Relay | 0 & 1 | 32 / 39 | `ui0`–`ui2` in, `uo0`–`uo2` out | Clock in ≤ 4 MHz (5 MHz found); clock out faster than in |
 | `examples/spi_controller.s` | SPI | 0 | 23 / 0 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | SCK ≤ 10 MHz (`clk/6`); gapless ≤ 6 MHz (`clk/10`) |
 | `examples/spi_target.s` | SPI | 1 | 0 / 25 (`CPHA=0`) or 0 / 21 (`CPHA=1`) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | SCK ≤ 5 MHz (`clk/12`) |
@@ -60,7 +60,7 @@ All 16 programs in `examples/` assemble with `python3 toolchain/asm.py examples/
   * **Host contract:** Push bytes to thread 0 TX FIFO to transmit back-to-back; pop received bytes from thread 1 RX FIFO. Bytes with a low stop bit are dropped; `rxovf` indicates host FIFO overflow.
 * **`examples/auto_uart.s`** — Rate-blind full-duplex 8N1 UART driven by the hardware learner and rational `DPLL` time base.
   * **Configurable `.equ`:** `TX` (`uo0`), `RX` (`ui0`).
-  * **Behavior:** Thread 1 arms `learn` on `RX`, waits for a credible plain-levels verdict (`~180` edges / `~50` bytes), loads `unit_n`/`unit_d` into its rational time base, waits for 11 consecutive high bit times to establish byte alignment, and signals thread 0 via shared flags `1` (rate known) and `2` (rate updated). A framing error (low stop bit) triggers re-learning.
+  * **Behavior:** Thread 1 arms `learn` on `RX`, waits for a credible plain-levels verdict (`~180` edges / `~50` bytes), signals thread 0 via shared flags `1` (rate known) and `2` (rate updated), and waits for 11 consecutive high bit times, sampled twice per bit, to establish byte alignment. Then it receives with `unit_n`/`unit_d` in its rational time base. A framing error (low stop bit) triggers re-learning.
   * **Caveats:** 1 or 2 stop bits are supported; 1.5 stop bits (inter-byte pauses near 0.5 symbol) are not supported.
 
 ### 3.2 Synchronous Clocked Buses (SPI & I2C)
@@ -140,14 +140,15 @@ Append `+ones` (all-ones initial remainder) and/or `+inv` (inverted transmitted 
 # Slot 0: 115200 baud 8N1 UART on ui0, DO_ID 0x10
 python3 toolchain/rules.py "slot=0 rate=115200 pins=data mode=single code=levels do=0x10"
 
-# Slot 1: 2 MHz clocked link (ui0=data, ui1=clock, ui2=frame), MSB-first, DO_ID 0x21
+# Slot 1: 1 MHz clocked link (ui0=data, ui1=clock, ui2=frame), MSB-first, DO_ID 0x21 (rate counts symbols, and a clock period has two)
 python3 toolchain/rules.py "slot=1 rate=2000000 pins=data,clock,frame mode=clocked msb do=0x21"
 
-# Slot 2: 1 Mbit/s Manchester bursts with SFD 0xD5 and X.25 CRC-16, DO_ID 0x32
-python3 toolchain/rules.py "slot=2 rate=1000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32"
+# Slot 2: 1 Mbit/s Manchester bursts with SFD 0xD5 and X.25 CRC-16, DO_ID 0x32 (rate counts symbols, and a Manchester bit has two)
+python3 toolchain/rules.py "slot=2 rate=2000000 pins=data mode=single code=manchester sync=0xD5 crc=crc16+ones+inv do=0x32"
 
-# Slot 7: Reserved for RACE_AUTO hardware learner verdicts with fixed DO_ID 0x70
-python3 toolchain/rules.py "slot=7 rate=115200 pins=data do=0x70"
+# Slot 7 with RACE_AUTO: left empty (rule_d = 0) for the learner's verdict, with only its DO_ID 0x70.
+# toolchain/rules.py always makes a complete rule, which would race like any other, so send these nine bytes to examples/rules.s (shown decoded here)
+python3 tools/protocol_visualizer.py rule-decode --bytes 07 00 00 00 70 00 00 00 00
 ```
 
 ---
@@ -166,7 +167,7 @@ During any active race (`RACE_ON`), `do_stream.sv` serializes confirmed objects 
 * **Header size:** 8 bytes (`SYNC` through `LEN`); **trailer:** 1 byte (`CRC-8`); total wire size = `9 + LEN` bytes (`9..25` bytes).
 * **CRC-8/SMBUS:** Polynomial `0x07`, initial value `0x00`, MSB-first, computed over `DO_ID .. PAYLOAD[-1]` (all bytes after `AA 55`). Published check value: `crc8(b"123456789") == 0xF4`.
 * **Timestamp (`TS`):** 16-bit little-endian microsecond counter (`cycles // 60 & 0xFFFF`). For normal frames, records the good report of the first object in the frame; for `won` or `lost_lead` frames, records when the lead was gained or lost (`lost_lead` wins if both are set). `toolchain/do_parser.py` unwraps overflows into a monotonic `time` field provided consecutive frames are ≤ 65.535 ms apart.
-* **Buffer limits:** 16-byte ring per lane; up to 14 bytes are retained prior to winning the lead (older bytes evicted with `FLAGS.lost` set); up to 16 bytes fit once a frame is actively streaming (`SLOT` byte onward).
+* **Buffer limits:** 16-byte ring per lane; up to 14 bytes are retained while no frame of that lane is being sent, before the win and after it (older bytes evicted with `FLAGS.lost` set); up to 16 bytes fit from the `SLOT` byte of its frame to the end, and what does not fit then is lost, also with `FLAGS.lost`.
 
 ### `FLAGS` Byte Bitfield
 
@@ -222,9 +223,9 @@ Evaluates 16 hypotheses simultaneously (`index = 4*p + 2*ones + inverted`) on th
 | `bridge` | `12` | T0 write / read | Write `7:0` byte + bit `8` (`BRIDGE_LAST`) outside a race; read current occupancy (`0..16`) |
 | `bridge` | `12` | T1 read | Pops next word: bit `15` valid, bit `14` discontinuity/drop preceding this word, bit `8` last byte of object, `7:0` byte (`0` when empty) |
 | `now` | `13` | read | 16-bit microsecond counter at 60 MHz (`cycles // 60 & 0xFFFF`), shared with DO timestamps |
-| `t_cfg` | `27` | read | Derived transmitter `cfg` for thread 1's active rule slot (`DPLL`, line code, `CRC_TX`, `CRCINV`, `TXMSB`, bit `5` = clocked) |
+| `t_cfg` | `27` | read | Derived transmitter `cfg` for the active rule slot of the thread that reads it, with a bridge thread 1 (`DPLL`, line code, `CRC_TX`, `CRCINV`, `TXMSB`, bit `5` = clocked) |
 | `t_shift` | `28` | read | Left-shift amount in `osr` (`16 - bits` if MSB-first, else `0`) |
-| `t_crc` | `29` | read | CRC bit width for thread 1's active rule slot (`0` if none) |
+| `t_crc` | `29` | read | CRC bit width for the same slot (`0` if none) |
 
 During `RACE_ON | RACE_BRIDGE`, only thread 0 receives (even slots) while thread 1 transmits on role-mapped `uo[3:0]`; confirmed objects cross atomically with 8- or 16-bit CRCs stripped by hardware, and objects that fail or overflow are discarded whole without partial leakage.
 

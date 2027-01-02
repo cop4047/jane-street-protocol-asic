@@ -12,7 +12,7 @@
 #   make area            synthesis for the IHP cells, compared with the budget (YOSYS=path)
 #   make gates           the pin-level tests on build/netlist.v (scripts/fetch_cells.sh and scripts/synth_yosys.ys first)
 #   make timing LAYOUT=dir   the same tests on the routed netlist with the delays of its wires and cells, in three corners; dir is `final` of a LibreLane run (OSS CAD Suite)
-#   make record LAYOUT=dir   every net of the layout while the programs of examples/ run, into build/record, for scripts/power.tcl and scripts/ir_drop.tcl; KEEP=1 keeps the VCD files for scripts/peak_drop.py
+#   make record LAYOUT=dir   every net of the layout while the programs of examples/ run, into build/record, for scripts/power.tcl and scripts/ir_drop.tcl; KEEP=1 keeps the VCD files for scripts/peak_drop.py; RECORD_CORNER=fast for another corner
 #   make lint            Verilator -Wall
 #   make formal          the proofs of formal/, and known mistakes that they have to notice (OSS CAD Suite on the PATH or in OSS_CAD_SUITE)
 # CORE_SHARDS=n CORE_PROGRAMS=n   how many independent random runs, and how many programs in each
@@ -88,9 +88,10 @@ timing-$(1)-%: timing-build-$(1)
 endef
 $(foreach c,$(CORNERS),$(eval $(call TIMING,$(c))))
 record: $(patsubst example_%,record-%,$(filter example_%,$(TOP_TESTS)))
-record-%: timing-build-typ
+RECORD_CORNER ?= typ
+record-%: timing-build-$(RECORD_CORNER)
 	mkdir -p $(ROOT)/build/record
-	export CORNER=typ RECORD=$(ROOT)/build/record/$*.vcd && $(RUN) timing example_$* 0
+	export CORNER=$(RECORD_CORNER) RECORD=$(ROOT)/build/record/$*.vcd && $(RUN) timing example_$* 0
 	cd $(ROOT)/build/record && python3 $(ROOT)/scripts/activity.py $*.vcd > $*.txt $(if $(KEEP),,&& rm $*.vcd)
 top-%:
 	$(RUN) top $* 0

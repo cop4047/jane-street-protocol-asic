@@ -257,6 +257,18 @@ def test_the_voltage_drop_in_the_readme_is_that_of_the_table():
     assert max(peaks) == peaks[-1] and min(peaks) == peaks[5]                                    # no decap cells; everything in favour of the chip
 
 
+def test_the_hold_slack_with_the_voltage_drop_in_the_readme_is_that_of_the_table():
+    text, readme = read("docs", "VERIFICATION.md").replace("\r\n", "\n"), read("README.md")
+    rows = re.findall(r"^\| (Typical|Fast), (\w+) \| (\d+) \| at (?:the top|the bottom|both ends) \| ([\d.]+) \| ([\d.]+) \| ([\d.]+) \|$", text, re.M)
+    assert len(rows) >= 7 and {row[1] for row in rows} == {"Ethernet", "relay"}
+    _, typical, fast = re.search(r"^\| Hold slack in the same corners.*\| ([\d.]+) ns, ([\d.]+) ns, ([\d.]+) ns \|$", readme, re.M).groups()
+    for corner, name, _, before, after, sram in rows:
+        assert f"{float(before):.2f}" == {"Typical": typical, "Fast": fast}[corner], name        # the slack of the layout that README.md is about
+        assert 0 < float(after) < float(before) and float(after) < float(sram), (corner, name)
+    worst = [row for row in rows if row[0] == "Fast"]
+    assert f"{max(int(row[2]) for row in worst)} mV there" in readme and f"| {min(float(row[4]) for row in worst):.2f} ns of the {fast} |" in readme
+
+
 def test_the_workflows_name_the_process_of_the_chip():
     # Without `pdk` the action for the layout stops, but the one for the datasheet goes on with the tiles of another process
     steps = []

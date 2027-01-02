@@ -147,12 +147,13 @@ LibreLane 3.1 with the settings of `src/config.json`, the same that `.github/wor
 | Hold slack in the same corners, on top of 0.25 ns for the uncertainty of the clock ([the SRAMs in the fast corner](docs/VERIFICATION.md#what-is-not-covered)) | 0.54 ns, 0.23 ns, 0.07 ns |
 | Area of cells and macros, with clock tree, repair and hold buffers | 0.507 mm², 42 % of the rows |
 | Wires | 1.71 m on Metal2 to Metal4 |
-| Time in GitHub Actions; [every run](https://github.com/cop4047/jane-street-protocol-asic/actions/workflows/gds.yaml) from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) to [`9363456`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53204565982) has passed, 22 in a row, the last 16, from [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599) on, with the margins of today | 27 to 44 min to the GDS, 6 to 10 min for the precheck, 3 to 5 min for the tests on the netlist |
+| Time in GitHub Actions; [every run](https://github.com/cop4047/jane-street-protocol-asic/actions/workflows/gds.yaml) from [`aec4c7c`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53056182491) to [`f71f404`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53216185183) has passed, 23 in a row, the last 17, from [`b869c59`](https://github.com/cop4047/jane-street-protocol-asic/actions/runs/53091898599) on, with the margins of today | 27 to 44 min to the GDS, 6 to 10 min for the precheck, 3 to 5 min for the tests on the netlist |
 | Pins with slower edges than their timing tables go, in all corners | 0; the slowest at an SRAM has 0.35 ns of 0.60 |
 | Outputs with more inputs behind them than the cell library recommends; outputs with too much capacitance | 14; 0 |
 | Power in the typical corner while both threads run, with every edge of a simulation counted ([each program](docs/VERIFICATION.md#power)) | 10.7 to 12.4 mW, 10.6 of them for the clock alone |
 | Average voltage drop in the power stripes and rails, if each stripe got its current at one end only ([how](docs/VERIFICATION.md#voltage-drop)) | at most 6.9 mV of 1.2 V |
 | The same right behind a clock edge, with the decap cells of the layout | 103 mV for some 50 ps |
+| Hold slack in the fast corner if each buffer of the clock tree is as slow as this drop makes it, 143 mV there ([how](docs/VERIFICATION.md#voltage-drop)) | 0.04 ns of the 0.07 |
 
 `python3 scripts/layout_report.py runs/wokwi/final/metrics.json` compares this table with a run. In GitHub Actions the job `netlist` does that for the layout made there, compares the places of the cells and the wires with `scripts/layout_hash.py`, and runs the tests of `make gates` on its netlist; the three results are annotations of the run. A second workflow, `.github/workflows/docs.yaml`, checks `info.yaml` and `docs/info.md` and builds the page of the datasheet from them.
 
@@ -222,7 +223,7 @@ scripts/fetch_cells.sh                                    # IHP's cell library, 
 python3 scripts/area_report.py
 cd tb && make -j16 gates
 make -j16 timing LAYOUT=.../runs/wokwi/final              # with the delays of a finished layout, and the OSS CAD Suite
-make -j14 record LAYOUT=.../runs/wokwi/final              # the edges of every net, for the power and the voltage drop: scripts/power.tcl, scripts/ir_drop.tcl, scripts/peak_drop.py
+make -j14 record LAYOUT=.../runs/wokwi/final              # the edges of every net, for the power and the voltage drop: scripts/power.tcl, scripts/ir_drop.tcl, scripts/peak_drop.py, scripts/peak_hold.py
 ```
 
 | Directory | Content |

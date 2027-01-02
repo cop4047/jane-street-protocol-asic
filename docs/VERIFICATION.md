@@ -14,7 +14,7 @@ and the RTL on purpose.
 | `make top` | the chip through its pins: loading, readback, FIFOs, errors, reset, all programs | directed expectations; the pins of the model in every clock |
 | `make gates` | `build/netlist.v` with IHP's cell models, unit delays: the synthesised netlist, or the routed one. In GitHub Actions the job `netlist` runs it on the netlist that was made there | the tests of `make top`, and four runs of the random SPI traffic |
 | `make timing LAYOUT=dir` | the netlist of a finished layout with the delays of its wires and cells, in three corners | the same tests; and each setup, hold and recovery time and pulse width, at every flip-flop and SRAM |
-| `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power and `scripts/ir_drop.tcl` the voltage drop. With `KEEP=1` the edges themselves stay, for `scripts/peak_drop.py` |
+| `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power and `scripts/ir_drop.tcl` the voltage drop. With `KEEP=1` the edges themselves stay, for `scripts/peak_drop.py`, and `RECORD_CORNER=fast` takes that corner |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
 | `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
@@ -275,10 +275,32 @@ that the layout tools put into the gaps. `scripts/peak_drop.py` calculates both 
 
 * **So for a moment the tile can take most of the 120 mV** by which the 1.08 V of the slow corner are below the nominal voltage. Until 1 January 2027 it said here that it takes less than a tenth, from the average alone.
 * It is short, and the same in each clock: in the relay, in the clock in which its logic has the highest peak, it is within 0.1 mV of the one of Ethernet. The worst cells are buffers of the clock tree while they switch. The mean of all cells comes to 33 mV at most, 1.1 ns behind the peak the worst cell is at 25 mV, the falling edge of the clock makes a second peak of half the height, and over the whole clock the mean of the cells is 4.2 mV. A long path waits through all of the clock, so for setup the mean counts, and that is small.
-  For hold it is the difference between two neighbours in the clock tree during these picoseconds. What it does to the 0.07 ns of slack there was not calculated. There are 0.25 ns for the uncertainty of the clock on top of that slack.
+  For hold it is the difference between two neighbours in the clock tree during these picoseconds, which comes next.
 * **The decap cells are needed.** LibreLane puts them in by itself. Nothing in this flow checks how much they help, and it does not report this peak.
 * **Is the solver right?** With the average currents it has to give the voltages of OpenROAD at every supply pin, to 0.02 mV, or it stops. The charge of the clock tree, counted edge by edge, is 4.259 mW, where OpenSTA has 4.261 for the same cells. With steps of 5 ps instead of 10 the peak is 102 mV and not 103.
-* Left out: the capacitance of cells that stand still, of the wells and in the SRAMs, which would make it less, and everything outside the tile, which would make it more. The ends of the stripes are held at their voltage. Typical corner only, and nothing of this has been measured.
+* Left out: the capacitance of cells that stand still, of the wells and in the SRAMs, which would make it less, and everything outside the tile, which would make it more. The ends of the stripes are held at their voltage. The table is for the typical corner, and nothing of this has been measured.
+
+**What that does to hold.** A flip-flop that sends early and one that receives late is what hold is afraid of, and a buffer of the clock tree with less voltage is late. In the fast corner, where the slack is smallest, the same charge moves in less time, and the peak is 143 mV. `scripts/peak_hold.py` gives each
+of the 422 buffers with something behind them the delay that it has with its own voltage, and OpenSTA calculates the slack again, with the derate of 5 % and the 0.25 ns for the uncertainty of the clock as before:
+
+| Smallest hold slack in ns | Highest drop in mV | Current enters | Without the drop | With it | At an SRAM, with it |
+|---|---:|---|---:|---:|---:|
+| Typical, Ethernet | 103 | at the top | 0.230 | 0.208 | 0.289 |
+| Typical, Ethernet | 88 | at the bottom | 0.230 | 0.208 | 0.290 |
+| Typical, Ethernet | 67 | at both ends | 0.230 | 0.208 | 0.290 |
+| Fast, Ethernet | 143 | at the top | 0.066 | 0.042 | 0.117 |
+| Fast, Ethernet | 123 | at the bottom | 0.066 | 0.042 | 0.117 |
+| Fast, Ethernet | 99 | at both ends | 0.066 | 0.042 | 0.117 |
+| Fast, relay | 143 | at the top | 0.066 | 0.042 | 0.117 |
+
+* **The drop takes more than a third of the slack in the fast corner, and no hold time is missed.** It is counted against the chip: on the way to the flip-flop that sends, each buffer has the lowest drop of the time in which the edge goes through it, on the way to the one that receives the highest. What both ways share is not counted
+  twice. The data get nothing for being slower, too.
+* **How much slower is a buffer with less voltage?** The PDK has a second library for each temperature, at 1.65 V and 1.5 V. From one to the other the delays of these buffers change by 38 to 58 %, each with its own slew and load. Below 1.32 V there is none, so the curve has to be continued: V / (V - Vt)^1.3, with the Vt that fits both. The exponent
+  is an assumption. With 1, the steepest, 0.038 ns are left in the fast corner and 0.202 in the typical one, and with a straight line 0.047 and 0.215.
+* **Why does it hardly matter where the current enters?** The buffers on the way to the flip-flop that receives on the worst path have nearly the same drop in all three cases, within 5 mV. So it arises close to them, in the rails and vias, and not along the stripes. The highest drop of the chip is at other buffers.
+* **If there were no drop at all on the way to each flip-flop that sends, and 100 mV at every buffer on the way to each that receives**, which cannot be, 0.016 ns would be left.
+* With no drop the commands of `peak_hold.py` give the slack of LibreLane's report to the last digit, 0.066263 ns. The supply was calculated with the edges of a simulation in the same corner.
+* Left out: that an edge goes from a buffer with one supply to a buffer with another one, which moves the threshold. By hand that is some 1 ps for 20 mV between the middles of the two supplies. Hold is a question of one clock; the clocks are those with the highest peak of the logic.
 
 ## Changed RTL
 
@@ -386,7 +408,8 @@ The checks for setup and hold stop the run if one of the three corners fails, no
 * **In the fast corner the cells are at -40 °C and the SRAMs at -55 °C.** The PDK has no other library of the macro for 1.32 V. For setup that is as good as equal, with 10 ns left. For hold it is a little too kind: the SRAM wants its inputs held for
   longer the slower it is. The smallest hold slack at an SRAM is 0.13 ns in this corner. With the library of the macro for 25 °C and 1.20 V beside the same fast cells it would be -0.05 ns, 0.18 ns less at most, and that is too strict. The truth lies in between: if the whole
   difference came from the temperature, and evenly, these 15 degrees would cost 0.03 ns, and the smallest slack of the chip would stay the 0.07 ns between two flip-flops. That is an estimate. All these numbers are on top of 0.25 ns for the uncertainty of the clock.
-* **What the peak of the voltage drop does to hold.** Behind each clock edge the supply of the tile sinks by up to 0.1 V for a moment ([above](#voltage-drop)). The timing analysis has one voltage for all cells, and how much two neighbours in the clock tree differ then was not calculated.
+* **The supply outside the tile.** Behind each clock edge the supply of the tile sinks by up to 0.14 V for a moment, and hold survives that ([above](#voltage-drop)). But the calculation holds the ends of the power stripes at their voltage. What the chip around the tile and its bond wires add is not known here. It would be much the same for all
+  cells of the tile, and that does little: with 100 mV less at every buffer of the clock tree 0.060 ns of the 0.066 are left. How a buffer behaves below 1.32 V at -40 °C is continued from the libraries at 1.32 and 1.65 V, not taken from one.
 * **14 outputs drive more inputs than the cell library recommends**, 9 to 12 instead of 8. LibreLane reports it and goes on. It is a rule of thumb for what these outputs have to charge, and that is checked by itself: no output has too much
   capacitance, and no edge is too slow. The delay of these nets is in the timing analysis.
 * **Metastability** is not simulated. The two flip-flops of the synchroniser are there against it; inputs in the tests change at any phase, but a flip-flop always sees a clean 0 or 1.

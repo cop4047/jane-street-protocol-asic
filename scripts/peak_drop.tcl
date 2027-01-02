@@ -2,6 +2,7 @@
 #
 #   LAYOUT=.../runs/wokwi/final PDK=.../ihp-sg13cmos5l RECORD=build/record/ethernet.txt OUT=build/peak NET=VPWR openroad -exit -no_splash scripts/peak_drop.tcl      # and with NET=VGND
 #
+# CORNER=fast: 1.32 V and -40 C (the SRAMs -55 C) instead of 1.2 V and 25 C, with a RECORD from that corner.
 # Writes into the directory OUT:
 #   NET.sp     every resistance of the stripes, vias and rails of this net, with the supply at the top end of each stripe
 #   NET.v      which node each supply pin of each cell is at, and its voltage with the average currents of the record, to compare the solver with
@@ -11,11 +12,13 @@ set top   tt_um_cop4047_proto_emu
 set libs  $::env(PDK)/libs.ref
 set net   $::env(NET)
 set out   $::env(OUT)
-set volts [dict get { VPWR 1.2 VGND 0.0 } $net]
+set corner [expr { [info exists ::env(CORNER)] ? $::env(CORNER) : "typ" }]
+lassign [dict get { typ { 1.2 typ_1p20V_25C typ_1p20V_25C } fast { 1.32 fast_1p32V_m40C fast_1p32V_m55C } } $corner] volts cells_at sram_at
+if { $net eq "VGND" } { set volts 0.0 }
 
 read_db $::env(LAYOUT)/odb/$top.odb
-read_states $libs/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib
-read_liberty $libs/sg13cmos5l_sram/lib/RM_IHPSG13_1P_64x16_c2_typ_1p20V_25C.lib
+read_states $libs/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_$cells_at.lib
+read_liberty $libs/sg13cmos5l_sram/lib/RM_IHPSG13_1P_64x16_c2_$sram_at.lib
 read_sdc $::env(LAYOUT)/sdc/$top.sdc
 read_spef $::env(LAYOUT)/spef/nom/$top.nom.spef
 use_record

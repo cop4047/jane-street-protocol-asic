@@ -20,6 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import asm  # noqa: E402
 import demo_cli  # noqa: E402
+import do_parser  # noqa: E402
 from board import Listener, Talk, bridge_rules, uart_decode, words_of  # noqa: E402
 from do_parser import Parser  # noqa: E402
 from rules import Rule  # noqa: E402
@@ -30,6 +31,7 @@ STATUS, WPROG, PUSH, POP, RUN = 0, 1, 3, 4, 5           # docs/HOST.md
 SCK, MOSI, CS_N = 0x20, 0x40, 0x80
 HALF = 4                                                # clocks: SCK is clk / 8
 BIT = demo_cli.BAUD
+TURN = 60 * 65536                                       # clocks until TS begins again
 
 
 def build(work, *change):
@@ -136,6 +138,16 @@ class Rtl(demo_cli.Chip):
         self.miso = miso[-1]
         return miso
 
+    def sleep(self, clocks):
+        """So many clocks without a race, in no time: 65 ms would take the simulator minutes.  test_to_sleep_is_to_wait compares it with the real thing."""
+        assert not self.running and not self.events and clocks > 0
+        self.sim.stdin.write(f"{-clocks} 0\n0 0\n")
+        self.sim.stdin.flush()
+        assert self.sim.stdout.readline() == ".\n"
+        self.c += clocks
+        if not self.uo6:
+            self.race_at = self.c
+
     def command(self, op, thread=0, data=()):
         """One SPI transaction, mode 0: what came back with each byte, sampled at the rising edge."""
         phases = [(5, 0)]
@@ -208,6 +220,11 @@ def test_the_demo_judges_the_rtl(chip, tmp_path, monkeypatch, capsys):
     made, talks = [], []
 
     class Seen(Rtl):
+        def load(self, name, defines=None):
+            super().load(name, defines)
+            if name == "race.s":                                                # the chip has run for a while, so TS overflows in the middle of the demo
+                self.sleep(TURN - 60 * 5000 - self.c)
+
         def attach(self, some):
             talks.extend(some)
             super().attach(some)
@@ -225,6 +242,7 @@ def test_the_demo_judges_the_rtl(chip, tmp_path, monkeypatch, capsys):
     parser = Parser()
     frames = parser.feed(data)
     assert len(frames) > 50 and not (parser.skipped or parser.damaged or parser.buf)
+    assert [a.ts > b.ts for a, b in zip(frames, frames[1:])].count(True) == 1 and frames[0].time < 65536 < frames[-1].time, "TS has not overflowed"
     (totals,) = (x for x in said if x["kind"] == "totals")
     assert (totals["frames"], totals["bytes"]) == (len(frames), len(data))
 
@@ -757,3 +775,143 @@ def test_a_broken_object_that_is_taken_is_noticed(name, tmp_path):
     """The controls."""
     change, what = REFUSED[name]
     assert what_is_refused(*broken_objects(build(str(tmp_path), *change))) == what
+
+
+# ------------------------------------------------------------------ TS overflows, and then there is a long silence
+SILENCE = 200_000                                       # microseconds, three times 65,536 and a little
+
+
+def over_the_overflow(program):
+    """A UART talks while TS overflows; the host stops the race, and starts the next one behind a silence, in which an SPI controller talks.  ([(what each has sent, its first and its last clock)], [(byte of uo6, the clock of its start bit)])"""
+    rng, chip = random.Random(21), Rtl(program)
+    demo_cli.fill(chip, RULES)
+    chip.load("race.s")
+    chip.sleep(TURN - 60 * 60 - chip.c)
+    chip.settle()
+    begin = chip.c + 400
+    uart = Talk(rng, RULES[2], [[rng.getrandbits(8)] for _ in range(40)], begin)
+    chip.levels[2] = 1
+    chip.attach([uart])
+    chip.step(int(uart.end) + 3000 - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    parts = [(chip.race_at, chip.uo6[:])]
+    for t in range(2):
+        chip.e.stop(t)
+    chip.settle()
+    chip.sleep(60 * SILENCE)
+    chip.levels[:] = [1, 1, 1, 1]
+    for t in range(2):
+        chip.e.start(t)
+    at, since = len(chip.uo6), chip.c
+    chip.settle()
+    again = chip.c + 400
+    spi = Talk(rng, RULES[5], [[rng.getrandbits(8) for _ in range(4)] for _ in range(12)], again)
+    chip.attach([spi])
+    chip.step(int(spi.end) + 3000 - chip.c)
+    assert not any(chip.status(t)["error"] for t in range(2))
+    chip.close()
+    parts.append((since, chip.uo6[at:]))
+    line = []
+    for clock, levels in parts:
+        first = levels.index(1)
+        line += [(b, clock + first + start) for b, start in zip(*uart_decode(levels[first:], BIT))]
+    return [(bytes(b for o in talk.objects for b in o), first, talk.end) for talk, first in ((uart, begin), (spi, again))], line
+
+
+def by_the_clock(sent, line):
+    """What is wrong with these bytes, or None.  A host with a clock knows when each byte has come, and then every time has to be the true one, counted from the reset and not modulo 65,536."""
+    parser, frames, place = Parser(), [], 0
+    for b, start in line:
+        frames += parser.feed(bytes([b]), (start + 10 * BIT) / 60)
+    if parser.skipped or parser.damaged or parser.buf or not frames:
+        return "the line"
+    for f in frames:
+        slot_begins = line[place + 3][1]                # when its contents are fixed.  formal/age_props.sv: no time is older then than this
+        if not 0 <= slot_begins // 60 - f.time <= (demo_cli.OLDEST * BIT + 4 + 1 + 59) // 60:
+            return "the times"
+        place += len(f.to_bytes())
+    for slot, (want, first, last) in zip((2, 5), sent):
+        mine = [f for f in frames if f.slot == slot]
+        if want[-20:] not in b"".join(f.payload for f in mine):
+            return f"slot {slot}"
+        if not all(first / 60 - 1 <= f.time <= last / 60 + 1 for f in mine if f.payload):
+            return "the times"
+    return None
+
+
+def test_times_over_the_overflow_and_a_long_silence(chip, tmp_path, monkeypatch, capsys):
+    """docs/ISA.md, section 7: TS has 16 bits.  The steps are enough for the overflow in the middle of a race, and behind 200 ms of silence `do_parser.py --clock` is right, and so is the visualizer with what that one writes."""
+    sent, line = over_the_overflow(chip)
+    assert by_the_clock(sent, line) is None
+    data = bytes(b for b, _ in line)
+    frames, damaged = both(data, tmp_path)              # without a clock
+    assert not damaged
+    first = [f for f in frames if f.slot == 2]
+    assert any(a.ts > b.ts for a, b in zip(first, first[1:])), "no overflow while the UART talks"
+
+    # the same bytes as a serial port delivers them: in pieces, each of them up to 27 ms late.  The parser allows 30, so no piece goes on behind the silence
+    rng, pieces, clock, at = random.Random(4), [], [], 0
+    while at < len(line):
+        size = rng.randrange(1, 40)
+        size = next((i for i in range(1, size) if at + i < len(line) and line[at + i][1] - line[at + i - 1][1] > 60 * 1000), size)
+        pieces.append(data[at:at + size])
+        at += len(pieces[-1])
+        clock.append(max(int((line[at - 1][1] / 60 + 10 * BIT / 60 + rng.uniform(0, 27_000)) * 1000), *clock[-1:], 0))
+    port, now = iter([*pieces, b""]), iter(clock)
+
+    class Port(io.BytesIO):
+        def read1(self, n=-1):
+            return next(port)
+    monkeypatch.setattr(do_parser.time, "monotonic_ns", lambda: next(now))
+    monkeypatch.setattr(do_parser.sys, "stdin", type("In", (), {"buffer": Port()})())
+    assert do_parser.main(["--json", "--clock"]) == 0
+    text = capsys.readouterr().out
+    told = [json.loads(x) for x in text.splitlines()]
+    exact = Parser()
+    right = [f for b, start in line for f in exact.feed(bytes([b]), (start + 10 * BIT) / 60)]
+    assert told == [f.as_dict() for f in right]
+    # and what it costs to have no clock: three overflows, for all frames behind the silence and for no other
+    assert [a.time - b.time for a, b in zip(right, frames, strict=True)] == [0 if f.slot == 2 else 3 * 65536 for f in frames]
+
+    log, report = str(tmp_path / "log.jsonl"), str(tmp_path / "log.json")
+    with open(log, "w", encoding="utf-8") as f:
+        f.write(text)
+    run("tools/protocol_visualizer.py", "analyze", log, "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        seen = json.load(f)
+    the_same_frames(right, seen["frames"])
+    assert max(b["time_us"] - a["time_us"] for a, b in zip(seen["frames"], seen["frames"][1:])) >= SILENCE and not any("non-monotonic" in x for x in seen["anomalies"])
+
+
+def test_to_sleep_is_to_wait(chip):
+    """`sleep` writes into two registers, so here is the same race behind a wait, clock by clock.  And the control: a microsecond less is not the same."""
+    def race(wait):
+        rtl = Rtl(chip)
+        demo_cli.fill(rtl, RULES)
+        rtl.load("race.s")
+        wait(rtl)
+        rtl.settle()
+        talk = Talk(random.Random(2), RULES[2], [[b] for b in range(20)], rtl.c + 400)
+        rtl.levels[2] = 1
+        rtl.attach([talk])
+        del rtl.uo6[:]
+        rtl.step(int(talk.end) + 2000 - rtl.c)
+        rtl.close()
+        return rtl.uo6
+    waited = race(lambda rtl: rtl.play([(20_017, CS_N)]))
+    assert 0 in waited[waited.index(1):] and race(lambda rtl: rtl.sleep(20_017)) == waited
+    assert race(lambda rtl: rtl.sleep(20_017 - 60)) != waited
+
+
+LATE = {
+    "the clock of the frames stops at its end": ("do_stream.sv", "now <= now + 16'd1;", "now <= now + 16'(now != 16'hFFFF);"),
+    "the clock of the frames has 15 bits": ("do_stream.sv", "now <= now + 16'd1;", "now <= {1'b0, now[14:0] + 15'd1};"),
+}
+
+
+@pytest.mark.parametrize("name", LATE)
+def test_a_clock_that_overflows_wrongly_is_noticed(name, tmp_path):
+    """The controls.  A race of 2 ms behind a reset, as in the tests above, passes with both of them."""
+    wrong = build(str(tmp_path), *LATE[name])
+    assert verdict(*short_race(wrong)) is None
+    assert by_the_clock(*over_the_overflow(wrong)) == "the times"

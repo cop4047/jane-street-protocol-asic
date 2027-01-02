@@ -2,6 +2,7 @@
 //
 //   <clocks> <ui_in, hex>      these inputs from the next falling edge of the clock on, for so many clocks
 //   0 0                        answer now
+//   -<clocks> 0                so many clocks have gone by: only for a chip without a race and without a thread that runs, where the microseconds of do_stream.sv are all that counts on
 //
 // and stdout gets the levels as <clocks> <drain, hex> <uo_out, hex>, whenever they change, seen at the falling edge in front of the next inputs, and a dot behind each answer.  `drain` is the only net that is not a pin: whether the race
 // holds a thread until its last frame is out, which scripts/demo_cli.py measures.  +vcd=FILE records the clock and the pins.
@@ -32,6 +33,11 @@ module pipe;
         same = 0;
         $fwrite(STDOUT, ".\n");
         $fflush(STDOUT);
+      end else if (clocks < 0) begin
+        if (!(chip.u_core.run === 2'b00 && chip.u_core.race_on === 1'b0 && chip.u_core.u_stream.pre < 60)) $fatal(1, "a chip that is not idle cannot be put ahead");
+        n = (chip.u_core.u_stream.now * 60 + chip.u_core.u_stream.pre + (-clocks) % 3932160) % 3932160;      // 65,536 us
+        chip.u_core.u_stream.now = n / 60;
+        chip.u_core.u_stream.pre = n % 60;
       end else begin
         ui_in = next_ui;
         for (n = 0; n < clocks; n = n + 1) begin

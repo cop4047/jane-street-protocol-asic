@@ -1301,6 +1301,10 @@ def encode_dictionary(spec):
             and padded_roles.index("data") == rx_i
         )
 
+    race_uart_t_rx = ((bits + 2) * rule_d - (rule_d // 2) + rule_n - 1) // rule_n
+    race_uart_t_tx = math.floor((bits + 1 + f_cfg["stop_bits"]) * min(pll.actual_clocks, symbol_clocks))
+    race_uart_window_ok = (race_uart_t_tx - race_uart_t_rx) >= 4
+
     race_compatible = rx_roles_match and (
         (
             spec.protocol == "uart"
@@ -1310,6 +1314,7 @@ def encode_dictionary(spec):
             and f_cfg["parity"] == "none"
             and d_cfg["datainv"] == (f_cfg["idle_level"] == 0)
             and pll.actual_clocks >= 8
+            and race_uart_window_ok
         )
         or (
             spec.protocol == "clocked"
@@ -2592,7 +2597,15 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
             else:
                 if done_at is None:
                     done_at = cyc
-                extra_wait = int(math.ceil(float(spec.timing["bit_clocks"]) * (bits + 6))) if not spec.validation["loopback"] else 100
+                if not spec.validation["loopback"]:
+                    crc_bits = spec.crc.width if spec.crc else 0
+                    stuff_bits = ((bits + crc_bits) // 5 + 2) if spec.protocol == "usb" else 0
+                    eof_bits = ((f["eof_idle_symbols"] + 1) // 2 + 2) if spec.protocol == "manchester" else 6
+                    extra_wait = int(
+                        math.ceil(float(spec.timing["bit_clocks"]) * (bits + crc_bits + stuff_bits + eof_bits + 4))
+                    )
+                else:
+                    extra_wait = 100
                 if cyc - done_at >= extra_wait:
                     break
 

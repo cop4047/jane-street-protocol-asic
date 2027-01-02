@@ -1224,6 +1224,96 @@ def test_pulse_width_reset_and_consistent_timing_normalization():
     assert (c_u.tx_pll.n, c_u.tx_pll.d) == (1, 60)
 
 
+def test_uart_fractional_race_window_and_tx_only_full_frame_validation():
+    """Verify race_compatible enforces race.s's exact 4-clock post-stop-sample UART window
+    at fractional rates (rejecting 8.25/8.75 8N1 while accepting 8.5 8N1 and 8.25 8N2),
+    and verify loopback=False simulates complete CRC/stuffing/EOF tails without truncation."""
+    import do_parser
+
+    # 8.25 and 8.75 clks/bit with 1 stop bit leave only 3 clocks before next start edge (< 4 needed by race.s)
+    for sym in ("8.25", "8.75"):
+        c = sc.compile_spec(
+            {
+                "protocol": "uart",
+                "timing": {"symbol_clocks": sym},
+                "framing": {"bits_per_word": 8, "bit_order": "lsb", "stop_bits": 1},
+            },
+            validate=True,
+        )
+        assert c.validation.passed, (sym, c.validation.errors)
+        assert c.dictionary.race_compatible is False, sym
+
+    # 8.5 8N1 and 8.25 8N2 satisfy the 4-clock race.s window and win examples/race.s end-to-end
+    race_src = open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8").read()
+    race_prog = asm.assemble(race_src, defines={"AUTO": 0})
+    pay = list(range(0x10, 0x20))
+    for sym, stop_bits in (("8.5", 1), ("8.25", 2)):
+        c = sc.compile_spec(
+            {
+                "protocol": "uart",
+                "timing": {"symbol_clocks": sym},
+                "framing": {"bits_per_word": 8, "bit_order": "lsb", "stop_bits": stop_bits},
+                "dictionary": {"slot": 0, "do_id": 0x43},
+                "validation": {"payload": pay},
+            },
+            validate=True,
+        )
+        assert c.validation.passed, (sym, stop_bits, c.validation.errors)
+        assert c.dictionary.race_compatible is True, (sym, stop_bits)
+
+        emu_tx = emu_model.Emu()
+        emu_tx.load(0, c.program.words[0])
+        emu_tx.start(0)
+        tx_i, wire = 0, []
+        for _ in range(2500):
+            while tx_i < len(pay) and not emu_tx.tx[0].full:
+                emu_tx.host_push(0, pay[tx_i])
+                tx_i += 1
+            wire.append(emu_tx.uo_out & 1)
+            emu_tx.step()
+        wire += [1] * 800
+
+        emu_rx = emu_model.Emu()
+        emu_rx.rules.slots[0] = list(c.dictionary.words)
+        emu_rx.load(0, race_prog.words[0])
+        emu_rx.load(1, race_prog.words[1])
+        emu_rx.start(0)
+        emu_rx.start(1)
+        uo6 = []
+        for b in wire:
+            emu_rx.step(ui_in=b)
+            uo6.append((emu_rx.uo_out >> 6) & 1)
+        for _ in range(5000):
+            emu_rx.step(ui_in=1)
+            uo6.append((emu_rx.uo_out >> 6) & 1)
+        line = uo6[uo6.index(1) :]
+        dec, t = [], 1
+        while (t := next((i for i in range(t, len(line)) if line[i - 1] and not line[i]), len(line))) + 200 <= len(line):
+            bs = [line[t + i * 20 + 10] for i in range(10)]
+            if not bs[0] and bs[9]:
+                dec.append(sum(b << i for i, b in enumerate(bs[1:9])))
+            t += 191
+        frames = do_parser.Parser().feed(bytes(dec))
+        assert frames and any(f.won for f in frames), (sym, stop_bits)
+        assert bytes(pay[-6:]) in b"".join(f.payload for f in frames), (sym, stop_bits)
+
+    # loopback=False must simulate the full frame including CRC-16, stuffing, and EOF (same TX edge count as loopback=True)
+    for proto, extra in (
+        ("spi", {"timing": {"bit_rate_hz": 2_000_000}, "framing": {"crc": "crc16+ones+inv", "words_per_frame": 2}, "validation": {"payload_hex": "a53c"}}),
+        ("manchester", {"timing": {"bit_rate_hz": 2_000_000}, "framing": {"crc": "crc16+ones+inv", "differential": True, "preamble_bits": 32, "eof_idle_symbols": 16}, "validation": {"payload_hex": "a5"}}),
+        ("nrzi", {"timing": {"bit_rate_hz": 2_000_000}, "framing": {"crc": "crc16+ones+inv", "differential": True}, "validation": {"payload_hex": "a5"}}),
+        ("usb", {"timing": {"bit_rate_hz": 2_000_000}, "framing": {"crc": "crc16+ones+inv", "differential": True}, "validation": {"payload_hex": "ffff"}}),
+    ):
+        spec_lb = {"protocol": proto, **extra, "validation": {**extra["validation"], "loopback": True}}
+        spec_tx = {"protocol": proto, **extra, "validation": {**extra["validation"], "loopback": False}}
+        c_lb = sc.compile_spec(spec_lb, validate=True)
+        c_tx = sc.compile_spec(spec_tx, validate=True)
+        assert c_lb.validation.passed and c_tx.validation.passed, (proto, c_tx.validation.errors)
+        assert c_tx.validation.timing_measurements["tx_edge_count"] == c_lb.validation.timing_measurements["tx_edge_count"], proto
+        if extra["framing"].get("differential"):
+            assert c_tx.validation.timing_measurements["differential_verified"] is True, proto
+
+
 # ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
 def test_simple_yaml_fallback_parser():
     yaml_text = """

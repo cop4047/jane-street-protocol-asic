@@ -297,7 +297,7 @@ def test_every_fault_and_every_reason_is_listed_once():
 def test_the_programs_have_the_lengths_of_the_table():
     # docs/FIRMWARE.md: "11 + 12" for both threads, "25 (CPHA 0), 21 (CPHA 1)", "63, the same for both"
     rows = dict(re.findall(r"^\| `(\w+\.s)` \| [^|]+ \| ([^|]+) \|", read("docs", "FIRMWARE.md"), re.M))
-    assert sorted(rows) == sorted(os.listdir(os.path.join(ROOT, "examples")))
+    assert sorted(rows) == sorted(f for f in os.listdir(os.path.join(ROOT, "examples")) if f.endswith(".s"))
 
     def lengths(name, **defines):
         return [n for n in (sum(w != board.ILLEGAL for w in words) for words in board.words_of(name, defines)) if n]

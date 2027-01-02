@@ -1,0 +1,39 @@
+{
+  "name": "ws2812b",
+  "description": "WS2812B 800 kHz 1-wire pulse-width addressable RGB LED protocol (GRB, 24-bit per pixel, 50 us reset latch)",
+  "protocol": "pulse_width",
+  "clock_hz": 60000000,
+  "timing": {
+    "bit_rate_hz": 800000,
+    "bit_period_ns": 1250,
+    "t0h_ns": 400,
+    "t0l_ns": 850,
+    "t1h_ns": 800,
+    "t1l_ns": 450,
+    "tolerance_ns": 150,
+    "reset_us": 50
+  },
+  "framing": {
+    "bits_per_word": 8,
+    "bit_order": "msb",
+    "words_per_frame": 3,
+    "idle_level": 0,
+    "line_code": "levels",
+    "crc": ""
+  },
+  "pins": {
+    "tx": "uo0",
+    "rx": "ui0"
+  },
+  "dictionary": {
+    "slot": 0,
+    "do_id": 40,
+    "mode": "single",
+    "pin_roles": ["data"]
+  },
+  "validation": {
+    "payload_hex": "ff0055a53c81",
+    "loopback": true,
+    "check_reset": true
+  }
+}

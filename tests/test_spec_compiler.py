@@ -1,0 +1,550 @@
+"""Tests for toolchain/spec_compiler.py and examples/ws2812b_spec.json.
+
+Covers exact Bresenham N/D solving, 8-rule Dictionary encoding and emu_model.Rules
+consistency, YAML & JSON specification parsing, VLIW assembly synthesis via
+toolchain/asm.py, cycle-accurate loopback and waveform-timing validation on
+model/emu_model.py across pulse_width (WS2812B/SK6812/custom), UART, clocked/SPI,
+Manchester+CRC, and NRZI/USB protocols, plus negative/error paths and CLI output.
+"""
+from fractions import Fraction
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+import asm
+import emu_model
+import isa
+import rules as rule_mod
+import spec_compiler as sc
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WS2812B_SPEC = os.path.join(ROOT, "examples", "ws2812b_spec.json")
+
+
+# ------------------------------------------------------------------ Bresenham N/D solver
+@pytest.mark.parametrize(
+    "clk, rate, want_n, want_d",
+    [
+        (60_000_000, 115200, 6, 3125),         # exact rational: 60e6 / 115200 = 3125/6
+        (60_000_000, 921600, 48, 3125),        # exact rational: 60e6 / 921600 = 3125/48
+        (60_000_000, 800_000, 1, 75),          # WS2812B bit rate
+        (60_000_000, 20_000_000, 1, 3),        # WS2812B 50 ns quantum
+        (60_000_000, 250_000, 1, 240),         # DMX512
+        (60_000_000, 31_250, 1, 1920),         # MIDI
+        (60_000_000, 1_500_000, 1, 40),        # USB low-speed
+    ],
+)
+def test_bresenham_exact_ratios(clk, rate, want_n, want_d):
+    sol = sc.solve_bresenham(Fraction(clk, rate))
+    assert (sol.n, sol.d) == (want_n, want_d)
+    assert sol.exact is True
+    assert sol.error_ppm == 0.0
+    assert sol.actual_clocks == Fraction(clk, rate)
+
+
+def test_bresenham_irrational_and_bounded_search():
+    # Non-terminating rational / irrational-like target requiring continued-fraction approximation
+    target = Fraction(1234567, 10000)  # 123.4567 clocks
+    sol_16 = sc.solve_bresenham(target, max_n=0xFFFF, min_d=1, max_d=0xFFFF)
+    assert 1 <= sol_16.n <= sol_16.d <= 0xFFFF
+    assert abs(sol_16.error_ppm) < 5.0
+
+    # Rule-dictionary bounds (1 <= n <= 255, 256 <= d <= 65535) must match toolchain/rules.py
+    for clocks in (20, Fraction(60_000_000, 115200), Fraction(60_000_000, 921600), Fraction(52083, 100)):
+        sol_dict = sc.solve_bresenham(clocks, max_n=255, min_d=256, max_d=0xFFFF)
+        rn, rd = rule_mod.ratio(clocks)
+        assert abs(Fraction(sol_dict.d, sol_dict.n) - Fraction(clocks)) <= abs(Fraction(rd, rn) - Fraction(clocks))
+
+
+def test_bresenham_rejects_impossible_targets():
+    with pytest.raises(sc.SpecError, match="below 1 clock"):
+        sc.solve_bresenham(Fraction(1, 2))
+    with pytest.raises(sc.SpecError, match="exceeds max_d"):
+        sc.solve_bresenham(Fraction(70000, 1), max_d=65535)
+
+
+# ------------------------------------------------------------------ WS2812B reference example
+def test_ws2812b_example_spec_compiles_and_validates():
+    assert os.path.isfile(WS2812B_SPEC)
+    compiled = sc.compile_file(WS2812B_SPEC, validate=True)
+
+    # Exact Bresenham N/D solutions at 60 MHz: 1/3 (50 ns) TX quantum, 1/36 (600 ns) RX midpoint
+    assert (compiled.tx_pll.n, compiled.tx_pll.d) == (1, 3)
+    assert (compiled.rx_pll.n, compiled.rx_pll.d) == (1, 36)
+    assert compiled.tx_pll.exact and compiled.rx_pll.exact
+
+    plan = compiled.pulse_width_plan
+    assert plan is not None
+    assert (plan.k1, plan.k2, plan.k3) == (8, 8, 9)
+    assert plan.max_error_ns == 0.0
+    assert plan.reset_ticks == 1000  # 1000 * 3 clocks = 3000 clocks = 50.0 us
+
+    # Fits cleanly inside 64-instruction per-thread SRAM
+    assert 0 < len(compiled.program.words[0]) <= 64
+    assert 0 < len(compiled.program.words[1]) <= 64
+
+    # 8-rule Dictionary encoding cross-checked against toolchain/rules.py and emu_model.Rules
+    d = compiled.dictionary
+    assert d.slot == 0
+    assert d.do_id == 40
+    expected_rule = rule_mod.Rule(Fraction(75), ("data",), 40, "single", "levels", 8, 0, "", True, False, False)
+    assert d.words == expected_rule.words()
+    assert d.loader_bytes == expected_rule.to_bytes(0)
+    assert d.replace_bytes == expected_rule.replacing(0)
+    assert d.pll.actual_clocks == Fraction(75, 1)
+
+    # Cycle-accurate golden model validation
+    v = compiled.validation
+    assert v is not None and v.passed, v.errors
+    assert v.payload_match is True
+    assert v.dictionary_verified is True
+    assert v.sent_bytes == list(bytes.fromhex("ff0055a53c81"))
+    assert v.received_bytes == v.sent_bytes
+    assert v.flags["t0_overrun"] is False
+    assert v.flags["t0_illegal"] is False
+    assert v.flags["t1_rxovf"] is False
+    assert v.flags["t1_illegal"] is False
+
+    # Every single transmitted WS2812B pulse hits 0.0 ns error on model/emu_model.py
+    tm = v.timing_measurements
+    assert tm["pulse_count"] == 48  # 6 bytes * 8 bits = 2 RGB pixels
+    assert tm["t0h"]["min_ns"] == pytest.approx(400.0)
+    assert tm["t0h"]["max_ns"] == pytest.approx(400.0)
+    assert tm["t0l"]["min_ns"] == pytest.approx(850.0)
+    assert tm["t0l"]["max_ns"] == pytest.approx(850.0)
+    assert tm["t1h"]["min_ns"] == pytest.approx(800.0)
+    assert tm["t1h"]["max_ns"] == pytest.approx(800.0)
+    assert tm["t1l"]["min_ns"] == pytest.approx(450.0)
+    assert tm["t1l"]["max_ns"] == pytest.approx(450.0)
+    assert tm["bit_period"]["min_ns"] == pytest.approx(1250.0)
+    assert tm["bit_period"]["max_ns"] == pytest.approx(1250.0)
+    assert tm["reset_hold_us"] >= 50.0
+
+
+def test_ws2812b_multi_pixel_strip_exceeding_fifo_depth():
+    """Verify streaming 4 pixels (12 bytes > 8-byte host FIFO) stays gapless with exact timing."""
+    raw = sc.load_spec_file(WS2812B_SPEC)
+    raw["validation"]["payload_hex"] = "ff000000ff000000ff55aa33"  # 12 bytes = 96 bits
+    compiled = sc.compile_spec(raw, validate=True)
+    v = compiled.validation
+    assert v.passed, v.errors
+    assert v.timing_measurements["pulse_count"] == 96
+    assert v.timing_measurements["bit_period"]["min_ns"] == pytest.approx(1250.0)
+    assert v.timing_measurements["bit_period"]["max_ns"] == pytest.approx(1250.0)
+    assert v.received_bytes == list(bytes.fromhex("ff000000ff000000ff55aa33"))
+
+
+def test_ws2812b_compact_3slot_mode():
+    """Compact 3-slot mode uses k=(1,1,1) at 25 clocks/slot (416.7 / 833.3 ns), well within +/-150 ns."""
+    raw = sc.load_spec_file(WS2812B_SPEC)
+    raw["timing"]["prefer_compact"] = True
+    compiled = sc.compile_spec(raw, validate=True)
+    assert compiled.pulse_width_plan.compact is True
+    assert (compiled.pulse_width_plan.k1, compiled.pulse_width_plan.k2, compiled.pulse_width_plan.k3) == (1, 1, 1)
+    assert (compiled.tx_pll.n, compiled.tx_pll.d) == (1, 25)
+    assert len(compiled.program.words[0]) < 22
+    assert compiled.validation.passed, compiled.validation.errors
+
+
+def test_pulse_width_variants_sk6812_fractional_clock_and_inverted():
+    """Verify non-WS2812B PWM specs: SK6812, 48 MHz fractional Bresenham, inverted t0h > t1h, and active-low."""
+    # 1. SK6812 (300/900/600/600 ns @ 60 MHz -> exact 18/18/36 clocks, k=(1,1,2))
+    sk6812 = {
+        "name": "sk6812",
+        "protocol": "pulse_width",
+        "clock_hz": 60_000_000,
+        "timing": {"t0h_ns": 300, "t0l_ns": 900, "t1h_ns": 600, "t1l_ns": 600, "tolerance_ns": 150, "reset_us": 80},
+        "framing": {"bits_per_word": 8, "bit_order": "msb"},
+        "validation": {"payload_hex": "deadbeef"},
+    }
+    c_sk = sc.compile_spec(sk6812, validate=True)
+    assert c_sk.pulse_width_plan.max_error_ns == 0.0
+    assert c_sk.validation.passed, c_sk.validation.errors
+
+    # 2. WS2812B running at 48 MHz (requires true fractional Bresenham N/D!)
+    ws_48m = {
+        "name": "ws2812b_48mhz",
+        "protocol": "pulse_width",
+        "clock_hz": 48_000_000,
+        "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "tolerance_ns": 150, "reset_us": 50},
+        "framing": {"bits_per_word": 8, "bit_order": "msb"},
+        "validation": {"payload_hex": "a53c81"},
+    }
+    c_48 = sc.compile_spec(ws_48m, validate=True)
+    assert c_48.validation.passed, c_48.validation.errors
+    assert c_48.pulse_width_plan.max_error_ns <= 150.0
+
+    # 3. Inverted pulse width (t0h > t1h, LSB-first) and active-low (idle_level=1)
+    inv_pw = {
+        "name": "custom_inv_pwm",
+        "protocol": "pulse_width",
+        "clock_hz": 60_000_000,
+        "timing": {"t0h_ns": 800, "t0l_ns": 450, "t1h_ns": 400, "t1l_ns": 850, "tolerance_ns": 150, "reset_us": 20},
+        "framing": {"bits_per_word": 8, "bit_order": "lsb", "idle_level": 1},
+        "validation": {"payload_hex": "123456"},
+    }
+    c_inv = sc.compile_spec(inv_pw, validate=True)
+    assert c_inv.pulse_width_plan.invert_bits is True
+    assert c_inv.validation.passed, c_inv.validation.errors
+
+
+# ------------------------------------------------------------------ YAML parsing & other protocol families
+def test_yaml_spec_uart_exact_bresenham_and_parity():
+    """Compile a concise YAML UART spec with exact 115200 baud Bresenham N/D (6/3125) and even parity."""
+    yaml_text = """
+name: uart_115200_8e2
+description: Exact-rate 115200 8E2 UART using hardware Bresenham DPLL and CRC parity
+protocol: uart
+clock_hz: 60000000
+timing:
+  bit_rate_hz: 115200
+framing:
+  bits_per_word: 8
+  bit_order: lsb
+  stop_bits: 2
+  parity: even
+  idle_level: 1
+pins:
+  tx: uo1
+  rx: ui1
+dictionary:
+  slot: 2
+  do_id: 0x33
+validation:
+  payload_hex: "48656c6c6f"
+"""
+    raw = sc.parse_spec_text(yaml_text, fmt="yaml")
+    compiled = sc.compile_spec(raw, validate=True)
+    assert (compiled.tx_pll.n, compiled.tx_pll.d) == (6, 3125)
+    assert compiled.tx_pll.exact is True
+    assert compiled.dictionary.slot == 2
+    assert compiled.dictionary.do_id == 0x33
+    assert compiled.validation.passed, compiled.validation.errors
+    assert bytes(compiled.validation.received_bytes) == b"Hello"
+
+
+def test_uart_fast_odd_parity_and_inverted_and_7bit():
+    specs = [
+        # High-speed 2 Mbaud 8O1
+        {
+            "name": "uart_2m_8o1",
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 2_000_000},
+            "framing": {"bits_per_word": 8, "bit_order": "lsb", "parity": "odd"},
+            "validation": {"payload_hex": "00ff55aa1337"},
+        },
+        # 7-bit MSB-first 1 Mbaud
+        {
+            "name": "uart_7m1",
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 1_000_000},
+            "framing": {"bits_per_word": 7, "bit_order": "msb", "parity": "none"},
+            "validation": {"payload": [0x7F, 0x00, 0x55, 0x2A, 0x41]},
+        },
+        # Inverted idle-low UART (RS-232 TTL inverted)
+        {
+            "name": "uart_inv",
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 1_000_000},
+            "framing": {"bits_per_word": 8, "bit_order": "lsb", "idle_level": 0},
+            "validation": {"payload_hex": "cafebabe"},
+        },
+    ]
+    for s in specs:
+        c = sc.compile_spec(s, validate=True)
+        assert c.validation.passed, (s["name"], c.validation.errors)
+
+
+@pytest.mark.parametrize("cpol,cpha", [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_clocked_spi_all_four_modes(cpol, cpha):
+    spec = {
+        "name": f"spi_m{cpol}{cpha}",
+        "protocol": "spi",
+        "timing": {"bit_rate_hz": 2_000_000, "cpol": cpol, "cpha": cpha},
+        "framing": {"bits_per_word": 8, "bit_order": "msb"},
+        "dictionary": {"slot": 1, "do_id": 0x21},
+        "validation": {"payload_hex": "de ad be ef 01 7e"},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert compiled.dictionary.race_compatible is True
+    assert compiled.dictionary.rules_map["3_redundancy_mode"] == "clocked"
+    assert compiled.validation.passed, compiled.validation.errors
+
+
+def test_clocked_12bit_lsb_fixed_frame():
+    spec = {
+        "name": "adc_12bit_lsb",
+        "protocol": "clocked",
+        "timing": {"bit_rate_hz": 1_500_000, "cpol": 0, "cpha": 0, "cs_active_low": False},
+        "framing": {"bits_per_word": 12, "bit_order": "lsb", "words_per_frame": 3},
+        "dictionary": {"slot": 3, "do_id": 0x44},
+        "validation": {"payload": [0xABC, 0x001, 0xFFF]},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert compiled.validation.passed, compiled.validation.errors
+
+
+@pytest.mark.parametrize("crc_name,diff", [("crc8", False), ("crc16+ones+inv", True)])
+def test_manchester_framed_with_crc_and_differential(crc_name, diff):
+    spec = {
+        "name": f"manch_{crc_name}",
+        "protocol": "manchester",
+        "timing": {"bit_rate_hz": 2_000_000},
+        "framing": {
+            "bits_per_word": 8,
+            "bit_order": "lsb",
+            "sync_header": 0xD5,
+            "preamble_bits": 12,
+            "crc": crc_name,
+            "differential": diff,
+        },
+        "dictionary": {"slot": 4, "do_id": 0x55},
+        "validation": {"payload_hex": "1122334455"},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert compiled.dictionary.race_compatible is True
+    assert compiled.dictionary.rules_map["4_line_code"] == "manchester"
+    assert compiled.dictionary.rules_map["7_crc_poly_id"] == crc_name
+    assert compiled.validation.passed, compiled.validation.errors
+    assert compiled.validation.flags["shared_flags"] & 1
+
+
+@pytest.mark.parametrize("proto,crc_name", [("nrzi", "crc8"), ("usb", "crc16+ones+inv")])
+def test_nrzi_and_usb_bit_stuffed_transceiver(proto, crc_name):
+    # Include 0xFF bytes in USB payload to genuinely exercise 6-ones bit stuffing and unstuffing!
+    spec = {
+        "name": f"{proto}_framed",
+        "protocol": proto,
+        "timing": {"bit_rate_hz": 1_500_000},
+        "framing": {
+            "bits_per_word": 8,
+            "bit_order": "lsb",
+            "sync_header": 0x80,
+            "crc": crc_name,
+            "differential": (proto == "usb"),
+        },
+        "dictionary": {"slot": 5, "do_id": 0x66},
+        "validation": {"payload_hex": "fffe00ff55a5"},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert compiled.validation.passed, compiled.validation.errors
+    assert compiled.validation.flags["t1_stufferr"] is False
+    assert compiled.validation.flags["shared_flags"] & 1
+
+
+# ------------------------------------------------------------------ 8-rule Dictionary & race.s integration
+def test_dictionary_loader_bytes_load_into_chip_via_rules_s():
+    """Load the compiler's 9-byte dictionary output into emu_model.Emu using the real examples/rules.s firmware."""
+    compiled = sc.compile_file(WS2812B_SPEC, validate=False)
+    rules_src = open(os.path.join(ROOT, "examples", "rules.s"), encoding="utf-8").read()
+    prog = asm.assemble(rules_src)
+    emu = emu_model.Emu()
+    emu.load(0, prog.words[0])
+    emu.start(0)
+
+    raw_bytes = compiled.dictionary.loader_bytes
+    idx = 0
+    for _ in range(300):
+        while idx < len(raw_bytes) and not emu.tx[0].full:
+            emu.host_push(0, raw_bytes[idx])
+            idx += 1
+        emu.step()
+
+    slot = compiled.dictionary.slot
+    assert emu.rules.slots[slot] == compiled.dictionary.words
+    for reg_name, val in compiled.dictionary.hw_regs.items():
+        assert emu.rules.read(slot, isa.SIGS[reg_name]) == val
+
+
+def test_compiled_uart_dictionary_wins_hardware_race_and_emits_do_frames():
+    """End-to-end integration: compile a declarative UART spec, install its 8-rule Dictionary words
+    into emu_model running examples/race.s, feed UART bits synthesized by our compiled TX program,
+    and decode valid binary Data Objects from uo6 with toolchain/do_parser.py.
+    """
+    import do_parser
+
+    spec = {
+        "name": "race_uart_3m",
+        "protocol": "uart",
+        "clock_hz": 60_000_000,
+        "timing": {"bit_rate_hz": 3_000_000},
+        "framing": {"bits_per_word": 8, "bit_order": "lsb", "parity": "none"},
+        "dictionary": {"slot": 0, "do_id": 0x42, "mode": "single", "pin_roles": ["data"]},
+        "validation": {"payload": list(range(0x10, 0x20))},
+    }
+    compiled = sc.compile_spec(spec, validate=True)
+    assert compiled.validation.passed, compiled.validation.errors
+    assert compiled.dictionary.race_compatible is True
+
+    # Run our compiled TX on emu_tx to record the exact 1-wire UART waveform
+    emu_tx = emu_model.Emu()
+    emu_tx.load(0, compiled.program.words[0])
+    emu_tx.start(0)
+    payload = list(range(0x10, 0x20))  # 16 bytes (>8 good words needed to win race)
+    tx_idx = 0
+    wire = []
+    for _ in range(4200):
+        while tx_idx < len(payload) and not emu_tx.tx[0].full:
+            emu_tx.host_push(0, payload[tx_idx])
+            tx_idx += 1
+        wire.append(emu_tx.uo_out & 1)
+        emu_tx.step()
+    wire += [1] * 1200
+
+    # Feed that real waveform into emu_rx running examples/race.s with our compiled dictionary slot
+    race_src = open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8").read()
+    race_prog = asm.assemble(race_src, defines={"AUTO": 0})
+    emu_rx = emu_model.Emu()
+    emu_rx.rules.slots[0] = list(compiled.dictionary.words)
+    emu_rx.load(0, race_prog.words[0])
+    emu_rx.load(1, race_prog.words[1])
+    emu_rx.start(0)
+    emu_rx.start(1)
+
+    uo6_samples = []
+    for bit in wire:
+        emu_rx.step(ui_in=bit)
+        uo6_samples.append((emu_rx.uo_out >> 6) & 1)
+    # Extra clocks to flush trailing DO UART bytes on uo6
+    for _ in range(4000):
+        emu_rx.step(ui_in=1)
+        uo6_samples.append((emu_rx.uo_out >> 6) & 1)
+
+    # Demodulate 3 Mbaud (20 clocks/bit) 8N1 DO stream on uo6
+    start = uo6_samples.index(1)
+    line = uo6_samples[start:]
+    decoded_bytes, t = [], 1
+    while (t := next((i for i in range(t, len(line)) if line[i - 1] and not line[i]), len(line))) + 200 <= len(line):
+        bits = [line[t + i * 20 + 10] for i in range(10)]
+        if not bits[0] and bits[9]:
+            decoded_bytes.append(sum(b << i for i, b in enumerate(bits[1:9])))
+        t += 191
+
+    frames = do_parser.Parser().feed(bytes(decoded_bytes))
+    assert frames and any(f.won for f in frames)
+    assert all(f.slot == 0 and f.do_id == 0x42 for f in frames)
+    reassembled = b"".join(f.payload for f in frames)
+    assert bytes(payload[-6:]) in reassembled
+
+
+def test_validator_catches_out_of_spec_ws2812b_pulse_timing():
+    """Negative control: tampering with compiled TX pll_d so pulses exceed +/-150 ns MUST fail validation."""
+    compiled = sc.compile_file(WS2812B_SPEC, validate=False)
+    # Replace `sput pll_d, 3` with `sput pll_d, 5` (+67% slower -> T0H = 667 ns, way outside 400 +/- 150 ns)
+    bad_asm = compiled.assembly.replace(".equ TX_D     3", ".equ TX_D     5")
+    bad_prog = asm.assemble(bad_asm)
+    tampered = sc.CompiledProtocol(
+        spec=compiled.spec,
+        tx_pll=compiled.tx_pll,
+        rx_pll=compiled.rx_pll,
+        pulse_width_plan=compiled.pulse_width_plan,
+        dictionary=compiled.dictionary,
+        assembly=bad_asm,
+        program=bad_prog,
+        hex_image=asm.hex_image(bad_prog),
+        listing=asm.listing(bad_prog),
+    )
+    report = sc.validate_compiled(tampered)
+    assert report.passed is False
+    assert any("outside" in err or "mismatch" in err for err in report.errors)
+
+
+# ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
+def test_simple_yaml_fallback_parser():
+    yaml_text = """
+# comment
+name: fallback_uart
+protocol: uart
+clock_hz: 60000000
+timing:
+  bit_rate_hz: 1000000
+framing:
+  bits_per_word: 8
+  bit_order: lsb
+dictionary:
+  slot: 0
+  pin_roles: [data]
+"""
+    parsed = sc._parse_simple_yaml(yaml_text)
+    compiled = sc.compile_spec(parsed, validate=True)
+    assert compiled.validation.passed, compiled.validation.errors
+
+
+@pytest.mark.parametrize(
+    "bad_spec, msg",
+    [
+        ({"protocol": "bluetooth", "timing": {"bit_rate_hz": 1_000_000}}, "unsupported protocol"),
+        ({"protocol": "uart", "timing": {}}, "requires 'bit_rate_hz'"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"rx": "ui5"}}, "reserved for the host SPI"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"tx": "uo7"}}, "reserved for the host SPI"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"tx": "ui0"}}, "input-only"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"rx": "uo0"}}, "output-only"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "dictionary": {"slot": 9}}, "slot must be 0..7"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"bits_per_word": 17}}, "1..16"),
+        ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "framing": {"crc": "crc99"}}, "unsupported CRC"),
+        (
+            {"protocol": "pulse_width", "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 900}},
+            "bit 0 period",
+        ),
+        (
+            {"protocol": "pulse_width", "timing": {"t0h_ns": 400, "t1h_ns": 400, "bit_period_ns": 1250}},
+            "must differ",
+        ),
+        (
+            {"protocol": "pulse_width", "timing": {"t0h_ns": 20, "t1h_ns": 40, "bit_period_ns": 100}},
+            "too short",
+        ),
+    ],
+)
+def test_invalid_specs_raise_spec_error(bad_spec, msg):
+    with pytest.raises(sc.SpecError, match=msg):
+        sc.compile_spec(bad_spec, validate=False)
+
+
+# ------------------------------------------------------------------ CLI end-to-end
+def test_cli_outputs_asm_hex_and_json(tmp_path):
+    asm_out = tmp_path / "ws2812b.s"
+    hex_out = tmp_path / "ws2812b.hex"
+    json_out = tmp_path / "ws2812b_report.json"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            sc.__file__,
+            WS2812B_SPEC,
+            "--asm-out",
+            str(asm_out),
+            "--hex-out",
+            str(hex_out),
+            "--json-out",
+            str(json_out),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Model Validation: PASS" in proc.stdout
+    assert asm_out.is_file() and hex_out.is_file() and json_out.is_file()
+
+    # Assembled output file must round-trip cleanly through toolchain/asm.py CLI
+    asm_check = subprocess.run(
+        [sys.executable, asm.__file__, str(asm_out)],
+        capture_output=True,
+        text=True,
+    )
+    assert asm_check.returncode == 0, asm_check.stderr
+
+    report = json.loads(json_out.read_text(encoding="utf-8"))
+    assert report["name"] == "ws2812b"
+    assert report["validation"]["passed"] is True
+    assert report["validation"]["payload_match"] is True
+    assert report["dictionary"]["words"] == [300, 10244, 32770, 8192]
+
+    # Bad spec file exits with code 1
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text('{"protocol": "unknown"}', encoding="utf-8")
+    bad_proc = subprocess.run([sys.executable, sc.__file__, str(bad_file)], capture_output=True, text=True)
+    assert bad_proc.returncode == 1 and "unsupported protocol" in bad_proc.stderr

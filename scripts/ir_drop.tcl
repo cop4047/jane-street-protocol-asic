@@ -6,9 +6,9 @@
 # FEED  all: each stripe is held at its voltage over its whole length.  LibreLane assumes that, so that only the rails count.
 #       bottom, top: each stripe gets its current at this end alone.  The stripes are the only supply pins of a tile, and where the chip around it connects them is not known here; no place is worse
 #       than one end for the whole of a stripe.
-# RECORD  as for power.tcl; without it nothing moves but the clock.
+# RECORD, STILL  as for power.tcl: what happens, and whether nothing moves but the clock.
 #
-# Typical corner, resistances of the PDK's LEF, average currents: not the peak behind a clock edge, and nothing of what is inside the SRAM macros or outside the tile.
+# Typical corner, resistances of the PDK's LEF, average currents: not the peak behind a clock edge (scripts/peak_drop.py), and nothing of what is inside the SRAM macros or outside the tile.
 # One net and one way of feeding take a minute: run several at once.  Prints one row: mV on average, at the worst cell and at the worst pin of an SRAM, mA in the busiest piece of a rail and of a stripe,
 # and in the busiest place where vias lead from one metal to the next, all cuts of that place together.
 set top   tt_um_cop4047_proto_emu
@@ -18,12 +18,12 @@ set feed  $::env(FEED)
 set volts [dict get { VPWR 1.2 VGND 0.0 } $net]
 
 read_db $::env(LAYOUT)/odb/$top.odb
-read_liberty $libs/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib
+source [file join [file dirname [info script]] record.tcl]
+read_states $libs/sg13cmos5l_stdcell/lib/sg13cmos5l_stdcell_typ_1p20V_25C.lib
 read_liberty $libs/sg13cmos5l_sram/lib/RM_IHPSG13_1P_64x16_c2_typ_1p20V_25C.lib
 read_sdc $::env(LAYOUT)/sdc/$top.sdc
 read_spef $::env(LAYOUT)/spef/nom/$top.nom.spef
-source [file join [file dirname [info script]] record.tcl]
-lassign [use_record] name clocks
+lassign [use_record] name clocks missing
 
 set tmp "/tmp/ir_drop.[pid]"
 set source {}
@@ -45,6 +45,9 @@ if { $feed ne "all" } {
     set source [list -vsrc $tmp.feed]
 }
 set_pdnsim_net_voltage -net $net -voltage $volts
+dict for {cell watts} $missing {
+    if { [get_property $cell ref_name] ne "RM_IHPSG13_1P_64x16_c2" } { set_pdnsim_inst_power -inst [get_full_name $cell] -power $watts }       ;# the SRAMs have a power already, 300 times what is missing
+}
 analyze_power_grid -net $net -voltage_file $tmp.v -enable_em -em_outfile $tmp.i {*}$source
 
 # Instance,Terminal,Layer,X,Y,Voltage

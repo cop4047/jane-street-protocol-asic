@@ -706,6 +706,63 @@ def test_usb_multi_frame_bit_stuffing_reset_and_high_speed_spi_budgets():
         assert c.validation.passed, (name, c.validation.errors)
 
 
+def test_manchester_multiframe_msb_eof_and_spi_crc_cycle_budgets():
+    """Verify Manchester idle-low EOF preserves MSB-first multi-frame sync across sync headers
+    and tight peeled TX rates, and verify SPI+CRC high-speed RX inter-word cycle budgets."""
+    manch_cases = [
+        # 10 MHz MSB-first 2-frame Manchester with 0xD5, 0xFE, 0xFF sync headers & CRC-16
+        ("manch_10m_msb_d5", 10_000_000, 8, "msb", 0xD5, True, "crc16+ones+inv", [0x5A, 0xC3, 0x5A, 0xC3]),
+        ("manch_2m_msb_fe", 2_000_000, 8, "msb", 0xFE, False, "crc8", [0x5A, 0xC3, 0x5A, 0xC3]),
+        ("manch_2m_msb_ff", 2_000_000, 8, "msb", 0xFF, False, "crc8", [0x11, 0x22, 0x33, 0x44]),
+        # Tight non-8-bit peeled TX word boundaries: 7b MSB @ 7.5 MHz, 16b MSB @ 6 MHz, 12b MSB @ 5 MHz
+        ("manch_7p5m_7b_msb", 7_500_000, 7, "msb", 0xD5, False, "crc8", [0x55, 0x2A, 0x7F, 0x01]),
+        ("manch_6m_16b_msb", 6_000_000, 16, "msb", 0xD5, False, "crc16+ones+inv", [0x1234, 0xABCD, 0x5A5A, 0x00FF]),
+        ("manch_5m_12b_msb", 5_000_000, 12, "msb", 0xD5, False, "crc8", [0xABC, 0x123, 0xFFF, 0x001]),
+    ]
+    for name, rate, bits, order, sync, diff, crc_name, payload in manch_cases:
+        c = sc.compile_spec(
+            {
+                "name": name,
+                "protocol": "manchester",
+                "timing": {"bit_rate_hz": rate},
+                "framing": {
+                    "bits_per_word": bits,
+                    "bit_order": order,
+                    "sync_header": sync,
+                    "differential": diff,
+                    "words_per_frame": 2,
+                    "crc": crc_name,
+                },
+                "validation": {"payload": payload},
+            },
+            validate=True,
+        )
+        assert c.validation.passed, (name, c.validation.errors)
+        assert c.validation.flags["t0_overrun"] is False
+        assert c.validation.flags["shared_flags"] & 1
+
+    # SPI+CRC passes whenever data-to-CRC and intra-CRC word boundaries meet RX push_n + 7 budget
+    spi_crc_cases = [
+        ("spi_10m_8b_crc8", 10_000_000, 8, "msb", "crc8", [0xDE, 0xAD, 0xBE, 0xEF]),
+        ("spi_10m_16b_crc16", 10_000_000, 16, "msb", "crc16+ones+inv", [0x1234, 0xABCD, 0x55AA, 0x00FF]),
+        ("spi_6m_8b_crc16", 6_000_000, 8, "msb", "crc16+ones+inv", [0xDE, 0xAD, 0xBE, 0xEF]),
+        ("spi_6m_12b_msb_crc16", 6_000_000, 12, "msb", "crc16+ones+inv", [0xABC, 0x123, 0xFFF, 0x000]),
+    ]
+    for name, rate, bits, order, crc_name, payload in spi_crc_cases:
+        c = sc.compile_spec(
+            {
+                "name": name,
+                "protocol": "spi",
+                "timing": {"bit_rate_hz": rate},
+                "framing": {"bits_per_word": bits, "bit_order": order, "words_per_frame": 2, "crc": crc_name},
+                "validation": {"payload": payload},
+            },
+            validate=True,
+        )
+        assert c.validation.passed, (name, c.validation.errors)
+        assert c.validation.flags["shared_flags"] & 1
+
+
 # ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
 def test_simple_yaml_fallback_parser():
     yaml_text = """
@@ -759,6 +816,23 @@ dictionary:
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"preamble_bits": 0}}, "preamble_bits"),
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"eof_idle_symbols": 1}}, "eof_idle_symbols"),
         ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"sync_header": 0}}, "cannot be 0x00"),
+        ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"sync_header": 0x55}}, "collides with idle/preamble"),
+        ({"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"sync_header": 0xAA}}, "collides with idle/preamble"),
+        (
+            {"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"bit_order": "msb", "sync_header": 0x01}},
+            "collides with idle/preamble",
+        ),
+        (
+            {"protocol": "manchester", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"bit_order": "lsb", "sync_header": 0x80}},
+            "collides with idle/preamble",
+        ),
+        (
+            {
+                "protocol": "pulse_width",
+                "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "reset_us": 1_000_000_000},
+            },
+            "32-bit nested counter limit",
+        ),
         (
             {"protocol": "spi", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"words_per_frame": 4}, "validation": {"payload_hex": "aabb"}},
             "multiple of words_per_frame",
@@ -791,6 +865,22 @@ dictionary:
                 "protocol": "spi",
                 "timing": {"bit_rate_hz": 10_000_000},
                 "framing": {"bits_per_word": 12, "bit_order": "lsb"},
+            },
+            "RX inter-word cycle budget",
+        ),
+        (
+            {
+                "protocol": "spi",
+                "timing": {"bit_rate_hz": 10_000_000},
+                "framing": {"bits_per_word": 8, "bit_order": "msb", "crc": "crc16+ones+inv"},
+            },
+            "RX inter-word cycle budget",
+        ),
+        (
+            {
+                "protocol": "spi",
+                "timing": {"bit_rate_hz": 10_000_000},
+                "framing": {"bits_per_word": 12, "bit_order": "msb", "crc": "crc8"},
             },
             "RX inter-word cycle budget",
         ),

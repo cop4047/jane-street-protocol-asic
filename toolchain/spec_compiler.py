@@ -556,6 +556,14 @@ def normalize_spec(raw):
             raise SpecError(f"manchester preamble_bits must be 1..64, got {framing['preamble_bits']}")
         if not 3 <= framing["eof_idle_symbols"] <= 0xFFFF:
             raise SpecError(f"manchester eof_idle_symbols must be 3..65535, got {framing['eof_idle_symbols']}")
+        preamble_seq = [1 - (i & 1) for i in range(framing["preamble_bits"])]
+        sync_bits = [(sync_header >> (7 - i if framing["msb"] else i)) & 1 for i in range(8)]
+        prefix = [0] * 8 + preamble_seq + sync_bits[:-1]
+        if any(prefix[i : i + 8] == sync_bits for i in range(len(prefix) - 7)):
+            raise SpecError(
+                f"manchester sync_header 0x{sync_header:02x} collides with idle/preamble bit stream "
+                f"(bit_order='{bit_order}', preamble_bits={framing['preamble_bits']})"
+            )
 
     # Normalize timing
     timing = dict(timing_in)
@@ -1050,6 +1058,8 @@ def solve_pulse_width_timing(spec):
     # Reset hold ticks (strictly >= reset_ns)
     c_reset = reset_ns * clk / Fraction(1_000_000_000)
     reset_ticks = math.ceil(c_reset / tx_pll.actual_clocks) if c_reset > 0 else 0
+    if reset_ticks > 0xFFFF * 0xFFFF:
+        raise SpecError(f"pulse_width reset duration requires {reset_ticks} ticks, exceeding 32-bit nested counter limit")
     realized_ns["reset_us"] = float(reset_ticks * tx_pll.actual_clocks) * 1e6 / clk
     realized_ns["rx_sample_ns"] = float(rx_pll.actual_clocks) * 1e9 / clk
 
@@ -1701,7 +1711,7 @@ def _synth_manchester(spec, tx_pll, rx_pll):
     else:
         lines.append("        pull y")
         lines.append("        beq y, 0, idle")
-    peel_tx = bits > 1 and _pull_word_insns(bits, msb, False) == 1
+    peel_tx = bits > 1
     lines += [
         f"        mov cfg, {' | '.join(tx_flags)}",
         "        sput pll_d, TX_D",
@@ -1744,10 +1754,9 @@ def _synth_manchester(spec, tx_pll, rx_pll):
             lines.append(f"        mov x, {crc.width}")
             lines.append(f"cbit:   wait tick | {out_op} TX | djnz cbit")
     lines += [
-        "        wait tick | hi TX" + (f" | lo {spec.pins['tx_n']}" if diff else ""),
+        "        wait tick | lo TX" + (f" | lo {spec.pins['tx_n']}" if diff else ""),
         f"        mov x, {eof_syms}",
         "eof:    wait tick | djnz eof",
-        "        lo TX" + (f" | lo {spec.pins['tx_n']}" if diff else ""),
         "        jmp idle",
         "",
         "        ; ---- Thread 1: Manchester framed receiver (3/4-bit RESYNC window)",
@@ -2038,8 +2047,13 @@ def synthesize_assembly(spec):
         pull_n = _pull_word_insns(bits, msb, False)
         push_n = _push_word_insns(bits, msb, False)
         act_half = tx_pll.actual_clocks
-        k_shift = math.floor((pull_n + 2) / act_half) + 1
-        min_inter_sample = math.floor((k_shift + 1) * act_half)
+        k_shift_word = math.floor((pull_n + 2) / act_half) + 1
+        min_inter_sample = math.floor((k_shift_word + 1) * act_half)
+        if spec.crc is not None:
+            k_shift_crc = math.floor(4 / act_half) + 1
+            min_inter_sample = min(min_inter_sample, math.floor((k_shift_crc + 1) * act_half))
+            if spec.crc.width > bits:
+                min_inter_sample = min(min_inter_sample, math.floor(2 * act_half))
         if math.floor(act_half) < 3 or min_inter_sample < push_n + 7:
             raise SpecError(
                 f"clocked half-period ({float(act_half):.2f} clocks) violates "
@@ -2051,8 +2065,8 @@ def synthesize_assembly(spec):
         half_clks = spec.timing["bit_clocks"] / 2
         pull_n = _pull_word_insns(bits, msb, False)
         push_n = _push_word_insns(bits, msb, False)
-        peel_tx = bits > 1 and pull_n == 1
-        tx_half_need = 3 if peel_tx else max(3, pull_n + 2)
+        peel_tx = bits > 1
+        tx_half_need = max(3, pull_n + (2 if peel_tx else 3))
         rx_half_need = max(3, math.ceil((push_n + 4) / 2))
         min_half = max(tx_half_need, rx_half_need)
         if half_clks < min_half:

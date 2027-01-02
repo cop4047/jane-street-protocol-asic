@@ -220,6 +220,26 @@ def test_pulse_width_variants_sk6812_fractional_clock_and_inverted():
     assert c_txo.validation.passed, c_txo.validation.errors
     assert c_txo.validation.timing_measurements["pulse_count"] == 48
 
+    # 5. Slow/asymmetric pulse-width (20 us bit period, 17 us T1H) across loopback/TX-only & reset modes:
+    # ensures validator finishes the full last pulse after midpoint RX sample (and full reset hold)
+    for lb, rst_us in ((True, 0), (True, 15), (False, 0), (False, 15)):
+        slow_pw = {
+            "name": f"pwm_slow_lb{int(lb)}_rst{rst_us}",
+            "protocol": "pulse_width",
+            "clock_hz": 60_000_000,
+            "timing": {"t0h_ns": 1000, "t1h_ns": 17000, "bit_period_ns": 20000, "tolerance_ns": 500, "reset_us": rst_us},
+            "framing": {"bits_per_word": 8, "bit_order": "msb"},
+            "validation": {"payload_hex": "a5ff", "loopback": lb, "check_reset": rst_us > 0},
+        }
+        c_slow = sc.compile_spec(slow_pw, validate=True)
+        assert c_slow.validation.passed, (lb, rst_us, c_slow.validation.errors)
+        tm = c_slow.validation.timing_measurements
+        assert tm["pulse_count"] == 16
+        assert tm["t1h"]["min_ns"] == pytest.approx(17000.0)
+        assert tm["t1h"]["max_ns"] == pytest.approx(17000.0)
+        if rst_us > 0:
+            assert tm["reset_hold_us"] >= rst_us
+
 
 # ------------------------------------------------------------------ YAML parsing & other protocol families
 def test_yaml_spec_uart_exact_bresenham_and_parity():

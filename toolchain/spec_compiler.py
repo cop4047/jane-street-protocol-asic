@@ -2487,7 +2487,7 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
         if spec.protocol == "pulse_width":
             bit_clks = float(spec.timing["bit_period_ns"] * spec.clock_hz / Fraction(1_000_000_000))
             rst_clks = float(spec.timing["reset_ns"] * spec.clock_hz / Fraction(1_000_000_000))
-            max_cycles = int(len(payload_words) * bits * bit_clks * 1.5 + rst_clks * 1.5 + 2000)
+            max_cycles = int((len(payload_words) * bits + 2) * bit_clks * 1.5 + rst_clks * 1.5 + 2000)
         else:
             bit_clks = float(spec.timing["bit_clocks"])
             extra_bits = n_frames * (
@@ -2588,10 +2588,9 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
             elif spec.protocol == "pulse_width":
                 if done_at is None:
                     done_at = cyc
-                pw_tail = reset_wait_clks + 50
-                if not spec.validation["loopback"]:
-                    bit_clks = float(spec.timing["bit_period_ns"] * spec.clock_hz / Fraction(1_000_000_000))
-                    pw_tail += int(math.ceil(bits * bit_clks)) + 100
+                bit_clks = float(spec.timing["bit_period_ns"] * spec.clock_hz / Fraction(1_000_000_000))
+                rem_bits = 1 if spec.validation["loopback"] else (bits + 1)
+                pw_tail = reset_wait_clks + int(math.ceil(rem_bits * bit_clks)) + 100
                 if cyc - done_at >= pw_tail:
                     break
             else:

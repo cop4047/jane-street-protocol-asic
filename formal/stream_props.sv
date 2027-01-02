@@ -123,6 +123,19 @@ module stream_props (
         always_ff @(posedge clk or negedge rst_n)
             if (!rst_n) part_ <= 1'b0;
             else part_ <= !wipe[l] && !(good[l] || bad[l]) && (part_ || miss[l]);
+        // "An object may have 14 bytes, with its CRC": as long as no frame of its lane is on the line with its contents fixed, all bytes of such an object are there
+        logic [4:0] came;                    // bytes of this object so far; it stops at 31
+        logic       beside;                  // one of them came beside such a frame, where 16 is the limit for both together
+        always_ff @(posedge clk or negedge rst_n)
+            if (!rst_n)                                            {came, beside} <= '0;
+            else if (wipe[l] || good[l] || bad[l] || trip[l])      {came, beside} <= '0;
+            else if (push[l]) begin
+                beside <= beside || sent;
+                if (came != 5'd31) came <= came + 5'd1;
+            end
+        `IF_THEN(a_part_of, on && !drain[l], (!part_ || beside) && level[l] <= came)
+        `IF_THEN(a_whole_14, on && !drain[l] && !beside, level[l] == came || (came > 5'd14 && level[l] >= 5'd14))
+        `IF_THEN(a_out_14, live && works[l] && !beside && came <= 5'd14, 5'(kept - valid[l]) == came - {3'd0, strip[l]})       // and the report calls all of them good but the CRC
         `IF_THEN(a_cut, on, cut[l] == part_ && (!part_ || !live || !push[l] || trip[l] || miss[l]))
     end
 
@@ -148,6 +161,34 @@ module stream_props (
     `IF_THEN(a_kept, follow, ahead < held[who] && (who ? mem1[at_[3:0]] : mem0[at_[3:0]]) == val && fine == (ahead < valid[who]))
     `IF_THEN(a_byte, live && follow && pop && src == who && ahead == '0, data == val && fine)
     `IF_THEN(a_good, live && pop, valid[src] != '0)
+    // "What it received before it won is sent, up to 14 bytes": a byte is pushed out only by the 14th one behind it, or a later one.
+    logic [4:0] later;                       // so many bytes of its lane came behind it; it stops at 31
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)       later <= '0;
+        else if (!follow) later <= '0;
+        else if (push[who] && !trip[who] && later != 5'd31) later <= later + 5'd1;
+    `IF_THEN(a_later, follow, 5'(held[who] - 5'd1 - ahead) <= later)
+    `IF_THEN(a_last_14, live && follow && shed[who] && ahead == '0, push[who] && later >= 5'd13)
+
+    // How long a good byte waits, once its lane leads or has led, until it goes on the line or is pushed out with a debt that flag 3 tells: no more than MOST bits of the line.  At worst its own lane, or the other
+    // one, has just fixed a frame of 25 bytes without it; the other lane then sends its last frame, 25 more; and then its own frame has 8 bytes of header and 15 of payload in front of it.  A frame is fixed when 3 of its bytes are gone.
+    // a_begins and a_goes_on say that between two frames the line rests for two clocks, one until the frame begins and one until its first bit, so this is a time: MOST * (baud + 1) clocks and two for each frame.
+    localparam int MOST = 250 - 30 + 250 + 230;
+    logic [9:0] waited;
+    wire        waits = follow && fine && live && (lead[who] || drain[who]);
+    wire        bit_over = byte_on && tick == speed;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)      waited <= '0;
+        else if (!waits) waited <= '0;
+        else             waited <= waited + 10'(bit_over);
+    // what is still to come, in whole bits of the line.  A frame that is not fixed yet, of its own lane, will have the byte in it
+    wire [9:0] rest_of = busy ? ((count > 5'd4 || closed) ? 10'd90 + 10'(len) * 10'd10 : 10'd250) - 10'(sent_bits) : 10'd0;
+    wire       in_it   = busy && src == who && (!closed || ahead < left);           // the frame on the line takes it along
+    wire       other_first = drain[!who] && !(busy && src == !who && (!closed || marks_then[1])) && (lead[who] || leader == who);       // its last frame is still to come, and is not the one on the line
+    wire [9:0] place_in = 10'd80 + 10'(closed && in_it ? 5'(len - left) + ahead : 5'd15) * 10'd10;
+    wire [9:0] to_come = in_it ? place_in - 10'(sent_bits) : rest_of + (other_first ? 10'd250 : 10'd0) + 10'd230;
+    `IF_THEN(a_patience, waits, 11'(waited) + 11'(to_come) <= 11'(MOST))
+    `IF_THEN(a_soon, waits, waited <= 10'(MOST))
 
     // ------------------------------------------------------------------ 1. the frames
     logic       byte_on;                     // a byte is on the line
@@ -189,6 +230,17 @@ module stream_props (
     `IF_THEN(a_on, live && over, load || done)
     `IF_THEN(a_end, live && done, over && count == 5'd9 + len)                             // 8 + LEN + 1 bytes
     `IF_THEN(a_alone, live && go, !busy && !byte_on)
+    // How long a frame takes: (9 + LEN) bytes of ten bits of baud + 1 clocks each, neither less nor more.  So whatever waits for the line, the last frame of a lane, and with it the restart of
+    // its thread, waits for a known time.  In bits, because a product with the speed is hard for a solver; a_shift and a_speed say how long a bit is.
+    logic [8:0] sent_bits;                   // whole ones of this frame
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)                               sent_bits <= '0;
+        else if (!live || go)                     sent_bits <= '0;
+        else if (byte_on && tick == speed)        sent_bits <= sent_bits + 9'd1;
+    `IF_THEN(a_length, on && busy, byte_on ? sent_bits == 9'(count) * 9'd10 - 9'd10 + 9'(place) : sent_bits == 9'd0 && count == 5'd0)
+    `IF_THEN(a_ends, live && done, sent_bits == 9'd89 + 9'(len) * 9'd10)                   // the last clock of the last bit
+    `IF_THEN(a_goes_on, live && busy, byte_on || load)                                     // it never stands still: the first byte comes at once
+    `IF_NEXT(a_rests, !live, tx)                                                           // "If the race ends, a frame that is being sent breaks off", and the line is at rest in the next clock
     logic [7:0] should;
     wire  [7:0] marks = {mode[src], wrong[src], objects[src] == 2'd2, owes[src], src, drain[src], won[src]};
     logic [7:0]  marks_then;                 // when SLOT begins
@@ -234,6 +286,7 @@ module stream_props (
     `REACH(c_strip, live && follow && works[who] && strip[who] == 2'd2 && ahead == held[who] - 5'd2 && held[who] == 5'd4)
     `REACH(c_taken, live && follow && fine && gone[who] && shed[who])
     `REACH(c_last, live && drained[1] && len == 5'd2)
+    `REACH(c_waited, waits && pop && src == who && ahead == '0 && waited == 10'd80)                  // it was there before its frame began, and the whole header went first
     `REACH(c_miss, live && miss[0] && lead[0] && !cut[0])
     `REACH(c_both, live && drain[0] && lead[1] && go && !src && valid[1] != '0)
 `else

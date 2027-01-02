@@ -406,7 +406,7 @@ the receiver and `examples/rules.s` fills the dictionary.
 | `rule_line` | bits per word, 0 means 16 | 11:10 line code, 9:8 redundancy mode, both as in `learn` | role of each pin, as in `roles` |
 | `rule_frame` | 15 data inverted, 14 clock inverted, 13 highest bit first, 12 there is a CRC | 11:8 which one, as in `hunt` | sync header, for Manchester |
 
-`python3 toolchain/rules.py "slot=0 rate=115200 pins=data do=0x10"` calculates them. Reset clears the dictionary; stopping the threads does not. If both threads write a word in the same clock, thread 0 wins.
+`python3 toolchain/rules.py "slot=0 rate=115200 pins=data do=0x10"` calculates them. Reset clears the dictionary; stopping the threads does not. If both threads write a word in the same clock, thread 0 wins. A program that reads a rule while the other thread replaces it: docs/HOST.md, "Replace a rule".
 
 **During a race the pins have the names of their roles**, for each thread those of its own slot: `ui0` is the first data pin, `ui1` the clock, `ui2` the frame signal, `ui3` the other data pin, with the inversions of the rule
 on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More pins of a role than that are joined by OR, and an edge of any of them counts; `rules.py` refuses them. So one program serves every pin assignment.
@@ -419,7 +419,7 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
 * Score, 0 to 15: a good report is worth 1, or 4 if the CRC fits or the rules are clocked. It counts only if there are bytes, and `RACE_PROOF` only if there are more than those of the CRC, one for CRC-8 and two for CRC-16, which are taken off (one less if the end of the object was lost). A good report without that changes nothing: a lane that only finds empty frames keeps its slot. A bad report takes everything from a lane that does not lead, and 8 from the leader.
 * A lane wins with 8 points or more and 4 more than the other one; with 15 if only its rules are clocked or have a CRC; and, while nobody leads, with 15 in any case (lane 0 first). The race goes on behind the leader.
 * The leader loses the lead with a bad report at less than 8 points, after **64 edges** on `ui[3:0]` without a byte or a report that counts (here a good one also does if its bytes were lost for lack of space), or when the other lane wins. A line at rest is no reason. Its thread waits until its last frame is out and then
-  gets the next slot.
+  gets the next slot. That takes at most 310 bits of `uo6` and 4 clocks, 0.10 ms at 3 Mbaud, or 540 bits if the other lane was waiting already when this one lost.
 * The other lane gets its next slot after 4 bad reports, or after 256 edges without a sign of life (64 with clocked rules). It cannot win after 63 silent ones. Edges in the same clock count as one.
 * Behind 14 bytes without a report, or behind one that found no space, more of them are no sign of life, and both patiences are 256 edges. So a frame may be some 25 bytes long, and one that never ends does not keep a lane.
 * With `RACE_AUTO`: when nobody leads and both lanes have tried all of their slots, the learner measures. Its verdict becomes **slot 7**, with words of 8 bits, the lowest bit first or, if it is clocked, the highest, and without a CRC. The DO_ID of the slot stays, and lane 1 takes it at once. If all slots have failed once more, it measures again, and the data of every
@@ -440,11 +440,17 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
 | 7:6 | redundancy mode of the rules |
 
 * TS counts microseconds at 60 MHz, modulo 2^16: the time of the good report of the first object since the last frame; in a first or last frame, when the slot has won or lost (lost, if it is both).
+  From one frame to the next TS never goes back, also if they are of two lanes or of two races. So a host can add up the steps modulo 2^16, as `toolchain/do_parser.py` does, as long as less than 65 ms lie between two frames.
+* TS is at most 340 bits of `uo6` and 4 clocks old when SLOT begins, 0.12 ms at 3 Mbaud and 1.45 ms at the slowest speed. So behind a longer silence a host can count the overflows with a clock of its own: `do_parser.py --clock`.
 * Each lane collects its bytes in a ring of 16 while it does not lead. What it received before it won is sent, up to 14 bytes. Bytes that a report has called bad are never sent.
 * An object may have 14 bytes, with its CRC. If there are 14 in the ring already, a new one pushes out the oldest. From the SLOT byte of a frame to its end nothing is pushed out: then there is room for 16, and what does not fit is lost, together with the rest of
   its object. Bit 3 tells of both.
+* If the bytes of a lane come at least 26 bits of `uo6` apart, in objects of up to 8 bytes with their CRC, only the first frame of a lead can have bit 3. docs/FIRMWARE.md has the numbers for larger ones. If they come faster for a while, and then no faster than that, only the first three frames behind the burst can have it (proven: `settle`).
 * A frame has 9 bytes besides its payload. Its contents are fixed when SLOT begins; objects that arrive later go together into the next one.
-* If the race ends, a frame that is being sent breaks off. The parser finds the next one.
+* A frame without a payload has bit 1 or bit 3, and one with bit 4 has at least two bytes or bit 3. Any other one was damaged on its way, also if its CRC fits.
+* **The frames of two leads never mix.** A lead is a frame with bit 0, others of the same lane, SLOT, DO_ID and mode, and one with bit 1; only then comes the next one with bit 0. So a host can open something with bit 0 and close it with bit 1. A bit 0 while something is open means that the race has ended in between, or that a frame was damaged on its way.
+* If the race ends, a frame that is being sent breaks off. The parser finds the next one. A serial port is in step again after ten bits of rest behind the beginning of the next race, wherever it was; a first frame that comes earlier can be lost. Nothing in the chip sees to this rest.
+* Outside of a race `uo6` is an output of the programs: 0 after a reset, and `rules.s`, `race.s` and `bridge.s` do not set it. A serial port takes that for a break, or for bytes without a stop bit. A host ignores them, or a program says `hi uo6` before.
 
 ## 8. The bridge between the threads
 
@@ -464,6 +470,7 @@ A FIFO of 16 words from thread 0 to thread 1. With it one thread receives a prot
 
 * Thread 1 can take a word in the clock after thread 0 has written it. Stopping either thread empties the bridge, a clock later.
 * A word that finds the bridge full is lost, also if one is taken in the same clock. The next one that has room has bit 14 set. So a program that checks bit 14 never takes two halves for a whole. Look at the level first if a word must not be lost.
+* A program that writes into the bridge and then begins a race with it has to mark its last word with bit 8. If it does not, thread 1 takes the first object that crosses for the rest of the program's. The objects behind it are right.
 
 ### A race with a bridge
 
@@ -471,6 +478,10 @@ A FIFO of 16 words from thread 0 to thread 1. With it one thread receives a prot
 
 * What thread 0 receives (`do`) also goes into the bridge. **An object crosses as a whole or not at all**: a good report takes its CRC of 8 or 16 bits off and marks its last byte, a bad one takes the object back. What was found good waits until the slot leads. Until then a single bad report throws all of it away, and so does the end of the slot's try.
 * An object that has no room is lost as a whole, so it can have up to 16 bytes, with its CRC. The word behind anything that did not cross has bit 14. So has the first word behind a bad report, a lost lead, a change of the receiver's slot and the end of the race, also if no byte was waiting then: the signal may have had one that nobody could receive.
+* If thread 1 takes one word between any two bytes that thread 0 receives, objects of up to 15 bytes with their CRC can follow each other without a pause, and none is ever without room, from the first moment of a lead on in which thread 1 had nothing left to take.
+* It may also fall behind, for a header or a CRC of its own: **bytes of an object, with its CRC, and words that it owes, together up to 15**. It owes one more with each byte that thread 0 receives and one less with each word that it takes, and nothing when there is nothing to take. So with objects of up to 8 bytes nothing is refused if it owes 7 words or fewer whenever a byte comes (proven: `lag`).
+* If it has been slower than that and bytes were lost, the bridge does not have to run empty. As soon as it takes a word between any two bytes again, only the object that is just coming can be lost, and the next one crosses, for objects of up to 15 bytes with their CRC (proven: `again`).
+* Before the win the objects that lead to it have to fit, too. From an empty bridge on, that is two objects of up to 9 bytes with a CRC-16, 8 with a CRC-8 or by clocked rules, or eight of up to 2 bytes by a plain rule: docs/FIRMWARE.md, "What the search costs behind a bridge" (proven: `early`).
 * After a win thread 1 sees all the good objects that are still in the bridge. The leader's later ones are seen in the clock after their report.
 * When the signal changes its protocol, thread 0 loses the lead and hunts through the even slots. What thread 1 has not taken yet stays, if it was sent under rules that led.
 * Thread 1 is never restarted. Its reports, `do` and `RACE_AUTO` do nothing. It can write `RACE_SLOT | n << 8` at any time, also in the clock of `RACE_ON`, but not in that of `RACE_OFF`, to send by another slot, odd or even: `t_cfg` and the others follow in the next clock. A program should do so between two objects.

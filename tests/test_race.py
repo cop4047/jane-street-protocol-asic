@@ -1,20 +1,31 @@
 """Rules, race and data objects: toolchain/rules.py and toolchain/do_parser.py against values written out by hand, and the decisions of the race on the model.
 The protocols on the pins are in tb/board.py; test_examples.py runs those."""
+import copy
+import inspect
 import io
 import json
 import os
+import random
 import sys
+import textwrap
+from collections import Counter
+from dataclasses import replace
 from fractions import Fraction
 
 import pytest
 
 import asm
 import do_parser
+import emu_model
 import isa
 import rules
 from do_parser import DataObject, Parser, crc8
 from emu_model import CrcHunter, Emu, Learner, Race, Rules
 from rules import Rule
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tb"))
+from board import out_of_turn, race_hot, run_on_model, uart_decode  # noqa: E402
 
 GOOD, PROOF, BAD, ON, OFF, SLOT, AUTO = (1 << i for i in range(7))
 
@@ -34,6 +45,55 @@ def test_a_frame_by_hand():
     assert (f.do_id, f.slot, f.ts, f.payload) == (0x10, 3, 0x1234, b"\xDE\xAD")
     assert (f.won, f.lost_lead, f.lane, f.lost, f.merged, f.errors, f.mode) == (True, False, 0, True, False, False, "clocked")
     assert f.to_bytes() == b"\xAA\x55" + body + bytes([crc8(body)])
+
+
+def test_every_flag_by_itself():
+    """docs/ISA.md, section 7, FLAGS: 0 first frame, 1 last one, 2 lane, 3 lost, 4 more than one object, 5 bad words, 7:6 mode.  Each value of the byte, and each name is there if and only if its bit is."""
+    names = {"won": 0, "lost_lead": 1, "lost": 3, "merged": 4, "errors": 5}
+    for flags in range(256):
+        (f,) = Parser().feed(frame(flags=flags))
+        told, text = f.as_dict(), str(f).split()
+        for name, bit in names.items():
+            want = bool(flags >> bit & 1)
+            assert (getattr(f, name), told.get(name, False), name in text) == (want, want, want), (flags, name)
+        assert f.lane == told["lane"] == flags >> 2 & 1
+        assert f.mode == told["mode"] == ("single", "clocked", "differential", "redundant")[flags >> 6]
+
+
+def test_the_limits_of_a_header_do_not_depend_on_the_crc():
+    """The chip never sends LEN above 16 or a slot above 7.  Such a frame is refused although its CRC fits, and as soon as its header is there; the values at the limits are taken."""
+    for good in frame(bytes(16), slot=7), frame(b"", slot=0):
+        p = Parser()
+        assert len(p.feed(good)) == 1 and not (p.damaged or p.skipped or p.buf)
+    for bad in frame(bytes(17)), frame(bytes(255)), frame(b"", slot=8), frame(b"", slot=255):
+        p = Parser()
+        assert p.feed(bad[:8]) == [] and p.damaged == 1 and p.skipped == 8, "it is not refused at once"
+        assert Parser().feed(bad) == [], "in one piece, with a CRC that fits"
+        assert p.feed(bad[8:]) == [] and [f.payload for f in p.feed(frame(b"ok"))] == [b"ok"]
+
+
+def test_what_is_thrown_away_is_counted():
+    p = Parser()
+    broken = bytearray(frame(b"abc"))
+    broken[-1] ^= 1
+    assert [f.payload for f in p.feed(b"\x01\x02" + bytes(broken) + frame(b"x") + bytes(broken) + frame(b"y"))] == [b"x", b"y"]
+    assert (p.damaged, p.skipped) == (2, 2 + 2 * len(broken))
+
+
+def test_a_piece_may_end_between_aa_and_55():
+    """Whatever is in front of the AA.  A serial port cuts the stream anywhere."""
+    for junk in b"", b"\x00", b"\x01\x02\x03", b"\xAA":
+        p = Parser()
+        data = junk + frame(b"ok")
+        assert p.feed(data[:len(junk) + 1]) == [] and [f.payload for f in p.feed(data[len(junk) + 1:])] == [b"ok"], junk
+        assert (p.skipped, p.damaged) == (len(junk), 0)
+
+
+def test_every_bit_of_the_time():
+    for ts in [0, 0xFFFF, *(1 << i for i in range(16))]:
+        p = Parser()
+        first, second = p.feed(frame(ts=0) + frame(ts=ts))
+        assert (first.ts, second.ts, second.time) == (0, ts, ts)
 
 
 def test_pieces_of_any_size():
@@ -156,6 +216,24 @@ def test_what_is_left_in_the_crc_register(name, width, poly, ones, inverted):
     for b in bits:                             # the register of a thread: shifts right
         crc = crc >> 1 ^ (e.read(0, isa.SIGS["r_poly"]) if (crc ^ b) & 1 else 0)
     assert crc == e.read(0, isa.SIGS["r_left"])
+
+
+@pytest.mark.parametrize("name, zeros, marks", [("crc5", 31, 31), ("crc8", 127, 254), ("crc15", 127, 254), ("crc16", 32767, 65534)])
+def test_bits_too_many_at_an_end(name, zeros, marks):
+    """How many equal bits too many, in front of a frame or behind it, nobody notices: from what a receiver reads from the rule.  The table of docs/FIRMWARE.md, and a_ends in formal/dict_props.sv.  On the RTL: test_bits_too_many_at_the_ends_of_a_frame."""
+    for ones in range(2):
+        for inverted in range(2):
+            e = Rules()
+            e.slots[0] = Rule(30, crc=name + "+ones" * ones + "+inv" * inverted).words()
+            poly, *ends = (e.read(0, isa.SIGS[r]) for r in ("r_poly", "r_init", "r_left"))
+            for begin, never in zip(ends, (not ones, not inverted)):
+                for bit, period in enumerate((1 if never else zeros, marks)):
+                    crc, n = emu_model.crc_step(begin, poly, bit), 1
+                    while crc != begin:
+                        crc, n = emu_model.crc_step(crc, poly, bit), n + 1
+                    assert n == period, (ones, inverted, begin, bit)
+    with open(os.path.join(ROOT, "docs", "FIRMWARE.md"), encoding="utf-8") as f:
+        assert f"| CRC-{name[3:]} | {zeros:,} | {marks:,} |" in f.read()
 
 
 def test_the_pins_have_the_names_of_their_roles():
@@ -438,6 +516,521 @@ def test_a_leader_whose_objects_find_no_space_keeps_the_lead():
         assert not lane.cut and not lane.idle
         b(edge=True, n=3)
         assert b.leader() == 1 and len(lane.valid) == 16
+
+
+# ------------------------------------------------------------------ how much room on uo6 is enough
+ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}       # bytes of an object: bits of uo6 from one byte to the next, proven by formal/enough_props.sv
+TOO_FAST = {1: 25, 8: 25, 9: 28, 10: 32, 11: 40, 12: 55, 13: 100}      # and with these a byte is lost
+
+
+def steady(most, apart, bit, rng=None):
+    """Lane 1 leads and fails at the worst moment for lane 0: 14 bytes are in its ring, and as many of them as one object can have nobody has called good.  From the first frame of lane 0 on its bytes come `apart` bits from
+    each other, in objects of `most` bytes.  With `rng` the moment, the sizes and the distances are drawn, and nothing is closer than that.  (bytes lost behind the moment in which that frame was fixed, its frames on uo6)"""
+    b = Bench({0: SURE, 1: SURE}, bit=bit)
+    lane, size = b.race.lane[0], most if rng is None else rng.randrange(1, most + 1)
+    for t in (1, 1, 1, 1, 0, 0, 0, 0):
+        b.word(t)
+    while len(lane.valid) + len(lane.new) < b.race.KEEP or len(lane.new) < size:
+        b(push=(0x55, None))
+        if len(lane.valid) + len(lane.new) < b.race.KEEP and len(lane.new) == size:
+            b(GOOD)
+    if most <= 8 and rng is None:              # here all of them are good, and the next byte comes in the clock in which the frame is fixed
+        b(GOOD)
+    b(None, BAD)
+    trial, wait = copy.deepcopy(b), 0
+    while not (trial.race.src == 0 and trial.race.frame and trial.race.keeps[0]):
+        trial()
+        wait += 1
+        assert wait < 1000 * bit
+    b(n=wait - 1)
+    new, lost = len(lane.new), 0
+    due = 0 if not new else 1                  # a report first: a thread writes one register in a clock
+    for at in range(110 * apart * bit):
+        if at >= due and new < (size if new else most):
+            b(push=(at & 0xFF, None))
+            lost += lane.cut or (at > 0 and lane.lost)
+            due, new = at + apart * bit + (rng.choice((0, 0, rng.randrange(40 * bit))) if rng else 0), new + 1
+        elif new and (new >= size) and (rng is None or at + 1 >= due or rng.random() < .1):
+            b(GOOD)
+            new, size = 0, size if rng is None else rng.randrange(1, most + 1)
+        else:
+            b()
+    assert b.leader() == 0
+    line = b.line[b.line.index(1):]
+    return lost, [f for f in Parser().feed(bytes(uart_decode(line, bit)[0])) if f.slot == 0]
+
+
+def only_the_first(frames):
+    return frames[0].won and len(frames) > 3 and not any(f.lost for f in frames[1:])
+
+
+@pytest.mark.parametrize("bit", [1, 3])
+def test_bytes_far_enough_apart_are_never_lost(bit):
+    """docs/FIRMWARE.md, "Limits": only the first frame of a lead says that something was lost, if the bytes keep this distance."""
+    for most, apart in ENOUGH.items():
+        for k, rng in enumerate([None] + [random.Random(f"steady-{most}-{i}") for i in range(3)]):
+            lost, frames = steady(most, apart, bit, rng)
+            assert not lost and only_the_first(frames), (most, apart, k)
+
+
+def test_a_little_closer_and_a_byte_is_lost():
+    """The numbers are not larger than they have to be: 1 bit less is too fast for objects of up to 9 bytes and for 11, and 2 or 3 bits less for the others."""
+    for most, apart in TOO_FAST.items():
+        lost, frames = steady(most, apart, 1)
+        assert lost and not only_the_first(frames), (most, apart)
+
+
+def test_a_ring_that_is_smaller_is_noticed(monkeypatch):
+    monkeypatch.setattr(Race, "KEEP", 13)
+    assert any(steady(most, apart, 1)[0] for most, apart in ENOUGH.items())
+
+
+def test_the_same_numbers_everywhere():
+    """In the proof, here, in the attack, and in the table that a user reads."""
+    for path in ("formal/run.py", "tb/adversary.py"):
+        with open(os.path.join(ROOT, *path.split("/")), encoding="utf-8") as f:
+            assert f"ENOUGH = {ENOUGH}" in f.read(), path
+    with open(os.path.join(ROOT, "docs", "FIRMWARE.md"), encoding="utf-8") as f:
+        text = f.read()
+    assert "| up to " + " | ".join(map(str, ENOUGH)) + " |\n" in text and "| " + " | ".join(map(str, ENOUGH.values())) + " |\n" in text
+
+
+def behind_a_burst(most, apart, bit, rng):
+    """Lane 0 leads, and its bytes come far too fast for a while.  From one byte on they come `apart` bits from each other, in objects of up to `most` bytes as before.  Whether bit 3 is set in each frame whose contents were fixed behind this byte."""
+    b, lane = Bench({0: SURE, 1: SURE}, bit=bit), 0
+    for _ in range(4):
+        b.word(lane)
+    b(n=rng.randrange(1, 300 * bit))
+    fast, until, calm = rng.choice((1, 2, 5, 10, 20)) * bit, rng.randrange(40, 500) * bit, None
+    new, size, due, fixed, before = 0, rng.randrange(1, most + 1), 0, 0, 0
+    was = b.race.src == lane and b.race.frame and b.race.keeps[lane]
+    for at in range(until + 12 * (apart + 20) * bit):
+        begins = False
+        if at >= due and new < size:
+            b(push=(at & 0xFF, None))
+            new, begins = new + 1, calm is None and at >= until
+            calm = at if begins else calm
+            due = at + (rng.randrange(1, fast + 1) if calm is None else apart * bit)
+        elif new >= size:
+            b(GOOD)
+            new, size = 0, rng.choice((most, rng.randrange(1, most + 1)))
+        else:
+            b()
+        now = b.race.src == lane and b.race.frame and b.race.keeps[lane]
+        fixed, was = fixed + bool(now and not was), now
+        before = fixed if begins else before
+    assert b.leader() == lane
+    return [f.lost for f in Parser().feed(bytes(uart_decode(b.line[b.line.index(1):], bit)[0]))][-(fixed - before) or None:]
+
+
+def test_three_frames_behind_a_burst():
+    """formal/settle_props.sv: behind a burst the first three frames can say that bytes were lost, and no later one.  Each pair of the table needs all three somewhere.  (The last frame can be cut off, so there is one fewer to be seen, and the limit holds all the more.)"""
+    for most, apart in ENOUGH.items():
+        last = Counter()
+        for i in range(24):
+            lost = behind_a_burst(most, apart, 1 + i % 2, random.Random(f"burst-{most}-{i}"))
+            last[max((n for n, x in enumerate(lost, 1) if x), default=0)] += 1
+        assert max(last) == 3, (most, apart, last)
+
+
+def races_of(seed, clocks=100_000, ends=.0001):
+    """Lanes that win, lose and wait for the line at any time, through several races: (the race, [what was on uo6 during each of them], in how many clocks the line was free while two lanes waited for it
+    with different times).  `ends`: how likely a race ends in a clock.
+    The chip has run for nearly 65 ms before, so the 16 bits of TS overflow somewhere."""
+    rng = random.Random(f"times-{seed}")
+    race, learner, lines, waited = Race(Rules()), Learner(), [[]], 0
+    for slot, rule in {0: WEAK, 1: SURE, 2: SURE, 3: WEAK}.items():
+        race.rules.slots[slot] = rule.words()
+    race.cycles = 60 * 65536 - rng.randrange(clocks)
+    race.step((1, 1), False, [ON, None], [None, None], rng.randrange(1, 5), learner)
+    good = [1, 1]
+    for _ in range(clocks):
+        cmd, push = [None, None], [None, None]
+        for t in range(2):
+            if rng.random() < .003:
+                good[t] = rng.choice((0, .5, .95, 1))
+            if race.lane[t].drain or rng.random() < .8:        # a thread that waits for its last frame says nothing
+                continue
+            if (race.lane[t].new or race.lane[t].cut) and rng.random() < .6:
+                cmd[t] = GOOD if rng.random() < good[t] else BAD
+            else:
+                push[t] = rng.getrandbits(8)
+        if not race.on:
+            cmd, push = [ON, None], [None, None]
+            lines.append([])
+        elif rng.random() < ends:
+            cmd[0] = OFF
+        race.step((1, 1), False, cmd, push, None, learner)
+        lines[-1].append(race.tx)
+        old, new = race.lane[1 - race.leader], race.lane[race.leader]
+        waited += bool(race.frame is None and old.drain and (new.drain or race.leads[race.leader]) and old.ts != new.ts)
+    return race, lines, waited
+
+
+def times_of(seed):
+    """What a host makes of the times: ([the frames of each race], how often two lanes waited, microseconds since the reset)"""
+    race, lines, waited = races_of(seed)
+    parser = Parser()                          # the one of a host, which hears all races one after the other
+    frames = []
+    for line in lines:
+        data = uart_decode(line[line.index(1):], race.baud + 1)[0] if 0 in line and 1 in line else b""
+        frames.append(parser.feed(bytes(data)))
+    return [f for f in frames if f], waited, race.cycles // 60
+
+
+def goes_back(races, clocks=100_000):
+    """The first step back of the times, or None.  For the parser it is one of nearly 65 ms ahead, and the whole run is much shorter than that."""
+    frames = [f for r in races for f in r]
+    assert len(frames) > 50, "too little has happened"
+    return next((f"{b} behind {a}" for a, b in zip(frames, frames[1:]) if b.time - a.time > clocks // 60 + 1), None)
+
+
+def in_the_step(old, new):
+    """Race.step of the model with one line changed."""
+    source = textwrap.dedent(inspect.getsource(Race.step))
+    assert source.count(old) == 1, old
+    names = {}
+    exec(source.replace(old, new), vars(emu_model), names)
+    return names["step"]
+
+
+def test_the_times_never_go_back():
+    """toolchain/do_parser.py adds up the steps of TS, so one microsecond back is 65 ms ahead, for good.  For the RTL: formal/order_props.sv."""
+    results = [times_of(seed) for seed in range(4)]
+    assert sum(waited for _, waited, _ in results) > 3, "two lanes never waited for the line at the same time: one that has lost, and one that has won later"
+    assert any(a.ts > b.ts for races, *_ in results for r in races for a, b in zip(r, r[1:])), "no overflow"
+    assert [goes_back(races) for races, *_ in results] == [None] * 4
+
+
+TOO_OLD = ('self.head["left"], self.head["stamp"], self.head["flags"] = snapshot[fix]', 'old = self.head["stamp"]; self.head["left"], self.head["stamp"], self.head["flags"] = snapshot[fix]; '
+           'self.head["stamp"] = old - 1 & M16 if self.head["flags"] & 2 else self.head["stamp"]')
+
+
+@pytest.mark.parametrize("old, new", [
+    ("pick = other if self.lane[other].drain else self.leader", "pick = other if self.lane[other].drain and not (leads[self.leader] and self.lane[self.leader].want) else self.leader"),
+    TOO_OLD,
+    ("n.ts, n.miss = now, 0", "n.miss = 0")], ids=["a new leader goes first", "a last frame is a microsecond too old", "a slot that has won tells the time of its first object"])
+def test_a_time_that_goes_back_is_noticed(old, new, monkeypatch):
+    monkeypatch.setattr(Race, "step", in_the_step(old, new))
+    assert any(goes_back(times_of(seed)[0]) for seed in range(4))
+
+
+def test_the_frames_of_two_leads_never_mix():
+    """A host opens something with bit 0 and closes it with bit 1.  For the RTL: formal/leads_props.sv."""
+    results = [times_of(seed) for seed in range(4)]
+    races = [r for rs, *_ in results for r in rs]
+    assert [out_of_turn(r) for r in races] == [None] * len(races)
+    assert sum(a.lost_lead and b.won and a.lane != b.lane for r in races for a, b in zip(r, r[1:])) > 20 and any(f.won and f.lost_lead for r in races for f in r), "too little has happened"
+
+
+@pytest.mark.parametrize("old, new", [
+    ("pick = other if self.lane[other].drain else self.leader", "pick = other if self.lane[other].drain and not (leads[self.leader] and self.lane[self.leader].want) else self.leader"),
+    ("n.want = n.first = n.lost = n.merged = n.errs = 0", "n.want = n.lost = n.merged = n.errs = 0"),
+    ("n.ts, n.miss = now, 0", "n.ts, n.miss, n.first = now, 0, 0"),
+    ('drained[self.src] = bool(self.head["flags"] & 2)', "drained[self.src] = bool(self.lane[self.src].drain)")],
+    ids=["a new leader goes first", "every frame is a first one", "no frame is a first one", "a lane is done with the frame in which it has lost"])
+def test_leads_that_mix_are_noticed(old, new, monkeypatch):
+    monkeypatch.setattr(Race, "step", in_the_step(old, new))
+    assert any(out_of_turn(r) for seed in range(4) for r in times_of(seed)[0])
+
+
+def test_each_field_of_a_lead_by_hand():
+    first, later, last = DataObject(1, 2, 1, 0, b"a"), DataObject(1, 2, 0, 0, b"b"), DataObject(1, 2, 2, 0, b"")
+    assert out_of_turn([first, later, later, last, first, last]) is None and out_of_turn([replace(first, flags=3), first]) is None and out_of_turn([]) is None
+    assert out_of_turn([later]) is later and out_of_turn([first, last, later]) is later and out_of_turn([first, first]) is first
+    for other in (replace(later, do_id=3), replace(later, slot=4), replace(later, flags=4), replace(later, flags=0x40)):
+        assert out_of_turn([first, later, other]) is other
+
+
+def port(line, bit):
+    """The bytes that a serial port finds on a line that nobody explains to it: after a falling edge it samples the middle of each bit, and drops a byte without a stop bit."""
+    got, t = [], 1
+    while (t := next((i for i in range(t, len(line)) if line[i - 1] and not line[i]), len(line))) + 10 * bit <= len(line):
+        bits = [line[t + i * bit + bit // 2] for i in range(10)]
+        if not bits[0] and bits[9]:
+            got.append(sum(b << i for i, b in enumerate(bits[1:9])))
+        t += 9 * bit + bit // 2 + 1
+    return bytes(got)
+
+
+def not_told(seed, parser=Parser):
+    """Many short races one after the other on one line, which a host hears from the first clock to the last: nobody tells it when one ends.  Between two of them uo6 is an output of the program, high or low.
+    (races whose first frame had ten bits of rest in front of it, how many of those lost a frame; races without such a rest, how many of those did; frames that the chip has not sent)"""
+    rng = random.Random(f"not-told-{seed}")
+    race, lines, _ = races_of(seed, 40_000, .003)
+    bit, wire, sent = race.baud + 1, [1], []
+    for line in lines:
+        wire += line
+        if 0 in line:                          # the frames that were sent to their end, from a receiver that begins and ends with the race
+            at = line.index(1)
+            sent.append((line[at:].index(0) >= 10 * bit if 0 in line[at:] else True, Parser().feed(port(line[at:] + [1] * 10 * bit, bit))))
+        wire += [rng.getrandbits(1)] * rng.randrange(1, 15 * bit)
+    heard = parser()
+    got = [replace(f, time=0) for f in heard.feed(port(wire + [1] * 10 * bit, bit)) + heard.feed(bytes(32))]         # the zeros: a piece of a frame at the end still waits for its LEN
+    count, lost = Counter(), Counter()
+    for rested, frames in sent:
+        whole = True
+        for f in (replace(f, time=0) for f in frames):
+            if f in got:
+                got = got[:got.index(f)] + got[got.index(f) + 1:]
+            else:
+                whole = False
+        count[rested] += bool(frames)
+        lost[rested] += not whole
+    return count[True], lost[True], count[False], lost[False], len(got)
+
+
+def test_a_host_is_not_told_that_a_race_ends():
+    """"If the race ends, a frame that is being sent breaks off.  The parser finds the next one": with ten bits of rest in front of it, always.  For the serial port on the RTL: formal/resync_props.sv."""
+    rested, lost, hurried, lost_then, never_sent = map(sum, zip(*(not_told(seed) for seed in range(6))))
+    assert rested > 100 and lost == never_sent == 0
+    assert hurried > 20 and lost_then, "without the rest a port can be out of step: if that never happens here, this test does not go where it hurts"
+
+
+def test_a_parser_that_gives_up_a_whole_frame_is_noticed():
+    """It takes as many bytes as the broken frame has announced, and they are those of the next one."""
+    source, names = inspect.getsource(Parser), {}
+    old = "self._skip(1)\n"
+    assert source.count(old) == 1
+    exec(source.replace(old, "self._skip(size if possible else 1)\n"), vars(do_parser), names)
+    assert any(not_told(seed, names["Parser"])[1] for seed in range(6))
+
+
+def takeover(bit, before, behind):
+    """Lane 1 wins just when the frame of lane 0 with `before` bytes has been fixed, and `behind` more are still to come in its last one.  How old the time of lane 1 is when its own frame is fixed: (clocks, microseconds by its TS)."""
+    b = Bench({0: WEAK, 1: SURE}, bit=bit)
+    for _ in range(8):
+        b.word(0)
+    while not b.race.keeps[0]:                 # the first frame takes what there is
+        b()
+    while b.race.frame:
+        b()
+    for _ in range(before):
+        b.word(0)
+    for _ in range(3):
+        b.word(1)
+    while not b.race.keeps[0]:
+        b()
+    for _ in range(behind):
+        b.word(0)
+    b(push=(None, 7))
+    assert b.leader() == 0
+    b(None, GOOD)
+    while b.leader() == 0:
+        b()
+    won = b.race.cycles - 1                    # the clock in which it has won, and in which its time was taken
+    assert b.leader() == 1 and b.race.lane[0].drain and len(b.race.lane[0].valid) == before + behind
+    while not b.race.keeps[1]:
+        b()
+    return b.race.cycles - 1 - won, b.race.now - b.race.head["stamp"] & 0xFFFF
+
+
+@pytest.mark.parametrize("bit", [1, 20, 256])
+def test_how_old_a_time_can_be(bit):
+    """formal/age_props.sv: 340 bits of uo6 and 4 clocks at most, and a takeover comes as near to that as a few clocks."""
+    worst = 0
+    for before, behind in ((1, 0), (1, 13), (8, 8), (14, 2)):
+        clocks, micros = takeover(bit, before, behind)
+        assert clocks <= 340 * bit + 5 and micros <= (340 * bit + 5 + 59) // 60, (before, behind, clocks)
+        worst = max(worst, clocks)
+    assert worst >= 340 * bit - 3 * bit - 40, f"{worst} clocks: the limit is larger than it has to be, or this test does not go there"
+
+
+def talk_with_silences(seed, late):
+    """(true time, when its bytes arrive, frame): up to `late` microseconds later than the chip has sent them, by a clock that is 50 ppm wrong, with silences of up to a minute"""
+    rng, t, out = random.Random(f"silence-{seed}"), rng_start(seed), []
+    for _ in range(200):
+        t += rng.choice((rng.randrange(1, 3000), rng.randrange(60_000, 140_000), rng.randrange(60_000_000)))
+        out.append((t, 777 + round(t * 1.00005) + rng.randrange(2400) + rng.randrange(late + 1), frame(ts=t & 0xFFFF)))
+    return [x for i, x in enumerate(out) if i == 0 or x[1] >= out[i - 1][1]]
+
+
+def rng_start(seed):
+    return random.Random(f"start-{seed}").randrange(1 << 20)
+
+
+def wrong_times(talk, clock=True):
+    p, wrong, first = Parser(), 0, None
+    for t, arrives, data in talk:
+        for piece, when in ((data[:5], arrives - 20), (data[5:], arrives)):
+            for f in p.feed(piece, when if clock else None):
+                first = f.time - t if first is None else first
+                wrong += f.time - t != first
+    return wrong
+
+
+def test_a_host_with_a_clock_is_right_behind_any_silence():
+    assert [wrong_times(talk_with_silences(seed, 27_000)) for seed in range(5)] == [0] * 5
+    assert all(wrong_times(talk_with_silences(seed, 27_000), clock=False) for seed in range(5)), "no silence was long enough"
+    assert any(wrong_times(talk_with_silences(seed, 60_000)) for seed in range(5)), "bytes that are too late do not matter: then the limit says nothing"
+
+
+def test_the_parser_looks_at_the_clock_only_if_it_is_told_to(monkeypatch, capsys):
+    """Two frames with the same TS and 131 ms between them, 2 * 65,536 us."""
+    for args, times in (["--json", "--clock"], [5, 131077]), (["--json"], [5, 5]):
+        pieces, clock = iter((frame(ts=5), frame(ts=5), b"")), iter((1_000_000_000, 1_131_500_000))
+        monkeypatch.setattr(do_parser.time, "monotonic_ns", lambda clock=clock: next(clock))
+        monkeypatch.setattr(do_parser.sys, "stdin", type("In", (), {"buffer": type("Pipe", (io.BytesIO,), {"read1": lambda self, n, pieces=pieces: next(pieces)})()}))
+        assert do_parser.main(args) == 0
+        assert [json.loads(x)["us"] for x in capsys.readouterr().out.splitlines()] == times
+
+
+# ------------------------------------------------------------------ how far thread 1 may fall behind in the bridge
+def refused(most, lag, rng=None):
+    """Objects of `most` bytes without a pause, while the rules lead.  Thread 1 takes a word only when the next byte would find it owing more than `lag`; with `rng` at other times, too, and the objects are shorter.  Bytes without room."""
+    b = emu_model.Bridge()
+    owes = lost = came = 0
+    size = most
+    for _ in range(600):
+        race = dict.fromkeys(("good", "bad", "crc", "trip", "win", "over"), 0) | {"push": None, "lead": 1}
+        there, take = bool(b.visible), False
+        if came == size:
+            race["good"], came, size = 1, 0, rng.randrange(1, most + 1) if rng else most
+        elif not there or owes <= lag:
+            if not (rng and rng.random() < .3):
+                race["push"], came = 0x55, came + 1
+        else:
+            take = True
+        take = take or bool(rng and rng.random() < .1)
+        owes = (race["push"] is not None) if not there else max(owes + (race["push"] is not None) - take, 0)
+        full = b.level == b.DEPTH or b.cut
+        b.step(take, None, race)
+        lost += race["push"] is not None and bool(full)
+    return lost
+
+
+def test_how_far_thread_1_may_fall_behind(monkeypatch):
+    """formal/lag_props.sv: bytes of an object and words that it owes, 15 together.  One more, whichever it is, and a byte is lost."""
+    for most in range(1, 16):
+        for lag in range(16 - most):
+            assert not refused(most, lag) and not refused(most, lag, random.Random(f"lag-{most}-{lag}")), (most, lag)
+    assert all(refused(most, 16 - most) for most in range(1, 17))
+    monkeypatch.setattr(emu_model.Bridge, "level", property(lambda s: len(s.visible) + len(s.good) + len(s.new) + 1))
+    assert any(refused(most, 15 - most) for most in range(1, 16)), "a smaller bridge is not noticed"
+
+
+def after_a_stall(size, stall, rng):
+    """Objects of `size` bytes without a pause, while the rules lead.  Thread 1 takes nothing until `stall` bytes have come, and then one word between any two bytes.  [the number of the object of each byte that found no room], the object in which it was back"""
+    b, lost, came, n, back = emu_model.Bridge(), [], 0, 0, None
+    quiet = dict.fromkeys(("good", "bad", "crc", "trip", "win", "over"), 0) | {"push": None, "lead": 1}
+    for at in range(stall + 8 * size):
+        b.step(False, None, quiet | {"push": 0x55})
+        came += 1
+        if b.cut:
+            lost.append(n)
+        if at >= stall:
+            back = n + (came == size) if back is None else back
+            for take in rng.sample((True, False, False), 3):
+                b.step(take, None, quiet)
+        if came == size:
+            b.step(False, None, quiet | {"good": 1})
+            came, n = 0, n + 1
+    return lost, back
+
+
+def test_thread_1_stands_still_for_once():
+    """formal/again_props.sv: a full bridge does not have to run empty.  As soon as thread 1 takes a word between any two bytes again, only the object that is on its way is lost.  One of 16 bytes is too much for that."""
+    hurt = 0
+    for size in range(1, 17):
+        later = 0
+        for stall in range(1, 60):
+            lost, back = after_a_stall(size, stall, random.Random(f"stall-{size}-{stall}"))
+            hurt += bool(lost)
+            later += sum(n > back for n in lost)
+        assert bool(later) == (size == 16), size
+    assert hurt > 500
+
+
+@pytest.mark.parametrize("name, blind", [("crc5", 9), ("crc8", 2), ("crc15", None), ("crc16", 4)])
+def test_two_rules_and_one_frame(name, blind):
+    """formal/apart_props.sv: rules of one polynomial that differ in the inversion of the data, `+ones` or `+inv`.  A frame that is good by one is never good by the other, but for one length, and only if all three differ."""
+    rng = random.Random(f"apart-{name}")
+    for a in range(8):
+        for d in range(1, 8):
+            r = Rules()
+            for slot, v in enumerate((a, a ^ d)):
+                r.slots[slot] = Rule(20, ("data",), 1, crc=name + "+ones" * (v & 1) + "+inv" * (v >> 1 & 1), datainv=bool(v >> 2)).words()
+            (poly, *_), (begin0, left0), (begin1, left1) = [[r.read(s, isa.SIGS[x]) for x in w] for s, w in ((0, ("r_poly",)), (0, ("r_init", "r_left")), (1, ("r_init", "r_left")))]
+            width = int(name[3:])
+            for size in range(width // 8 + 1, 17):
+                c0, c1 = begin0, begin1
+                for i in range(8 * size):
+                    if i == 8 * size - width:
+                        crc = c0                   # the message is over: its CRC, lowest bit of the register first, inverted if the rule says so
+                    bit = rng.getrandbits(1) if i < 8 * size - width else crc >> (i - 8 * size + width) & 1 ^ (a >> 1 & 1)
+                    c0, c1 = emu_model.crc_step(c0, poly, bit), emu_model.crc_step(c1, poly, bit ^ (d >> 2))
+                assert c0 == left0 and (c1 == left1) == (d == 7 and size == blind), (a, d, size)
+
+
+def first_objects(size, crc, wins, steady=False):
+    """A race with a bridge that begins with objects of `size` bytes, `crc` of them their CRC, of which `wins` win.  Whether a byte of the first ones had no room; steady: of any, if they go on without a pause and thread 1 takes a word
+    for each byte."""
+    b, good, lost = emu_model.Bridge(), 0, False
+    for n in range(40 if steady else wins):
+        for _ in range(size):
+            lead = good >= wins
+            b.step(False, None, dict.fromkeys(("good", "bad", "trip", "over"), 0) | {"push": 0x55, "crc": crc, "lead": lead, "win": 0})
+            lost |= bool(b.cut)
+            b.step(steady and lead, None, dict.fromkeys(("good", "bad", "trip", "over"), 0) | {"push": None, "crc": crc, "lead": lead, "win": 0})
+        good += 1
+        b.step(False, None, dict.fromkeys(("bad", "trip", "over"), 0) | {"push": None, "good": 1, "crc": crc, "lead": good > wins, "win": 0})
+        b.step(False, None, dict.fromkeys(("good", "bad", "trip", "over"), 0) | {"push": None, "crc": crc, "lead": good > wins, "win": good == wins})
+    return lost
+
+
+WAITS = (("CRC-16", 2, 2, 9, 9), ("CRC-8", 1, 2, 8, 8), ("clocked, without a CRC", 0, 2, 8, 7), ("a UART without a CRC", 0, 8, 2, 1))
+
+
+def test_what_waits_for_the_win():
+    """formal/early_props.sv: until the rules lead, all of the objects that win have to fit into the bridge.  The table of docs/FIRMWARE.md; on the RTL: test_what_waits_for_the_win."""
+    with open(os.path.join(ROOT, "docs", "FIRMWARE.md"), encoding="utf-8") as f:
+        text = f.read()
+    for name, crc, wins, most, steady in WAITS:
+        assert [first_objects(size, crc, wins) for size in range(crc + 1, 17)] == [size > most for size in range(crc + 1, 17)], name
+        assert [first_objects(size, crc, wins, True) for size in range(crc + 1, steady + 1)] == [False] * (steady - crc) and first_objects(steady + 1, crc, wins, True), name
+        assert f"| {name} | {wins} | {most} | {steady} |" in text
+
+
+# ------------------------------------------------------------------ a rule that is half written
+def stopped_loads(data, slot, old):
+    """What is in the slot if the load of these bytes by examples/rules.s stops, for every clock in which it can."""
+    e, queue, seen = Emu(), list(data), []
+    with open(os.path.join(ROOT, "examples", "rules.s"), encoding="utf-8") as f:
+        e.load(0, asm.assemble(f.read()).words[0])
+    e.rules.slots[slot] = list(old)
+    e.start(0)
+    for _ in range(40 * len(data)):
+        if queue and e.host_push(0, queue[0]):
+            queue.pop(0)
+        e.step()
+        if list(e.rules.slots[slot]) not in seen:
+            seen.append(list(e.rules.slots[slot]))
+    return seen
+
+
+def test_a_rule_that_is_replaced_is_never_half_there():
+    """docs/HOST.md, "Replace a rule".  formal/whole_props.sv proves it for the RTL."""
+    old, new = Rule(20, ("data",), 1).words(), Rule(35, ("-", "clock", "data", "frame"), 0x42, "clocked", msb=True)
+    seen = stopped_loads(new.replacing(5), 5, old)
+    assert seen[0] == old and seen[-1] == new.words() and len(seen) == 6
+    assert all(s in (old, new.words()) or s[0] == 0 for s in seen)
+    once = stopped_loads(new.to_bytes(5), 5, old)
+    assert once[-1] == new.words() and any(s[0] and s not in (old, new.words()) for s in once), "written once it is never half there either: then nobody needs the other way"
+
+
+def test_the_command_line_for_a_rule_that_is_replaced(capsys):
+    text = "slot=3 clocks=300 pins=data do=0x10"
+    assert rules.main([text]) == rules.main(["--replace", text]) == 0
+    once, twice = (bytes.fromhex(x.split("bytes ")[1]) for x in capsys.readouterr().out.splitlines())
+    assert len(once) == 9 and once[1:3] != bytes(2) and twice == once[:1] + bytes(2) + once[3:] + once
+
+
+def test_every_race_is_asked_for_its_times(monkeypatch):
+    """The same look at the clock is in Race.check of tb/board.py, so every scenario with a race has it, also on the RTL."""
+    run_on_model(race_hot(0, 4000))
+    monkeypatch.setattr(Race, "step", in_the_step(*TOO_OLD))
+    with pytest.raises(AssertionError, match="the time goes back on uo6"):
+        run_on_model(race_hot(0, 4000))
 
 
 def test_an_empty_lane_does_not_hold_up_the_learner():

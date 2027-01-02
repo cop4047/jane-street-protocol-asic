@@ -9,7 +9,7 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 from cocotb.utils import get_sim_time
 
 import host
-from host import ID, IDLE, POP, PUSH, STATUS, WPROG, Host
+from host import CS_N, ID, IDLE, POP, PUSH, SCK, STATUS, WPROG, Host
 import asm
 from board import Listener, Relay, Rule, Talk, Tap, can_bits, i2c_read, i2c_write, uart_decode, words_of
 from do_parser import Parser
@@ -231,6 +231,36 @@ async def test_shortest_chip_select_times(dut):
         assert (await h.command(STATUS, 1, [0]))[1] == [0xC0], i
 
 
+@cocotb.test(skip=GATES)
+async def test_miso_moves_two_to_three_clocks_after_sck(dut):
+    """docs/HOST.md, "Speed".  A chip that is a clock slower passes everything else here: at clk / 6 there is a clock to spare, and the phases of these tests leave it unused."""
+    h = await boot(dut)
+    step, took = CLK_PS // 8, []
+    for i in range(40):
+        await h.select()
+        await Timer(1 + i * CLK_PS // 40, unit="ps")
+        await h.bits(ID << 4)
+        for byte in (0x50, 0x45, 0x04, 0x63):
+            for bit in range(7, -1, -1):
+                await Timer(h.half, unit="ps")
+                level = int(dut.uo_out.value) >> 7
+                assert level == byte >> bit & 1
+                h._pin(SCK, 1)
+                left = h.half
+                while left > step and bit:             # behind the last bit of a byte the next answer is loaded
+                    await Timer(step, unit="ps")
+                    left -= step
+                    if int(dut.uo_out.value) >> 7 != level:
+                        took.append((h.half - left) / CLK_PS)
+                        break
+                await Timer(left, unit="ps")
+                h._pin(SCK, 0)
+        await h.deselect()
+    dut._log.info(f"MISO moves {min(took):.2f} to {max(took):.2f} clocks after SCK, {len(took)} times")
+    assert len(took) == 40 * sum((b >> n ^ b >> n - 1) & 1 for b in (0x50, 0x45, 0x04, 0x63) for n in range(1, 8))
+    assert 2 <= min(took) < 2.3 and 2.8 < max(took) <= 3 + step / CLK_PS
+
+
 @cocotb.test()
 async def test_aborted_transactions(dut):
     h = await boot(dut)
@@ -257,6 +287,36 @@ async def test_aborted_transactions(dut):
     s = await h.status(0)
     assert (s["tx"], s["rx"], s["flags"]) == (1, 0, 0)
     assert await h.read_program(0, 2) == [0x11111111, 0x22222222]
+
+
+@cocotb.test()
+async def test_sck_that_rises_with_chip_select(dut):
+    """The host ends a `pop` behind its command byte, and SCK rises in the same moment as CS#, for another chip on these wires.  docs/HOST.md: a byte leaves the FIFO when the host clocks out its
+    first bit, and nobody has.  Nor does an eighth bit that comes too late make a byte."""
+    h = await boot(dut)
+
+    async def both():
+        h.pins |= 1 << CS_N | 1 << SCK
+        h.drive()
+        await Timer(h.half, unit="ps")
+        h._pin(SCK, 0)
+        await Timer(h.gap, unit="ps")
+    await h.load(0, asm.assemble("mov x, 5\nl: push x\ndjnz x, l\nhalt").words[0])
+    await h.run(1)
+    for i in range(12):
+        await Timer(CLK_PS + i * CLK_PS // 12, unit="ps")      # at every phase of the core clock
+        await h.select()
+        assert await h.bits(POP << 4) & 8, "a byte has to be waiting"
+        await Timer(h.half, unit="ps")
+        await both()
+        assert (await h.status(0))["rx"] == 5, i
+        await h.select()
+        await h.bits(PUSH << 4)
+        await h.bits(0x55, 7)
+        await Timer(h.half, unit="ps")
+        await both()
+        assert (await h.status(0))["tx"] == 0, i
+    assert await h.pop(0, 6) == [5, 4, 3, 2, 1, 0]
 
 
 @cocotb.test()
@@ -343,6 +403,18 @@ async def test_run_stop_and_errors(dut):
     await h.command(host.RUN, 0, [0, 1])                       # restart in one transaction
     s = await h.status(0)
     assert (s["halted"], s["rx"]) == (1, 8)
+    # "halted" and "error" of the status byte do not mean the same, and neither is that of the other thread: both threads in each of four states.  Elsewhere whoever halts has an error, too
+    states = {"halt": 0b10, ".word 0xF0000000": 0b11, "mov x, 9\n l: push.nb x\n djnz x, l\n e: jmp e": 0b01, "mov per, 4\n tstart\n e: jmp e": 0b01}
+    for one, bits_1 in states.items():
+        await h.run(0)
+        await h.load(1, asm.assemble(one).words[0])
+        for zero, bits_0 in states.items():
+            await h.run(0)
+            await h.load(0, asm.assemble(zero).words[0])
+            await h.run(3)
+            await ClockCycles(dut.clk, 60)
+            first, _ = await h.command(STATUS)
+            assert first & 0x33 == bits_1 << 4 | bits_0, (one, zero, f"{first:08b}")
     dut.rst_n.value = 0                                        # reset in the middle: outputs off at once
     await outputs_off(dut)
 
@@ -628,9 +700,14 @@ async def test_example_relay(dut):
     h.set_user(s.idle[0])
     await h.run(3)
     s.line = [5] * 40
-    while int(dut.uo_out.value) & 7 != 5:
+    for _ in range(20_000):                    # a chip that never gets there has failed; it must not hang the test
+        if int(dut.uo_out.value) & 7 == 5:
+            break
         await FallingEdge(dut.clk)
+    else:
+        raise AssertionError("the program never drives the idle line")
     while not s.finished():
+        assert s.c < 200_000, "the relay does not come to an end"
         await FallingEdge(dut.clk)
         uo, uio, oe = outputs(dut)
         h.set_user(s.wires(uo, uio, oe)[0])

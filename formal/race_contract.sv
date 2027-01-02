@@ -28,18 +28,19 @@ module race_contract (
     input wire [1:0][2:0] slot
 );
     logic was = 1'b0;                                                // the clock before was one of a race, and not its last one
-    logic on_was = 1'b0;
+    logic on_was = 1'b0, leader_was = 1'b0;
     logic [1:0]      win_was, trip_was, lead_was, drain_was, drained_was;
     logic [1:0][2:0] slot_was;
     always_ff @(posedge clk) begin
         was    <= rst_n && on && !off;
         on_was <= rst_n && on;
-        {win_was, trip_was, lead_was, drain_was, drained_was, slot_was} <= {win, trip, lead, drain, drained, slot};
+        {win_was, trip_was, lead_was, drain_was, drained_was, slot_was, leader_was} <= {win, trip, lead, drain, drained, slot, leader};
     end
     `OF_RACE(r_on, (!was || on) && (was || !on_was || !on))          // it ends with `off`, and only so
     `OF_RACE(r_idle, on || (lead == '0 && drain == '0))
     `OF_RACE(r_begin, was || (lead == '0 && drain == '0))            // nobody leads in the first clock
     `OF_RACE(r_one, !lead[!leader])                                  // so there is never more than one
+    `OF_RACE(r_last, !was || leader == (win_was[1] || (leader_was && !win_was[0])))      // and it stays the last one that has won when nobody leads: of two lanes that have lost, the older one is sent first
     for (genvar l = 0; l < 2; l++) begin : g
         `OF_RACE(r_lead, !was || lead[l] == (win_was[l] || (lead_was[l] && !trip_was[l])))
         `OF_RACE(r_drain, !was || drain[l] == (trip_was[l] || (drain_was[l] && !drained_was[l])))
@@ -72,13 +73,55 @@ bind do_stream race_contract u_contract (.*);
 `endif
 
 `ifdef IN_JOINT                                                      // both units are there and see the same wires, so both copies of the contract have seen the same
-module joint_props (input wire clk, rst_n, race_on, input wire [1:0] push, win, lead, drain, input wire [3:0] race_saw, stream_saw);
+module joint_props (
+    input wire clk, rst_n, race_on, solo, off, good, b_cut, s_cut, s_shed, works, crosses,       // of lane 0; b_ the bridge, s_ the data objects
+    input wire [1:0] push, win, lead, drain, strip, crc_len,
+    input wire [4:0] b_fresh, s_fresh, s_valid,                      // bytes that no report has judged; those that one has called good
+    input wire [3:0] race_saw, stream_saw,
+    input wire       sure, bad_0, kill_0, stale_0,                   // of the race: a report worth four points
+    input wire [3:0] score_0, score_1
+);
+    // With a bridge the bytes of thread 0 go two ways, to thread 1 and to uo6, each with a buffer and a CRC of its own to take off.  The two must not disagree about an object: if both had room for all of it,
+    // it leaves on both with the same length, or on neither.  Only the ring of the data objects may push out the front of an object that is too long for it; that it says so with flag 3 is in stream_props.sv.
+    logic front;                                                     // the front of this object was pushed out
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)                        front <= 1'b0;
+        else if (!race_on || s_fresh == 0) front <= 1'b0;
+        else                               front <= front || (s_shed && s_valid == 0);
+    wire same = race_on && solo && !b_cut && !s_cut && !front;
+    a_same_bytes: assert property (@(posedge clk) (!rst_n || !race_on || !solo || b_cut || s_cut || b_fresh == s_fresh || (front && s_fresh >= 5'd14 && b_fresh > s_fresh)));      // a byte is pushed out only if there are 14
+    a_same_object: assert property (@(posedge clk) (!rst_n || !same || off || !good || (works == crosses && (!works || s_fresh - {3'd0, strip} == b_fresh - {3'd0, crc_len}))));
+    // What early_props.sv takes for granted.  Each object that crosses before the lead counts in the race (a_crosses_counts), four points if it has a CRC or the rules are clocked, one if not, and nothing else takes points away but what
+    // empties the bridge, too.  So two of the first kind, or eight of any, win in the next clock, or that one brings a bad report (a_then_it_wins).
+    logic [3:0] n_all, n_sure;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n)                                                                   {n_all, n_sure} <= '0;
+        else if (!race_on || !solo || off || lead[0] || kill_0 || bad_0 || win[0])    {n_all, n_sure} <= '0;
+        else if (crosses) begin
+            n_all  <= n_all + 4'd1;
+            n_sure <= n_sure + 4'(sure);
+        end
+    wire searching = race_on && solo && !lead[0] && !drain[0];
+    a_uncut: assert property (@(posedge clk) (!rst_n || !race_on || lead[0] || drain[0] || !s_cut));                    // only a frame of its own, and so a lead, makes a byte of a lane find no room in its ring
+    a_crosses_counts: assert property (@(posedge clk) (!rst_n || !searching || off || !crosses || works));
+    a_points: assert property (@(posedge clk) (!rst_n || !searching || (score_1 == 4'd0 && n_sure <= n_all && n_all <= 4'd8 && n_sure <= 4'd2 && {2'd0, score_0} >= {2'd0, n_all} + 6'd3 * {2'd0, n_sure})));
+    a_fresh_sign: assert property (@(posedge clk) (!rst_n || !searching || (n_all < 4'd8 && n_sure < 4'd2) || !stale_0));
+    a_then_it_wins: assert property (@(posedge clk) (!rst_n || !searching || off || (n_all < 4'd8 && n_sure < 4'd2) || win[0] || bad_0));
+    logic works_was;                                                 // and a win comes in the clock behind a good report or never, so not in the middle of an object
+    always_ff @(posedge clk or negedge rst_n) if (!rst_n) works_was <= 1'b0; else works_was <= works;
+    a_alive: assert property (@(posedge clk) (!rst_n || !searching || !works_was || !stale_0));
+    a_eight: assert property (@(posedge clk) (!rst_n || !searching || score_0 < 4'd8 || works_was));
+    a_wins_behind_a_report: assert property (@(posedge clk) (!rst_n || !race_on || !solo || !win[0] || works_was));
     a_same: assert property (@(posedge clk) (!rst_n || race_saw == stream_saw));
     c_byte: cover property (@(posedge clk) rst_n && race_on && push[1] && lead == 2'b00);
     c_lead: cover property (@(posedge clk) rst_n && race_on && push[1] && lead[1] && win[0]);
     c_wait: cover property (@(posedge clk) rst_n && race_on && drain[1] && lead[0] && push[0]);
 endmodule
-bind proto_core joint_props u_joint (.clk, .rst_n, .race_on, .push(do_we), .win, .lead, .drain, .race_saw({u_race.u_contract.g[1].had, u_race.u_contract.g[0].had, u_race.u_contract.was, u_race.u_contract.on_was}),
+bind proto_core joint_props u_joint (.clk, .rst_n, .race_on, .push(do_we), .win, .lead, .drain,
+    .solo, .off(u_race.off), .good(good[0]), .b_cut(u_bridge.cut), .s_cut(u_stream.cut[0]), .s_shed(u_stream.g_ring[0].shed), .works(works[0]), .crosses(u_bridge.whole), .strip(u_stream.strip[0]), .crc_len(u_bridge.crc_len),
+    .b_fresh(u_bridge.fresh), .s_fresh(u_stream.level[0]), .s_valid(u_stream.ready[0]),
+    .sure(u_race.g_lane[0].sure), .bad_0(bad[0]), .kill_0(kill[0]), .stale_0(u_race.stale[0]), .score_0(u_race.score[0]), .score_1(u_race.score[1]),
+    .race_saw({u_race.u_contract.g[1].had, u_race.u_contract.g[0].had, u_race.u_contract.was, u_race.u_contract.on_was}),
     .stream_saw({u_stream.u_contract.g[1].had, u_stream.u_contract.g[0].had, u_stream.u_contract.was, u_stream.u_contract.on_was}));
 `endif
 

@@ -184,7 +184,7 @@ chip on purpose:
 
 | | Result |
 |---|---:|
-| Scenarios with devices on the pins, RTL and model in lockstep | 168 of 168 pass |
+| Scenarios with devices on the pins, RTL and model in lockstep | 169 of 169 pass |
 | Random boards inside the documented limits, on the model | 18,000 of 18,000 pass |
 | Netlist, synthesised and again routed: loading, all programs and random SPI traffic through the pins | 37 of 37 tests pass on both |
 | The routed one again with the delays of its wires and cells, in three corners; every setup and hold time is checked | 37 of 37 in each corner; none missed, except where pins enter the chip and while a reset begins |
@@ -211,6 +211,7 @@ Both at length, with what the tools got wrong: [docs/VERIFICATION.md](docs/VERIF
 Under Linux or WSL2, with Python 3, Icarus Verilog 12, Verilator 5, `cocotb` 2 and `pytest`:
 
 ```
+python3 scripts/demo_cli.py                               # the learner, the eight rules and the data objects, on the golden model; Python alone is enough
 python3 toolchain/asm.py examples/uart.s -D RATE=9600     # listing of a program
 python3 -m pytest tests                                   # assembler, golden model, programs on the model
 cd tb && make -j8                                         # lint and every RTL test
@@ -233,5 +234,5 @@ make -j14 record LAYOUT=.../runs/wokwi/final              # the edges of every n
 | `toolchain/`, `model/` | assembler, cycle-accurate golden model |
 | `formal/` | proofs, bound to the RTL: `python3 formal/run.py` |
 | `tb/`, `tests/` | cocotb testbenches and device models, tests of the Python code |
-| `scripts/` | synthesis, area check, cell library, numbers from a finished layout |
-| `docs/` | instruction set, host link, programs, verification |
+| `scripts/` | the demo, synthesis, area check, cell library, numbers from a finished layout |
+| `docs/` | instruction set, host link, programs, verification; [SUBMISSION_GUIDE.md](docs/SUBMISSION_GUIDE.md): what is shown, how to check it, what is missing |

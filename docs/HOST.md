@@ -49,6 +49,15 @@ the byte it accompanies:
   in the same clock. Stopping a thread clears its error flags, so read them before.
 * The design loses its programs when it is deselected or loses power.
 
+### Replace a rule
+
+`examples/rules.s` writes the four words of a slot one after the other, and word 0 makes it a full one. If the host stops the load behind that, the slot has the new rate and the old pins, and the next race uses it. So for a slot that is not empty, send its nine bytes twice, the first time with 0 for `rule_d`: `python3 toolchain/rules.py --replace "slot=0 ..."`.
+Then from the first write on the slot is empty or has the whole new rule, wherever the load stops (proven: `whole`). If it has stopped, send all of it again.
+
+* **A stop does not empty the FIFO.** Bytes that `rules.s` has not taken would be the first ones of the next load, and everything behind them would be in the wrong place. Before a stop, wait until the FIFO to the thread is empty and a few clocks more; or let a program pull the rest, or reset the chip.
+* A program in thread 1 that writes rules itself loses a word if thread 0 writes one in the same clock, also into another slot, and is not told. Let only one thread write.
+* A program can read a slot while the other thread replaces it in this way. `sget` of `rule_d`, `rule_n`, `rule_line` and `rule_frame` in four clocks one after the other gives one rule, the old or the new one, if `rule_d` is not 0. With anything between them, read `rule_d` once more: if it is the same, the four belong together, but only if the new rule has another `rule_d` than the old one (proven: `reread`). During a race nothing of this is needed: no program can write a rule then, and when the learner fills slot 7, thread 1 starts again in the same clock with empty registers. So four words of a slot are one rule, however slowly they are read (proven: `agree`).
+
 ### Speed
 
 SCK and CS# are sampled with the core clock; there is no second clock domain. Tested in simulation, with an SCK that drifts through all phases of a 60 MHz clock:

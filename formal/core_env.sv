@@ -1,20 +1,6 @@
-// proto_core with any program at all: this replaces proto_imem by a store that returns an arbitrary word in every clock.
-// It can do everything that the real one can, so what is proven with it holds for every program and every moment of loading it.
+// What proto_core owes to its threads, its host and its pins.  In these proofs any_program.sv stands for the program store.
 `default_nettype none
 `include "sva.svh"
-
-module proto_imem #(
-    parameter int AW = 6
-) (
-    input  wire           clk,
-    input  wire           we,
-    input  wire  [AW-1:0] addr,
-    input  wire  [31:0]   wdata,
-    output wire  [31:0]   rdata
-);
-    any_value #(.WIDTH(32)) u_word (.Y(rdata));
-    wire _unused = &{clk, we, addr, wdata, 1'b0};
-endmodule
 
 // The four byte channels of proto_core, as the outside sees them, and the start of a program.
 module core_props #(
@@ -43,7 +29,7 @@ module core_props #(
     input wire [1:0][7:0]    tx_rd_d, thr_tx_d, thr_rx_d, rx_wr_d,        // both ends of the wires between a thread and its FIFOs
     input wire [1:0]         thr_tx_empty, thr_rx_full, thr_tx_pop, thr_rx_push, tx_rd, rx_wr,
     input wire [1:0]         mem_we,                                      // the ports of the program stores
-    input wire [1:0][31:0]   mem_wdata,
+    input wire [1:0][31:0]   mem_wdata, mem_rdata,
     input wire [7:0]    ui_in, uio_in, uo_out, uio_out, uio_oe,           // the pins, and what each thread wants of them
     input wire [15:0]   sync_s1,
     input wire [15:0]   t_out_we [0:1], t_out_d [0:1],
@@ -95,12 +81,13 @@ module core_props #(
     for (genvar t = 0; t < 2; t++) begin : g_see
         logic [3:0] lvl4, edg4;
         named_pins u_names (.lvl(in_lvl[3:0]), .edg(in_edge[3:0]), .rule(rule[t]), .n_lvl(lvl4), .n_edg(edg4));
-        `ALWAYS(a_names, thr_lvl[t] == {in_lvl[15:4], (race_on && !(solo && t == 1)) ? lvl4 : in_lvl[3:0]} && thr_edge[t] == {in_edge[15:4], (race_on && !(solo && t == 1)) ? edg4 : in_edge[3:0]})      // "Thread 1 sees the plain pins", with a bridge
+        wire named = race_on && !(solo && t == 1);                        // section 8: "Thread 1 sees the plain pins, not those of the roles"
+        `ALWAYS(a_names, thr_lvl[t] == {in_lvl[15:4], named ? lvl4 : in_lvl[3:0]} && thr_edge[t] == {in_edge[15:4], named ? edg4 : in_edge[3:0]})
     end
-    // Only uo6, during a race, and uo3 to uo0, during one with a bridge, are not simply the register of the programs
-    logic [3:0] by_role;
-    named_outputs u_outputs (.want(out_q[2:0]), .rule(rule[1]), .pins(by_role));
-    `ALWAYS(a_uo, {uio_out, uo_out} == {out_q[15:7], race_on ? do_tx : out_q[6], out_q[5:4], (race_on && solo) ? by_role : out_q[3:0]})
+    // Not simply the register of the programs: uo6 during a race, and uo3 to uo0 during one with a bridge, where they go by the rule of thread 1
+    logic [3:0] sent;
+    role_pins u_sent (.data(out_q[0]), .clock(out_q[1]), .frame(out_q[2]), .rule(rule[1]), .pins(sent));
+    `ALWAYS(a_uo, {uio_out, uo_out} == {out_q[15:7], race_on ? do_tx : out_q[6], out_q[5:4], (race_on && solo) ? sent : out_q[3:0]})
 
     // A pin changes only if a thread wants it to; if both do, thread 0 wins, separately for level and enable.  Of a flag, setting wins.
     wire [15:0] level = out_q;
@@ -139,6 +126,8 @@ module core_props #(
         `IF_THEN(a_read, !run[t] && h_prog_re && !h_prog_we && sel, mem_addr[t] == h_addr && !mem_we[t])
         `ALWAYS(a_write, mem_we[t] == (h_prog_we && sel && !run[t]) && mem_wdata[t] == h_prog_d)
         `IF_THEN(a_where, mem_we[t], mem_addr[t] == h_addr)
+        // The store of this file returns any word, so nothing else would notice if a thread got the program of the other one.  What a store returns: imem_props.sv
+        `ALWAYS(a_store, t_instr[t] == mem_rdata[t])
         // with this the proofs of the FIFOs and of the threads are about the same bytes
         `ALWAYS(a_bytes, thr_tx_d[t] == tx_rd_d[t] && rx_wr_d[t] == thr_rx_d[t] && t_rx_d[t] == rx_rd_d[t])
         `ALWAYS(a_ports, tx_wr[t] == (h_push && sel) && rx_rd[t] == (h_pop && sel))
@@ -176,10 +165,10 @@ module named_pins (
     end
 endmodule
 
-// Section 8: with a bridge "uo3 to uo0 follow the pins of its slot: the program drives data on uo0, a clock on uo1, a frame signal on uo2.  The inversions of the rule are applied.  A
-// second data pin repeats the first one, or is its inverse if the rule is differential.  A pin without a role is 0."
-module named_outputs (
-    input wire [2:0]    want,
+// The other direction, section 8: "the program drives data on uo0, a clock on uo1, a frame signal on uo2.  The inversions of the rule are applied.  A second data pin repeats the first
+// one, or is its inverse if the rule is differential.  A pin without a role is 0."
+module role_pins (
+    input wire          data, clock, frame,
     input wire [63:0]   rule,
     output logic [3:0]  pins
 );
@@ -188,10 +177,10 @@ module named_outputs (
         {pins, had} = '0;
         for (int p = 0; p < 4; p++)
             case ({rule[33 + 2*p], rule[32 + 2*p]})
-                2'd1:    pins[p] = rule[62] ? !want[1] : want[1];
-                2'd3:    pins[p] = want[2];
+                2'd1:    pins[p] = rule[62] ? !clock : clock;
+                2'd3:    pins[p] = frame;
                 2'd2:    begin
-                             pins[p] = rule[63] ? !want[0] : want[0];
+                             pins[p] = rule[63] ? !data : data;
                              if (had && rule[41:40] == 2'd2) pins[p] = !pins[p];
                              had = 1'b1;
                          end
@@ -260,7 +249,7 @@ module race_glue_props (
     input wire [13:0]      stream_out, race_in,
     input wire [7:0]       valid_out, valid_in,
     input wire [5:0]       slot_out, slot_in,
-    input wire [201:0]     unit_says, core_hears                    // the outputs that leave the three units, and the wires on which proto_core listens to them
+    input wire [215:0]     unit_says, core_hears                    // the outputs that leave the three units, and the wires on which proto_core listens to them
 );
     logic started = 1'b0;
     always_ff @(posedge clk) started <= 1'b1;
@@ -308,38 +297,45 @@ bind proto_core race_glue_props u_race_glue (
                      u_stream.trip, u_stream.clear, u_dict.install, u_dict.flip, 9'd0}),
     .stream_out({u_stream.level, u_stream.cut, u_stream.drained}), .race_in({u_race.level, u_race.cut, u_race.drained}), .valid_out(u_dict.valid), .valid_in(u_race.valid),
     .slot_out(u_race.slot), .slot_in(u_dict.slot),
-    .unit_says({u_stream.tx, u_race.ln_arm, u_race.on, u_race.drain, u_race.kill, u_race.q, u_dict.q, u_dict.rule, 3'd0}),
-    .core_hears({do_tx, ln_arm, race_on, drain, kill, race_q, rule_q, rule, 3'd0}));
+    .unit_says({u_stream.tx, u_race.ln_arm, u_race.on, u_race.drain, u_race.kill, u_race.q, u_dict.q, u_dict.rule, u_race.solo, u_stream.now}),
+    .core_hears({do_tx, ln_arm, race_on, drain, kill, race_q, rule_q, rule, solo, now}));
 
-// The bridge: who writes into it, who reads from it, and that it hears lane 0 of the race and nothing of lane 1.  What it does then: thread_bridge_props.sv.
+// The bridge between the threads, section 8: which instructions reach it, and that it hears of lane 0 what the race and the data objects are told.  What it does: thread_bridge_props.sv.
 module bridge_glue_props (
     input wire             clk, rst_n, race_on, solo,
     input wire [1:0]       run, go, halted,
     input wire [1:0][31:0] instr,
-    input wire [15:0]      operand,                                 // of thread 0
+    input wire [1:0][15:0] operand,
     input wire             b_clr, b_we, b_on, b_push, b_re,
     input wire [8:0]       b_wd,
-    input wire [8:0]       race_says, b_hears,                      // lane 0: off, good, bad, lead, win, trip, clear, bytes of the CRC
-    input wire [37:0]      unit_says, core_hears
+    input wire [8:0]       race_says, bridge_hears,                 // off, good, bad, crc_len, lead, win, trip, clear
+    input wire [20:0]      bridge_says, core_hears                  // q, level
 );
     logic started = 1'b0;
     always_ff @(posedge clk) started <= 1'b1;
     wire ok = rst_n;
-    wire [4:0] n0 = {instr[0][25], instr[0][19:16]}, n1 = {instr[1][25], instr[1][19:16]};
-    wire       sput0 = go[0] && !halted[0] && instr[0][31:27] == 5'b11001, sget1 = go[1] && !halted[1] && instr[1][31:27] == 5'b11000;
-    `ALWAYS(a_write, b_we == (sput0 && n0 == 5'd12 && !race_on) && (!b_we || b_wd == operand[8:0]))        // "Ignored during a race"
-    `ALWAYS(a_push, b_push == (sput0 && n0 == 5'd10) && (!b_push || b_wd[7:0] == operand[7:0]))
-    `ALWAYS(a_take, b_re == (sget1 && n1 == 5'd12))                 // only thread 1 takes a word, and only with `sget bridge`
-    `ALWAYS(a_wires, b_clr == (run != 2'b11) && b_on == (race_on && solo) && race_says == b_hears && unit_says == core_hears)
-    `REACH(c_cross, b_we && b_re)
+    logic [1:0] sput, sget;                                         // of register 12; both take one clock
+    always_comb
+        for (int t = 0; t < 2; t++) begin
+            sput[t] = go[t] && !halted[t] && instr[t][31:27] == 5'b11001 && {instr[t][25], instr[t][19:16]} == 5'd12;
+            sget[t] = go[t] && !halted[t] && instr[t][31:27] == 5'b11000 && {instr[t][25], instr[t][19:16]} == 5'd12;
+        end
+    wire received = go[0] && !halted[0] && instr[0][31:27] == 5'b11001 && {instr[0][25], instr[0][19:16]} == 5'd10;       // `do` of thread 0
+    `ALWAYS(a_stop, b_clr == !(run[0] && run[1]))                    // "Stopping either thread empties the bridge"
+    `ALWAYS(a_write, b_we == (sput[0] && !race_on) && (!b_we || b_wd == operand[0][8:0]))                                 // thread 1 writes nothing; "ignored during a race"
+    `ALWAYS(a_race, b_on == (race_on && solo) && b_push == received && (!b_push || b_wd[7:0] == operand[0][7:0]))
+    `ALWAYS(a_take, b_re == sget[1])                                 // thread 0 reads the level and takes nothing
+    `ALWAYS(a_wires, race_says == bridge_hears && bridge_says == core_hears)
+    `REACH(c_both, b_we && b_re)
+    `REACH(c_object, b_on && b_push && b_re)
 endmodule
 
 bind proto_core bridge_glue_props u_bridge_glue (
-    .clk, .rst_n, .race_on, .solo, .run, .go(run & ~drain), .halted, .instr({t_instr[1], t_instr[0]}), .operand(g_thr[0].u_thread.sig_d),
+    .clk, .rst_n, .race_on, .solo, .run, .go(run & ~drain), .halted, .instr({t_instr[1], t_instr[0]}), .operand({g_thr[1].u_thread.sig_d, g_thr[0].u_thread.sig_d}),
     .b_clr(u_bridge.clr), .b_we(u_bridge.we), .b_on(u_bridge.on), .b_push(u_bridge.push), .b_re(u_bridge.re), .b_wd(u_bridge.wd),
-    .race_says({u_race.off, u_race.good[0], u_race.bad[0], u_race.lead[0], u_race.win[0], u_race.trip[0], u_race.clear[0], u_race.crc_len[0]}),
-    .b_hears({u_bridge.off, u_bridge.good, u_bridge.bad, u_bridge.lead, u_bridge.win, u_bridge.trip, u_bridge.clear, u_bridge.crc_len}),
-    .unit_says({u_race.solo, u_stream.now, u_bridge.q, u_bridge.level}), .core_hears({solo, now, bridge_q, bridge_n}));
+    .race_says({u_race.off, u_race.good[0], u_race.bad[0], u_race.crc_len[0], u_race.lead[0], u_race.win[0], u_race.trip[0], u_race.clear[0]}),
+    .bridge_hears({u_bridge.off, u_bridge.good, u_bridge.bad, u_bridge.crc_len, u_bridge.lead, u_bridge.win, u_bridge.trip, u_bridge.clear}),
+    .bridge_says({u_bridge.q, u_bridge.level}), .core_hears({bridge_q, bridge_n}));
 
 // The learner and the CRC hunter exist once and belong to both threads.  From docs/ISA.md, section 6: what a program reads and writes with sget and sput, and what the
 // two units see.  What they make of it is another matter: learner_props.sv, and for the hunter only the lockstep tests.
@@ -362,7 +358,7 @@ module unit_glue_props (
     input wire             hunt_on, hunt_t,                         // where the RTL keeps the two
     input wire             ln_arm,                                  // the race asks the learner, and then it wins against both threads
     input wire [1:0][15:0] race_q, rule_q,                          // race_glue_props
-    input wire [15:0]      bridge_q, now,                           // bridge_glue_props
+    input wire [15:0]      bridge_q, now,                           // bridge_glue_props; the clock of the data objects
     input wire [4:0]       bridge_n,
     input wire [12:0]      resets                                   // of every unit that has one
 );
@@ -414,7 +410,7 @@ module unit_glue_props (
                 5'd7:    want = {4'd0, h_frames, 2'd0, left == 5'd1, left != '0, best};
                 5'd8:    want = h_alive;
                 5'd9:    want = race_q[t];
-                5'd12:   want = t == 1 ? bridge_q : 16'(bridge_n);  // thread 1 the next word, thread 0 how many there are
+                5'd12:   want = t == 0 ? {11'd0, bridge_n} : bridge_q;            // thread 0 reads how many words are in it
                 5'd13:   want = now;
                 default: want = instr[t][25] ? rule_q[t] : 16'd0;
             endcase
@@ -426,7 +422,7 @@ module unit_glue_props (
 endmodule
 
 bind proto_core unit_glue_props u_unit_glue (
-    .clk, .rst_n, .run(run & ~drain), .halted, .ln_arm, .race_q, .rule_q, .bridge_q, .now, .bridge_n, .instr({t_instr[1], t_instr[0]}), .operand({g_thr[1].u_thread.sig_d, g_thr[0].u_thread.sig_d}),
+    .clk, .rst_n, .run(run & ~drain), .halted, .ln_arm, .race_q, .rule_q, .bridge_q, .bridge_n, .now, .instr({t_instr[1], t_instr[0]}), .operand({g_thr[1].u_thread.sig_d, g_thr[0].u_thread.sig_d}),
     .got({g_thr[1].u_thread.sig_q, g_thr[0].u_thread.sig_q}), .in_lvl, .in_edge,
     .l_lvl(u_learner.lvl), .l_edg(u_learner.edg), .l_mask(u_learner.arm_mask), .l_arm(u_learner.arm), .l_stop(u_learner.stop),
     .l_result(u_learner.result), .l_pairs(u_learner.pairs), .l_unit_d(u_learner.unit_d), .l_roles(u_learner.roles), .l_unit_n(u_learner.unit_n),
@@ -458,7 +454,7 @@ bind proto_core core_props #(.AW(AW), .FAW(FAW)) u_core_props (
     .tx_rd({g_thr[1].u_tx.rd_en, g_thr[0].u_tx.rd_en}), .rx_wr({g_thr[1].u_rx.wr_en, g_thr[0].u_rx.wr_en}),
     .thr_tx_empty({g_thr[1].u_thread.tx_empty, g_thr[0].u_thread.tx_empty}), .thr_rx_full({g_thr[1].u_thread.rx_full, g_thr[0].u_thread.rx_full}),
     .mem_we({g_thr[1].u_imem.we, g_thr[0].u_imem.we}),
-    .mem_wdata({g_thr[1].u_imem.wdata, g_thr[0].u_imem.wdata}),
+    .mem_wdata({g_thr[1].u_imem.wdata, g_thr[0].u_imem.wdata}), .mem_rdata({g_thr[1].u_imem.rdata, g_thr[0].u_imem.rdata}),
     .thr_halted({g_thr[1].u_thread.halted, g_thr[0].u_thread.halted}), .thr_illegal({g_thr[1].u_thread.illegal, g_thr[0].u_thread.illegal}),
     .thr_rxovf({g_thr[1].u_thread.rxovf, g_thr[0].u_thread.rxovf}), .thr_overrun({g_thr[1].u_thread.overrun, g_thr[0].u_thread.overrun}),
     .thr_pc({g_thr[1].u_thread.pc, g_thr[0].u_thread.pc}), .thr_lvl({g_thr[1].u_thread.in_lvl, g_thr[0].u_thread.in_lvl}),

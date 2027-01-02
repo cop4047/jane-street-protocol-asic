@@ -18,9 +18,10 @@ change: sput race, x
 setup:  mov uo, 0x0705                  ; data and frame signal high, clock low.  Behind the change of the slot, or the old line would see it, too
         sget cfg, t_cfg
         sget x, r_n
+        beq x, 0, order                 ; no ticks: nothing can leave before the host names another slot
         sput pll_n, x
         sget x, rule_d
-        beq x, 0, order                 ; the slot is empty: nothing can leave before the host names another one
+        beq x, 0, order                 ; the same, the slot is empty
         sput pll_d, x
         sget polyl, r_poly
         tstart                          ; or what is left of a slow period would be many ticks of a fast one
@@ -32,8 +33,8 @@ rest:   wait tick | djnz rest
 idle:   btxe look
 order:  pull x.h
         or x, x, RACE_SLOT
-        sget y, rule_d
-        beq y, 0, change                ; from an empty slot: there may be no ticks
+        sget y, pll_d
+        beq y, 0, change                ; no slot so far had a rate, so there are no ticks.  Once one had, they go on: neither n nor d is ever set to 0
         wait tick | jmp change          ; the stop bit of a UART ends first
 look:   sget y, bridge                  ; once its first word is here all of an object is
         bbc y, 15, idle

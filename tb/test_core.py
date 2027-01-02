@@ -160,13 +160,32 @@ async def test_directed_all_wide_registers(dut):
 
 
 @cocotb.test()
-async def test_directed_sram_delay(dut):
-    """A_DLY of the SRAM macros has to be 1 (datasheet).  IHP's model only says so and calls $stop, which a simulation without a terminal survives."""
+async def test_directed_a_start_while_the_host_writes_to_the_other_thread(dut):
+    """Each thread has a store of its own, so a word for one of them, in the very clock in which the other one starts, does not change where that one begins."""
     ls = Lockstep(dut)
     await ls.start()
-    for g in dut.g_thr:
-        for macro in (g.u_imem.u_lo, g.u_imem.u_hi):
-            assert int(macro.A_DLY.value) == 1
+    words = [asm.assemble("\n".join(f"mov x, {100 * t + i}" for i in range(8)) + "\nhalt").words[0] for t in range(2)]
+    for t in range(2):
+        await ls.load(t, words[t])
+    for a in range(1, 8):
+        for t in range(2):
+            ls.emu.trace = []
+            await ls.clock(run=1 << t, thr=1 - t, prog=(a, words[1 - t][a]))
+            for _ in range(12):
+                await ls.clock()
+            assert [(th, pc) for _, th, pc, _ in ls.emu.trace][:2] == [(t, 0), (t, 1)] and ls.emu.th[t].x == 100 * t + 7
+            await ls.clock(run=0)
+            await ls.clock()
+
+
+@cocotb.test()
+async def test_directed_the_delay_input_of_the_srams(dut):
+    """The datasheet wants A_DLY at 1.  IHP's model works the same with 0: it only prints a message and calls $stop, and Icarus goes on without a terminal."""
+    ls = Lockstep(dut)
+    await ls.start()
+    for t in range(2):
+        store = dut.g_thr[t].u_imem
+        assert str(store.u_lo.A_DLY.value) == str(store.u_hi.A_DLY.value) == "1", f"thread {t}"
 
 
 @cocotb.test()

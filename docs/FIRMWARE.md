@@ -10,7 +10,7 @@ of each file says which bytes the host exchanges with it.
 | `learn.s` | 0 | 19 | `ui0`–`ui3`, listens only | tells the host what is on the pins: clock, data and frame, pairs, symbol length, line code (docs/ISA.md, section 6) |
 | `rules.s` | 0 | 22 | none | fills the rule dictionary with what the host sends (docs/ISA.md, section 7), and sets the speed of `uo6` |
 | `race.s` | 0 and 1 | 63, the same for both | `ui0`–`ui3` listens only, data objects on `uo6` | finds out which of eight rules a UART, a clocked link or Manchester bursts follow, and follows them when they change |
-| `bridge.s` | 1, with `race.s -D BRIDGE=1` in thread 0 | 63 | in `ui0`–`ui3`, out `uo0`–`uo3`, data objects on `uo6` | translates: sends what `race.s` receives by the rules of any other slot, which the host can change while it runs |
+| `bridge.s` | 1, with `race.s -D BRIDGE=1` in thread 0 | 64 | in `ui0`–`ui3`, out `uo0`–`uo3`, data objects on `uo6` | translates: sends what `race.s` receives by the rules of any other slot, which the host can change while it runs |
 | `inline_stamp_relay.s` | 0 and 1 | 32 + 39 | in `ui0`–`ui2`, out `uo0`–`uo2` | sits in a clocked link: each frame goes on with the time of its arrival and a new CRC, before all of it has arrived |
 | `spi_controller.s` | 0 | 23 | SCK `uo0`, MOSI `uo1`, CS# `uo2`, MISO `ui0` | modes 0–3, frames of 1–255 bytes |
 | `spi_target.s` | 1 | 25 (CPHA 0), 21 (CPHA 1) | SCK `ui1`, MOSI `ui2`, CS# `ui3`, MISO `uio4` | modes 0–3, MISO released while CS# is high |
@@ -43,7 +43,7 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | | an unknown clocked link is taken at the rising edge of its clock | At the wrong edge the words are just as whole, so nothing here can tell. Say so in a rule if it is known |
 | | frames of up to 14 bytes arrive whole, or 13 and 12 besides a CRC-8 or CRC-16. Of longer ones a part arrives, and flag 3 is set; from some 25 bytes on they cost the lead | Size of the buffers; the watchdog |
 | | a CRC is checked for Manchester only | A rule for something else should not have one: it counts as proof in the race |
-| | the payload has to leave some room on `uo6`: 9 bytes are added to each frame | Else bytes are lost, and flag 3 says so |
+| | the bytes need room on `uo6`, where 9 bytes are added to each frame: the table below | Else bytes are lost, and flag 3 says so |
 | | UART rules should be in one lane, all even or all odd slots, and rules with a clock or a CRC in the other one | A stop bit is weak evidence: the rules of another rate can look right for long. Two rules of one lane never run against each other |
 | | with other rules it needs up to 256 edges per slot that it has to try | On the random boards half of the UARTs lost 6 words or fewer after a change, 1 of 20 more than 60 (at most 91), the other kinds at most 19 frames. For two known UARTs in different lanes it was 0 or 1 byte |
 | | after a change, some words of the new signal can still come out under the old rules, up to 11 from a UART on the random boards | Until a bad one finds less than 8 points. A CRC does not let them through; clocked rules only look for whole words |
@@ -54,10 +54,12 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | Bridge, `bridge.s` | it receives by the even slots only, within the limits of `race.s` | Thread 1 sends, so there is one receiver; it needs longer to find the right rules than two do |
 | | what comes before the rules of the device lead waits, as far as it fits into the 16 words. In the tests nothing of a UART was lost that begins after the chip, and up to 5 frames of 1 to 6 bytes of the others | Nothing crosses that could be wrong |
 | | objects of up to 16 bytes with their CRC, words of up to 8 bits | Size of the bridge |
-| | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole |
+| | the line that goes out has to be fast enough. A UART makes an object of every byte, and a frame around each byte takes time | An object without room is lost as a whole. How far it may fall behind: docs/ISA.md, section 8 |
 | | out: UART up to clk / 5 = 12 Mbaud, clocked up to clk / 16 = 3.75 MHz, Manchester up to clk / 18 = 3.3 Mbit/s | The instructions between two words. **A clocked link or Manchester can come in faster than it can go out.** One clock per symbol less, and some symbols are a clock too long |
+| | nothing leaves by a slot whose *n* or *d* is 0 | It has no ticks. The host can name another slot at any time |
 | | a change of the slot counts from the next frame on; behind a UART from the next word on | A UART has no frames, so the rest of an object leaves by the new slot |
 | | in the first two clocks the lines are not at rest yet, and each change to Manchester puts the line high for some 8 symbols, without a frame | The program sets the levels of its first slot; the high level is what ends a frame |
+| | if the host stops thread 1 inside a word, its lines stay as they were. At the next start the frame that was cut ends two clocks behind `RACE_SLOT`, and its clock can move in the same moment | A stop clears the thread, not its pins. The other side has to drop that frame |
 | | behind Manchester, a change to a UART or a clocked link puts the data line for one clock (17 ns) to the level of a 0 before it goes to rest | The change moves the pins at once, the program sets their levels in the next clock |
 | | Manchester goes out with a CRC, UART and clocked links without, whatever their rules say | As `race.s` receives them |
 | Relay | clock in up to 4 MHz (found: 5 MHz), the clock out has to be faster; between two frames time for two more bytes | 8 instructions between two bytes. With less time frames are lost as a whole, or leave with a wrong CRC |
@@ -82,6 +84,44 @@ Found by varying one time in steps in simulation with a 60 MHz clock, and stated
 | Ethernet transmitter | the host has 0.8 µs per byte and the 8 bytes of the FIFO | Else the frame is broken and flag LATE is set |
 | USB receiver | bit rate up to 3 % off; edges 6 clocks (100 ns) off with 1.5 %; EOP from 30 clocks (0.5 µs); 4 of the 8 bits of SYNC may be missing | It samples in the middle, counted from the last edge |
 | | ready 16 bits of idle line after its start, or after the next EOP | Before that it cannot know whether a row of ones is data |
+
+**How fast `uo6` has to be.** From one byte of the signal to the next there have to be this many bit times of `uo6`. Then only the first frame of a lead can say that bytes were lost (flag 3), for what came before it, and behind it nothing is:
+
+| Bytes of an object, with its CRC | up to 8 | 9 | 10 | 11 | 12 | 13 |
+|---|---:|---:|---:|---:|---:|---:|
+| Bits of `uo6` from one byte to the next | 26 | 29 | 34 | 41 | 57 | 103 |
+
+A UART makes an object of every byte, and each takes at least 10 of its bits. So `uo6` needs 2.6 times its rate, and a little more: the distance is the one between two `sput do` of the receiver, which follow the edges of the signal and move with them by a clock or two. With 3 Mbaud on `uo6` that is enough for a UART of 1.1 Mbaud without pauses. It is proven for any signal that keeps the distance (`enough_8` to `enough_13`, docs/ARCHITECTURE_WHITEPAPER.md, section 4.3), and signals that are 1 to 3 bits closer do lose a byte.
+Objects of 14 bytes have no such number: they fit, but one that waits beside them can be too much. A signal that has pauses between its objects can do with less.
+
+**If the signal is faster only for a while,** bytes are lost, and the frames say so. From the first byte on behind which the distances of the table hold again, for objects no larger than in its column, only the next three frames of the lead can have flag 3, and behind the third nothing is lost any more, although the ring was full and need not run empty (proven: `settle_8` to `settle_13`).
+The first of them can have been fixed with a full ring, the second one tells of what came while the first was sent, and the third one of the rest of an object that was broken then. `test_three_frames_behind_a_burst` has signals that need all three, on the RTL.
+
+**What the search costs behind a bridge.** Until the rules of thread 0 lead, every good object waits in the 16 words of the bridge. So the first objects of a device arrive whole only if all of those that win fit, without their CRC, and the CRC of the last one:
+
+| Rules of the device | Objects that win | Bytes of an object, with its CRC | The same, if more objects follow without a pause |
+|---|---:|---:|---:|
+| CRC-16 | 2 | 9 | 9 |
+| CRC-8 | 2 | 8 | 8 |
+| clocked, without a CRC | 2 | 8 | 7 |
+| a UART without a CRC | 8 | 2 | 1 |
+
+Of larger ones those that do not fit any more are lost as a whole, and the word behind them says so. For the last column thread 1 has to take one word between any two bytes, from the win on, and what has waited has to leave one word free. It is proven for an empty bridge and for reports that are all good (`early`, docs/ARCHITECTURE_WHITEPAPER.md, section 4.4), and one byte more is too much. It counts from the first object that `race.s`
+receives by the right slot: what went by while it tried other slots is lost in any case. `bridge.s` sends frames of its own around the bytes and does not always take a word for each one; the third column holds for it, the last one does not have to.
+
+**Which CRC a rule should have,** if the protocol leaves a choice: one that begins with ones and is sent inverted (`+ones+inv`). A receiver that begins too early or ends too late sees bits too many, and on a line that rests or hangs they are all equal. So many of them, in front of a frame or behind it, nobody notices, nor as many that are missing; any smaller number is always noticed:
+
+| CRC | zeros | ones |
+|---|---:|---:|
+| CRC-5 | 31 | 31 |
+| CRC-8 | 127 | 254 |
+| CRC-15 | 127 | 254 |
+| CRC-16 | 32,767 | 65,534 |
+
+**Without `+ones` a single zero too many in front is not noticed, nor is any number of them, and without `+inv` the same is true behind the frame.** A byte `00` can then be added or lost there, and the CRC fits. That is a property of every such CRC and not of this chip (proven for the numbers that a receiver gets from the dictionary: `dict`). `python3 scripts/demo_cli.py rules` tries it for its rules.
+
+**If nobody knows which CRC it is,** several rules with the same polynomial can race. They differ in the inversion of the data (`datainv`), in `+ones` or in `+inv`. Whether a frame can be good by two of them does not depend on its data, only on its length. For frames of whole bytes, up to 16 with the CRC, rules that differ in one of the three or in two never take the same frame for good.
+Rules that differ in all three do for one length, and there always: 9 bytes with a CRC-5, 2 with a CRC-8, 4 with a CRC-16, with their CRC; with a CRC-15 there is none. If all frames of a device have that length, no number of them tells the two rules apart, and lane 0 wins a race between them. So look at a device whose frames differ in length (proven: `apart`; the demo tries this for its rules, too).
 
 Both threads of `usb_ls.s` only build and check packets. Which packet follows which, addresses, retries and the 1 ms frames are the business of the host, and so is the turnaround time: a USB device has to answer
 within a few bit times, for which the packet has to be in the FIFO in time, or the program has to be extended. Ethernet and USB also need their analogue parts outside the chip: a line driver,

@@ -440,6 +440,7 @@ class Race:
 
     leads = property(lambda s: [bool(s.locked and s.leader == t) for t in range(2)])
     now = property(lambda s: s.cycles // 60 & M16)
+    now_long = property(lambda s: s.cycles // 60)          # without the overflow, for the tests
     tx = property(lambda s: s.sh & 1)
 
     def read(self, t):

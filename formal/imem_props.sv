@@ -28,7 +28,7 @@ module imem_props #(
     `IF_THEN(a_mem, live, held == word)
     `IF_NEXT(a_read, live && !we && addr == a, rdata == $past(word))
     `IF_NEXT(a_keep, started && we, rdata == $past(rdata))          // a write leaves the output as it is
-    `ALWAYS(a_dly, dly == 2'b11)                                    // the datasheet allows nothing else, and no function of the model depends on it
+    `ALWAYS(a_dly, dly == 2'b11)                                  // the datasheet asks for it, and the model does not use it
     `REACH(c_other, $past(live && we && addr != a) && live && !we && addr == a)
     `REACH(c_again, live && we && addr == a && wdata != word)
 endmodule

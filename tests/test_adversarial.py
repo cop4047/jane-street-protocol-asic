@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import random
 import sys
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
 import pytest
@@ -319,9 +320,433 @@ BROKEN = {
 }
 
 
+def test_a_microsecond_back_behind_a_storm_is_noticed(monkeypatch):
+    """The other limits for the times have a slack of three microseconds.  This one has none."""
+    step = emu_model.Race.step
+
+    def older(self, *a, **kw):
+        was, before = self.head["idx"], self.head["stamp"]
+        result = step(self, *a, **kw)
+        if was == 3 and self.head["idx"] == 4 and self.head["flags"] & 2:
+            self.head["stamp"] = before - 1 & 0xFFFF
+        return result
+    monkeypatch.setattr(emu_model.Race, "step", older)
+    assert "is older than the frame in front of it" in raced(0)
+
+
 @pytest.mark.parametrize("name", BROKEN)
 def test_a_broken_race_is_noticed(name):
     assert any(parallel(race_fails, [(name, seed) for seed in range(16)])), name
+
+
+# ------------------------------------------------------------------ the bridge: with these mistakes something has to leave that nobody has sent, or too little
+def crossing(**changes):
+    """The bridge of the model, told something else about what lane 0 has done."""
+    def broken(s, m):
+        step = emu_model.Bridge.step
+        m.setattr(emu_model.Bridge, "step", lambda self, take, write=None, race=None: step(self, take, write, race and {**race, **{k: f(race) for k, f in changes.items()}}))
+    return broken
+
+
+BROKEN_BRIDGE = {
+    "the CRC crosses as data": crossing(crc=lambda r: 0),
+    "a bad object crosses": crossing(good=lambda r: r["good"] or r["bad"], bad=lambda r: 0),
+    "a bad object stays in front of the next one": crossing(bad=lambda r: 0),
+    "nothing from before the win crosses": crossing(over=lambda r: r["over"] or r["win"]),
+    "what the storm has brought crosses": crossing(lead=lambda r: 1),
+    "an object is one byte short": crossing(crc=lambda r: r["crc"] + 1),
+}
+
+
+BRIDGE_SEEDS = range(4)
+
+
+def bridge_fails(job):
+    """The first reason why it fails, with any of the seeds."""
+    name, seeds = job
+    for seed in seeds:
+        with pytest.MonkeyPatch.context() as m:
+            s = adv.draw("hostile_bridge", seed)
+            if name:
+                BROKEN_BRIDGE[name](s, m)
+            if reason := why(s):
+                return reason
+    return ""
+
+
+def test_a_broken_bridge_is_noticed():
+    """And the same seeds pass with the bridge as it is."""
+    good, broken = [("", [seed]) for seed in BRIDGE_SEEDS], [(name, BRIDGE_SEEDS) for name in BROKEN_BRIDGE]
+    results = parallel(bridge_fails, good + broken)
+    assert not any(results[:len(good)]), "it has to pass as it is, or a failure means nothing"
+    assert not [name for (name, _), reason in zip(broken, results[len(good):]) if not reason.startswith("AssertionError")], "not noticed"
+
+
+# ------------------------------------------------------------------ rules that nobody has checked: with these mistakes a wrong rule does harm, or outlives its race
+def after_step(change):
+    """The race of the model, which does something more at the end of a clock."""
+    def broken(m):
+        step = emu_model.Race.step
+
+        def more(self, *a, **kw):
+            result = step(self, *a, **kw)
+            change(self)
+            return result
+        m.setattr(emu_model.Race, "step", more)
+    return broken
+
+
+def forgets(race):
+    tried = [n.slot for n in race.lane]
+    for old, new in zip(getattr(race, "tried_before", tried), tried):
+        if race.on and old != new:
+            race.rules.slots[old][0] = 0
+    race.tried_before = tried
+
+
+def renames(race):
+    if race.on and race.leads[1]:
+        race.rules.slots[race.lane[1].slot][1] ^= 0x100
+
+
+def lives_on(race):
+    """The lead of a race that was stopped is there when the next one begins."""
+    if race.on:
+        race.kept = (race.locked, race.leader)
+        if race.cycles - getattr(race, "ended", -9) == 1 and race.before[0]:
+            race.locked, race.leader = race.before
+    else:
+        race.before, race.ended = getattr(race, "kept", (False, 0)), race.cycles
+
+
+BROKEN_RULES = {
+    "a slot whose rules have failed is emptied": after_step(forgets),
+    "a slot that leads gets another DO_ID": after_step(renames),
+    "the lead outlives its race": after_step(lives_on),
+    "an empty slot is tried": lambda m: m.setattr(emu_model.Rules, "valid", lambda self, slot: True),
+}
+RULE_SEEDS = (1, 5, 8, 22)                       # in the first three a wrong rule leads, in the last two an empty slot would
+
+
+def rules_fail(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_RULES[name](m)
+        s = adv.draw("hostile_rules", seed)
+        return why(s), len(s.junk_frames or ())
+
+
+def test_wrong_rules_do_lead_and_do_no_harm():
+    """The controls.  And without a lead of a wrong rule in some of the runs the attack would be none."""
+    jobs = [(name, seed) for name in ("", *BROKEN_RULES) for seed in RULE_SEEDS]
+    results = dict(zip(jobs, parallel(rules_fail, jobs)))
+    assert not [r for (name, _), (r, _) in results.items() if not name and r], "it has to pass as it is, or a failure means nothing"
+    assert sum(frames > 0 for (name, _), (_, frames) in results.items() if not name) >= 3, "no wrong rule has ever led"
+    missed = [name for name in BROKEN_RULES if not any(results[name, s][0].startswith("AssertionError") for s in RULE_SEEDS)]
+    assert not missed, "not noticed"
+
+
+# ------------------------------------------------------------------ rules for the sending side that nobody has checked
+def sender(old, new):
+    with open(os.path.join(adv.asm_dir, "bridge.s"), encoding="utf-8") as f:
+        text = f.read()
+    assert text.count(old) == 1, old
+    return lambda s, m: s.words.__setitem__(1, adv.asm.assemble(text.replace(old, new), defines={"TO": s.to[0][0]}).words[1])
+
+
+def both_lanes(race):
+    """The order of the host goes to the receiver as well."""
+    slot = race.lane[1].slot
+    if race.on and race.solo and slot != getattr(race, "sends_by", slot):
+        race.lane[0].slot = slot
+    race.sends_by = slot
+
+
+BROKEN_TARGET = {
+    "a slot without ticks is used": sender("beq x, 0, order                 ; no ticks", "nop ; no ticks"),
+    "what was left by the slot before is not looked at": sender("sget y, pll_d", "sget y, rule_d"),
+    "the receiver gets the slot of the sender": lambda s, m: after_step(both_lanes)(m),
+}
+TARGET_SEEDS = range(12)
+
+
+def target_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        s = adv.draw("hostile_target", seed)
+        if name:
+            BROKEN_TARGET[name](s, m)
+        return why(s), getattr(s, "judged", 0)
+
+
+def test_the_sending_side_takes_every_order():
+    """The controls.  The first two are how examples/bridge.s was: a slot with a d and without an n stopped thread 1 for good.  And in most runs there have to be objects behind the last order."""
+    jobs = [(name, seed) for name in ("", *BROKEN_TARGET) for seed in TARGET_SEEDS]
+    results = dict(zip(jobs, parallel(target_fails, jobs)))
+    assert not [r for (name, _), (r, _) in results.items() if not name and r], "it has to pass as it is, or a failure means nothing"
+    assert sum(judged >= 5 for (name, _), (_, judged) in results.items() if not name) >= len(TARGET_SEEDS) * 3 / 4, "nothing was sent behind the last order"
+    missed = [name for name in BROKEN_TARGET if not any(results[name, s][0].startswith("AssertionError") for s in TARGET_SEEDS)]
+    assert not missed, "not noticed"
+
+
+# ------------------------------------------------------------------ a host that stops: with these mistakes something outlives it
+def outlives(keep):
+    """What a race has left when a thread is stopped is there again when the next one begins."""
+    def broken(m):
+        step = emu_model.Race.step
+
+        def more(self, run, *a, **kw):
+            was = keep(self) if self.on else getattr(self, "kept", None)
+            result = step(self, run, *a, **kw)
+            if self.on and not getattr(self, "was_on", 0) and was:
+                was(self)
+            self.kept, self.was_on = was, self.on
+            return result
+        m.setattr(emu_model.Race, "step", more)
+    return broken
+
+
+def words_of_the_bridge(race):
+    words = list(race.bridge.visible)
+    return words and (lambda new: new.bridge.visible.extend(words))
+
+
+def bytes_for_uo6(race):
+    lane = race.lane[0]
+    data = list(lane.valid)
+    return data and (lambda new: new.lane[0].valid.extend(data))
+
+
+def the_score(race):
+    score = race.lane[0].score
+    return score and (lambda new: setattr(new.lane[0], "score", score))
+
+
+def an_object_that_waits(race):
+    words = list(race.bridge.good)
+    return words and (lambda new: new.bridge.good.extend(words))
+
+
+def crosses_later(m):
+    """A word of the life before is there again when its rules have the lane and the bridge is empty, and its bits are not those that the device sends next."""
+    step = emu_model.Race.step
+
+    def more(self, run, *a, **kw):
+        b, slot, on = self.bridge, self.lane[0].slot, self.on
+        if on and b.good + b.visible:
+            self.old = slot, b.good + b.visible
+        result = step(self, run, *a, **kw)
+        if not self.on:
+            self.late = getattr(self, "old", None)
+        elif on and getattr(self, "late", None) and self.lane[0].slot == self.late[0] and self.leads[0] and not b.level:
+            b.visible.extend((byte ^ 0x55, 1, 0) for byte, *_ in self.late[1][-1:])
+            self.late = None
+        return result
+    m.setattr(emu_model.Race, "step", more)
+
+
+def the_slot(race):
+    slot = race.lane[0].slot
+    return slot and (lambda new: setattr(new.lane[0], "slot", slot))
+
+
+def clears(*left):
+    """A stop empties the bridge but for these.  Without `cut`: these links never fill the bridge, so no object is without room.  formal/thread_bridge_props.sv and test_bridge_corners have that one."""
+    def broken(m):
+        clear = emu_model.Bridge.clear
+
+        def some(self):
+            kept = {k: getattr(self, k) for k in left if hasattr(self, k)}
+            clear(self)
+            vars(self).update(kept)
+        m.setattr(emu_model.Bridge, "clear", some)
+    return broken
+
+
+BROKEN_STOP = {
+    "a stop does not empty the bridge": clears("visible", "good", "new", "rp", "cut", "hole"),
+    "the mark of a hole outlives a stop": clears("hole"),
+    "an object that waits for the win outlives a stop": outlives(an_object_that_waits),
+    "an object that nobody has sent crosses": crosses_later,
+    "the slot outlives a stop": outlives(the_slot),
+    "one thread that stops does not end the race": lambda m: m.setattr(emu_model.Race, "step", (lambda step: lambda self, run, *a, **kw: step(self, [any(run)] * 2, *a, **kw))(emu_model.Race.step)),
+    "the words of the life before cross": outlives(words_of_the_bridge),
+    "the bytes of the life before leave on uo6": outlives(bytes_for_uo6),
+    "the score outlives a stop": outlives(the_score),
+}
+STOP_SEEDS = range(12)
+
+
+def stop_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_STOP[name](m)
+        s = adv.draw("hostile_stop", seed)
+        return why(s), getattr(s, "judged", 0), s.met
+
+
+def test_nothing_outlives_a_stop():
+    """The controls.  Every moment has to be met, and in most runs there have to be objects that the last life owes."""
+    jobs = [("", seed) for seed in STOP_SEEDS] + [(name, seed) for name in BROKEN_STOP for seed in STOP_SEEDS[:6]]
+    results = dict(zip(jobs, parallel(stop_fails, jobs)))
+    sound = [r for (name, _), r in results.items() if not name]
+    assert not [reason for reason, *_ in sound if reason], "it has to pass as it is, or a failure means nothing"
+    assert sum(judged >= 5 for _, judged, _ in sound) >= len(STOP_SEEDS) * 3 / 4, "nothing was sent behind the last start"
+    assert all(any(met[k] for *_, met in sound) for k in adv.HostileStop.MOMENTS), [met for *_, met in sound]
+    missed = [name for name in BROKEN_STOP if not any(results[name, s][0].startswith("AssertionError") for s in STOP_SEEDS[:6])]
+    assert not missed, "not noticed"
+
+
+# ------------------------------------------------------------------ rules that are replaced while a program reads them
+def once(m):
+    """The easy way: the rule is written once, from word 0 on."""
+    bytes_of = adv.HostileLoad.bytes_of
+    m.setattr(adv.HostileLoad, "bytes_of", staticmethod(lambda slot, words: bytes_of(slot, words)[9:]))
+
+
+def no_zero(m):
+    """A dictionary that does not take a 0."""
+    class Words(list):
+        def __setitem__(self, i, v):
+            if v:
+                super().__setitem__(i, v)
+    init = emu_model.Rules.__init__
+
+    def more(self):
+        init(self)
+        self.slots = [Words(s) for s in self.slots]
+    m.setattr(emu_model.Rules, "__init__", more)
+
+
+BROKEN_LOAD = {
+    "a rule is written once": once,
+    "a slow reader believes four words": lambda m: m.setattr(adv.HostileLoad, "believes", staticmethod(lambda words: words[0] != 0)),
+    "a word of 0 is not written": no_zero,
+}
+
+
+def load_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_LOAD[name](m)
+        s = adv.draw("hostile_load", seed)
+        return why(s), s.seen
+
+
+# ------------------------------------------------------------------ a device that is too fast for uo6 for a while
+def report(change):
+    """change(lane, its bit 3 before, its `cut` before, the report) behind every report of a lane"""
+    def broken(m):
+        step = emu_model.Race._report
+
+        def more(self, n, c, *a):
+            lost, cut = n.lost, n.cut
+            step(self, n, c, *a)
+            change(n, lost, cut, c)
+        m.setattr(emu_model.Race, "_report", more)
+    return broken
+
+
+def refused(n, lost, cut, c):
+    if n.cut:
+        n.lost = lost
+
+
+def pushed_out(n, lost, cut, c):
+    if not n.cut:
+        n.lost = lost
+
+
+def never_whole(n, lost, cut, c):
+    if cut and c & emu_model.Race.GOOD:
+        n.cut = 1
+
+
+BROKEN_BURST = {
+    "a byte that finds no room is not told": report(refused),
+    "a byte that is pushed out is not told": report(pushed_out),
+    "a ring that has refused a byte refuses the next object": report(never_whole),
+    "behind the burst the bytes come twice as fast as the table allows": lambda m: m.setattr(adv, "ENOUGH", {most: apart // 2 for most, apart in adv.ENOUGH.items()}),
+}
+BURST_SEEDS = (3, 5, 14, 18)
+
+
+def burst_fails(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_BURST[name](m)
+        s = adv.draw("hostile_burst", seed)
+        return why(s), s.told
+
+
+def test_a_burst_is_told_and_then_over():
+    """The controls of `hostile_burst`.  And without bytes that are lost behind the burst, too, it would be none."""
+    jobs = [(name, seed) for name in ("", *BROKEN_BURST) for seed in BURST_SEEDS]
+    results = dict(zip(jobs, parallel(burst_fails, jobs)))
+    assert not [reason for (name, _), (reason, _) in results.items() if not name and reason], "it has to pass as it is, or a failure means nothing"
+    assert max(n for (name, _), (_, told) in results.items() if not name for n in told) >= 2, "no burst was hard enough"
+    missed = [name for name in BROKEN_BURST if not any(results[name, s][0].startswith("AssertionError") for s in BURST_SEEDS)]
+    assert not missed, "not noticed"
+
+
+def chatty(race):
+    """A leader that sends a frame for a bad report, too, although it has nothing to say."""
+    for t, n in enumerate(race.lane):
+        if race.leads[t] and n.errs:
+            n.want = 1
+
+
+def squeezed(race):
+    """Every frame says that it has more than one object."""
+    for n in race.lane:
+        n.merged = n.want
+
+
+def reopens(race):
+    """A leader says again that it has won, whenever it has a bad report."""
+    for t, n in enumerate(race.lane):
+        if race.leads[t] and n.errs:
+            n.first = 1
+
+
+def unannounced(race):
+    """A slot wins, and no frame says so."""
+    for n in race.lane:
+        n.first = 0
+
+
+def nothing_to_say(job):
+    change, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if change:
+            after_step(change)(m)
+        return why(adv.draw("hostile_race", seed))
+
+
+def test_every_frame_has_a_reason_and_a_place():
+    """The controls of `has_a_reason` and `out_of_turn` in tb/board.py: a frame without a payload is the last one of its lane or tells of a loss, and one with two objects has two bytes; and a host that opens something with bit 0 and closes
+    it with bit 1 never has two open."""
+    controls = {chatty: "a frame without a reason", squeezed: "a frame without a reason", reopens: "in the middle of another lead", unannounced: "in the middle of another lead"}
+    jobs = [(change, seed) for change in (None, *controls) for seed in range(6)]
+    results = dict(zip(jobs, parallel(nothing_to_say, jobs)))
+    assert not [r for (change, _), r in results.items() if change is None and r], "it has to pass as it is, or a failure means nothing"
+    for change, text in controls.items():
+        assert any(text in results[change, seed] for seed in range(6)), change.__name__
+
+
+def test_nobody_reads_half_a_rule():
+    """The controls of `hostile_load`.  It has to meet a stop in the middle, an empty slot, and a slow reader that has words of two rules and knows it."""
+    jobs = [(name, seed) for name in ("", *BROKEN_LOAD) for seed in range(8)]
+    results = dict(zip(jobs, parallel(load_fails, jobs)))
+    assert not [reason for (name, _), (reason, _) in results.items() if not name and reason], "it has to pass as it is, or a failure means nothing"
+    seen = sum((s for (name, _), (_, s) in results.items() if not name), Counter())
+    assert all(seen[k] >= 10 for k in ("stops", "empty", "torn and refused", "another rule")), seen
+    missed = [name for name in BROKEN_LOAD if not any(results[name, s][0].startswith("AssertionError") for s in range(8))]
+    assert not missed, "not noticed"
 
 
 def test_what_the_learner_makes_of_a_known_link():
@@ -368,6 +793,43 @@ def test_a_parser_that_skips_a_damaged_frame_is_noticed(monkeypatch):
     monkeypatch.setattr(do_parser.Parser, "_skip", skip)
     with pytest.raises(AssertionError, match="has cost a whole one"):
         test_the_parser_loses_no_whole_frame()
+
+
+LEN_BITS = range(5 * 8, 6 * 8)                 # of the bits behind AA 55
+
+
+def flipped(raw, bits):
+    """The frame with these bits wrong, counted from the first one of DO_ID, highest first: the order of the CRC."""
+    raw = bytearray(raw)
+    for i in bits:
+        raw[2 + i // 8] ^= 0x80 >> i % 8
+    return bytes(raw)
+
+
+def test_two_wrong_bits():
+    """Every pair, in frames with 0, 8, 9 and 16 bytes of payload, and what the parser makes of them.  The polynomial repeats after 127 bits, so two errors just so far apart cancel each other, and no others do.
+    Five of these pairs make a slot above 7 of it, which the parser refuses.
+    A frame with up to 8 bytes of payload is too short for that.  Wrong bits in LEN are left out: they move the place where the CRC is looked for, see `len bit` above."""
+    rng = random.Random(3)
+    for size in (0, 8, 9, 16):
+        raw = do_parser.DataObject(*(rng.getrandbits(n) for n in (8, 3, 8, 16)), bytes(rng.getrandbits(8) for _ in range(size))).to_bytes()
+        n = 8 * (len(raw) - 2)
+        places = [i for i in range(n) if i not in LEN_BITS]
+        assert do_parser.Parser().feed(raw), "the frame as it is"
+        through = {(a, b) for a in places for b in places if a < b and do_parser.Parser().feed(flipped(raw, (a, b)))}
+        assert through == {(a, a + 127) for a in places if a + 127 in places and a not in range(8, 13)}
+        assert len(through) == {0: 0, 8: 0, 9: 1, 16: 44}[size]
+
+
+def test_an_odd_number_of_wrong_bits_and_a_short_burst():
+    """1 or 3 wrong bits anywhere, and any damage within 8 bits in a row, never get through, also in the longest frame."""
+    rng, raw = random.Random(4), do_parser.DataObject(0x10, 3, 1, 0x1234, bytes(range(0xA0, 0xB0))).to_bytes()
+    n = 8 * (len(raw) - 2)
+    bursts = [[a + i for i in range(8) if pattern >> i & 1] for a in range(n - 7) for pattern in range(1, 256, 2)]
+    odd = [[i] for i in range(n)] + [rng.sample(range(n), 3) for _ in range(10_000)]
+    for bits in bursts + odd:
+        if not set(bits) & set(LEN_BITS):
+            assert not do_parser.Parser().feed(flipped(raw, bits)), bits
 
 
 def test_damage_is_what_it_says():

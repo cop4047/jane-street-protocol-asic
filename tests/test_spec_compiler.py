@@ -966,6 +966,150 @@ def test_fractional_uart_manchester_idle_high_and_pwm_single_shot_rx():
     assert c_pw48.validation.passed, c_pw48.validation.errors
 
 
+def test_differential_tx_synthesis_and_validator_polarity_check():
+    """Verify differential TX synthesis (outdiff + complementary partner pin) and cycle-accurate
+    validator verification across UART, pulse_width (multi-tick & compact), Manchester, NRZI, and USB."""
+    diff_specs = [
+        (
+            "uart_diff_8e1",
+            {
+                "protocol": "uart",
+                "timing": {"bit_rate_hz": 2_000_000},
+                "framing": {"bits_per_word": 8, "parity": "even", "differential": True},
+                "validation": {"payload_hex": "a53c815a"},
+            },
+        ),
+        (
+            "uart_diff_idle0",
+            {
+                "protocol": "uart",
+                "timing": {"bit_rate_hz": 2_000_000},
+                "framing": {"bits_per_word": 8, "idle_level": 0, "differential": True},
+                "validation": {"payload_hex": "deadbeef"},
+            },
+        ),
+        (
+            "pw_diff_ws2812b",
+            {
+                "protocol": "pulse_width",
+                "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "tolerance_ns": 150, "reset_us": 20},
+                "framing": {"bits_per_word": 8, "bit_order": "msb", "differential": True},
+                "validation": {"payload_hex": "ff0055a5"},
+            },
+        ),
+        (
+            "pw_diff_compact_idle1",
+            {
+                "protocol": "pulse_width",
+                "timing": {
+                    "t0h_ns": 400,
+                    "t0l_ns": 850,
+                    "t1h_ns": 800,
+                    "t1l_ns": 450,
+                    "tolerance_ns": 150,
+                    "reset_us": 20,
+                    "prefer_compact": True,
+                },
+                "framing": {"bits_per_word": 8, "bit_order": "msb", "idle_level": 1, "differential": True},
+                "validation": {"payload_hex": "55aa33"},
+            },
+        ),
+        (
+            "manch_diff",
+            {
+                "protocol": "manchester",
+                "timing": {"bit_rate_hz": 2_000_000},
+                "framing": {"differential": True, "crc": "crc8"},
+                "validation": {"payload_hex": "112233"},
+            },
+        ),
+        (
+            "nrzi_diff",
+            {
+                "protocol": "nrzi",
+                "timing": {"bit_rate_hz": 1_500_000},
+                "framing": {"differential": True, "crc": "crc8"},
+                "validation": {"payload_hex": "a53c"},
+            },
+        ),
+        (
+            "usb_diff",
+            {
+                "protocol": "usb",
+                "timing": {"bit_rate_hz": 1_500_000},
+                "framing": {"differential": True, "crc": "crc16+ones+inv"},
+                "validation": {"payload_hex": "ff55a5"},
+            },
+        ),
+    ]
+    for name, spec in diff_specs:
+        c = sc.compile_spec(spec, validate=True)
+        assert "outdiff" in c.assembly, name
+        assert c.dictionary.rules_map["3_redundancy_mode"] == "differential"
+        assert c.validation.passed, (name, c.validation.errors)
+        assert c.validation.timing_measurements["differential_verified"] is True
+
+    # Negative control: replacing outdiff with single-ended out must be caught by validator
+    c_u = sc.compile_spec(diff_specs[0][1], validate=False)
+    bad_asm = c_u.assembly.replace("outdiff", "out")
+    bad_prog = asm.assemble(bad_asm)
+    tampered = sc.CompiledProtocol(
+        spec=c_u.spec,
+        tx_pll=c_u.tx_pll,
+        rx_pll=c_u.rx_pll,
+        pulse_width_plan=c_u.pulse_width_plan,
+        dictionary=c_u.dictionary,
+        assembly=bad_asm,
+        program=bad_prog,
+        hex_image=asm.hex_image(bad_prog),
+        listing=asm.listing(bad_prog),
+    )
+    rep = sc.validate_compiled(tampered)
+    assert rep.passed is False
+    assert any("differential partner pin" in err for err in rep.errors)
+
+
+def test_pulse_width_joint_tx_rx_threshold_guard_and_non_ui03_race_compat():
+    """Verify pulse_width rejects compact candidates whose realized T0H would cross the spec's
+    nominal (T0H+T1H)/2 decision threshold (falling back to a valid multi-tick candidate instead),
+    and verify race_compatible is False for RX pins outside ui0..ui3."""
+    c_guard = sc.compile_spec(
+        {
+            "name": "pw_compact_threshold_guard",
+            "protocol": "pulse_width",
+            "clock_hz": 60_000_000,
+            "timing": {
+                "t0h_ns": 250,
+                "t1h_ns": 520,
+                "bit_period_ns": 1200,
+                "tolerance_ns": 280,
+                "prefer_compact": True,
+                "reset_us": 10,
+            },
+            "validation": {"payload_hex": "a53c815a"},
+        },
+        validate=True,
+    )
+    # Compact m=3 would emit T0H=400 ns > nominal midpoint 385 ns, so compiler skips it for multi-tick
+    assert c_guard.pulse_width_plan.compact is False
+    assert c_guard.pulse_width_plan.realized_ns["t0h_ns"] < 385.0 < c_guard.pulse_width_plan.realized_ns["t1h_ns"]
+    assert c_guard.validation.passed, c_guard.validation.errors
+
+    # RX pins outside ui0..ui3 (ui4 or uio*) cannot be observed by race.s
+    for non_ui03_spec in (
+        {"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"tx": "uo0", "rx": "ui4"}},
+        {"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"tx": "uio0", "rx": "uio1"}},
+        {
+            "protocol": "spi",
+            "timing": {"bit_rate_hz": 2_000_000},
+            "pins": {"mosi": "uio0", "sck": "uio1", "cs": "uio2", "rx": "uio3", "rx_sck": "uio4", "rx_cs": "uio5"},
+        },
+    ):
+        c = sc.compile_spec(non_ui03_spec, validate=True)
+        assert c.dictionary.race_compatible is False
+        assert c.validation.passed, c.validation.errors
+
+
 # ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
 def test_simple_yaml_fallback_parser():
     yaml_text = """
@@ -998,6 +1142,16 @@ validation: {}
         ({"protocol": "uart", "timing": {}}, "requires 'bit_rate_hz'"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"rx": "ui5"}}, "reserved for the host SPI"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"tx": "uo7"}}, "reserved for the host SPI"),
+        ({"protocol": "spi", "timing": {"bit_rate_hz": 2_000_000}, "framing": {"differential": True}}, "does not support differential"),
+        (
+            {
+                "protocol": "uart",
+                "timing": {"bit_rate_hz": 1_000_000},
+                "framing": {"differential": True},
+                "pins": {"tx": "uio0", "rx": "uio1"},
+            },
+            "collides with rx pin",
+        ),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"tx": "ui0"}}, "input-only"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "pins": {"rx": "uo0"}}, "output-only"),
         ({"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000}, "dictionary": {"slot": 9}}, "slot must be 0..7"),

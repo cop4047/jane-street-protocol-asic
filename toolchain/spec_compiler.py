@@ -512,6 +512,8 @@ def normalize_spec(raw):
         raise SpecError(f"protocol '{protocol}' requires line_code='{default_lc}', got '{line_code}'")
 
     differential = bool(framing_in.get("differential", False))
+    if differential and protocol == "clocked":
+        raise SpecError("clocked protocol does not support differential mode")
     if protocol == "manchester":
         default_sync = 0x2A if idle_level == 1 else 0xD5
     elif protocol in ("nrzi", "usb"):
@@ -688,6 +690,10 @@ def normalize_spec(raw):
             partner_bank = "uio" if tx_code >= 8 else "uo"
             partner_pin = f"{partner_bank}{partner_idx}"
             _check_pin(partner_pin, "out", allow_reserved)
+            if partner_pin == pins["rx"]:
+                raise SpecError(
+                    f"differential partner pin '{partner_pin}' collides with rx pin '{pins['rx']}'"
+                )
             pins["tx_n"] = partner_pin
 
     # Normalize dictionary section
@@ -1005,8 +1011,11 @@ def solve_pulse_width_timing(spec):
         )
 
     # Maximum M such that each tick quantum T_q = c_bit / M meets the cycle budget
+    rx_nom = solve_bresenham(c_sample, max_n=1, min_d=1, max_d=0xFFFF)
     max_m = min(64, max(3, int(c_bit // min_tq_multi)))
     candidates = []
+    rx_sep_failed = False
+    rx_gap_failed = False
     for m in range(3, max_m + 1):
         tq = c_bit / m
         if m == 3:
@@ -1068,16 +1077,44 @@ def solve_pulse_width_timing(spec):
         # Also verify worst-case Bresenham 1-tick edge jitter stays inside tolerance
         jitter_ns = pll.max_jitter_clocks * 1e9 / clk
         effective_err = max_err + jitter_ns
+        nominal_mid_ns = float(t0h_ns + t1h_ns) / 2.0
         if effective_err <= tol_ns + 1e-9:
-            # Score: prefer compact (M=3) if requested, otherwise minimum phase error then smallest M
+            # Verify single-shot n=1 RX midpoint sampling separates realized short/long pulses,
+            # keeps every realized 0/1 pulse strictly on its side of the spec midpoint threshold,
+            # and leaves enough clocks before the next rising edge for word capture.
+            max_short_clks = math.ceil(k1 * act_tq)
+            min_long_clks = math.floor((k1 + k2) * act_tq)
+            if (
+                max_short_clks >= min_long_clks
+                or not (max_short_clks * 1e9 / clk < nominal_mid_ns < min_long_clks * 1e9 / clk)
+            ):
+                rx_sep_failed = True
+                continue
+            real_c_bit = m * act_tq
+            d_lo = max_short_clks
+            d_hi = min(min_long_clks - 1, math.floor(real_c_bit) - rx_need)
+            if d_lo > d_hi:
+                rx_gap_failed = True
+                continue
+            if d_lo <= rx_nom.d <= d_hi:
+                rx_pll_cand = rx_nom
+                rx_nom_pen = 0
+            else:
+                c_real_mid = ((2 * k1 + k2) * act_tq) / 2
+                d_mid = min(d_hi, max(d_lo, round(c_real_mid)))
+                rx_pll_cand = solve_bresenham(Fraction(d_mid, 1), max_n=1, min_d=1, max_d=0xFFFF)
+                rx_nom_pen = 1
+
+            # Score: prefer compact (M=3) if requested, otherwise minimum phase error then nominal RX & smallest M
             score = (
                 (0 if (prefer_compact and m == 3) else 1),
                 round(effective_err, 6),
+                rx_nom_pen,
                 0 if pll.exact else 1,
                 m,
                 pll.n,
             )
-            candidates.append((score, pll, k1, k2, k3, m, effective_err, {
+            candidates.append((score, pll, rx_pll_cand, k1, k2, k3, m, effective_err, {
                 "t0h_ns": real_t0h,
                 "t0l_ns": real_t0l,
                 "t1h_ns": real_t1h,
@@ -1086,27 +1123,20 @@ def solve_pulse_width_timing(spec):
             }))
 
     if not candidates:
+        if rx_gap_failed:
+            raise SpecError(
+                f"pulse_width realized RX inter-word gap is too short for {bits}-bit capture "
+                f"(needs >= {rx_need} clocks)"
+            )
+        if rx_sep_failed:
+            raise SpecError(
+                "pulse_width RX midpoint sample cannot cleanly separate realized short and long pulses"
+            )
         raise SpecError(
             f"cannot synthesize pulse_width timing within tolerance {tol_ns:.1f} ns at {clk} Hz"
         )
     candidates.sort(key=lambda item: item[0])
-    _, tx_pll, k1, k2, k3, m, max_err, realized_ns = candidates[0]
-
-    # RX midpoint sample delay: tstart resets the DPLL every bit, so single-shot delay is exact integer d (n=1)
-    rx_pll = solve_bresenham(c_sample, max_n=1, min_d=1, max_d=0xFFFF)
-    max_short_clks = math.ceil(k1 * tx_pll.actual_clocks)
-    min_long_clks = math.floor((k1 + k2) * tx_pll.actual_clocks)
-    if not (max_short_clks <= rx_pll.d < min_long_clks):
-        raise SpecError(
-            f"pulse_width RX midpoint sample ({rx_pll.d} clocks) cannot cleanly separate "
-            f"short ({max_short_clks} clocks) and long ({min_long_clks} clocks) pulses"
-        )
-    real_c_bit = m * tx_pll.actual_clocks
-    if math.floor(real_c_bit) - rx_pll.d < rx_need:
-        raise SpecError(
-            f"pulse_width realized RX inter-word gap ({math.floor(real_c_bit) - rx_pll.d} clocks) "
-            f"is too short for {bits}-bit capture (needs >= {rx_need} clocks)"
-        )
+    _, tx_pll, rx_pll, k1, k2, k3, m, max_err, realized_ns = candidates[0]
 
     # Reset hold ticks (strictly >= reset_ns)
     c_reset = reset_ns * clk / Fraction(1_000_000_000)
@@ -1221,8 +1251,17 @@ def encode_dictionary(spec):
             "datainv": datainv,
         },
     }
-    # race.s natively decodes UART (5..8b, no parity), clocked (1..8b, active-low CS, no CRC), Manchester (8b, idle-low)
-    race_compatible = (
+    # race.s natively decodes ui0..ui3 for UART (5..8b, no parity), clocked (1..8b, active-low CS, no CRC), Manchester (8b, idle-low)
+    def _is_ui03(pin_str):
+        m = PIN_RE.fullmatch(pin_str)
+        return bool(m and m[1] == "ui" and int(m[2]) <= 3)
+
+    if spec.protocol == "clocked":
+        rx_on_ui03 = all(_is_ui03(spec.pins[k]) for k in ("rx", "rx_sck", "rx_cs"))
+    else:
+        rx_on_ui03 = _is_ui03(spec.pins["rx"])
+
+    race_compatible = rx_on_ui03 and (
         (
             spec.protocol == "uart"
             and mode != "clocked"
@@ -1337,10 +1376,14 @@ def _synth_pulse_width(spec, plan):
     bits = f["bits_per_word"]
     msb = f["msb"]
     idle = f["idle_level"]
+    diff = f["differential"]
     tx_pin = spec.pins["tx"]
     rx_pin = spec.pins["rx"]
     active_op = "hi" if idle == 0 else "lo"
     idle_op = "lo" if idle == 0 else "hi"
+    out_op = "outdiff" if diff else "out"
+    idle_drive = f"{idle_op} TX | {active_op} {spec.pins['tx_n']}" if diff else f"{idle_op} TX"
+    active_drive = f"{active_op} TX | {idle_op} {spec.pins['tx_n']}" if diff else f"{active_op} TX"
     start_edge = "rise" if idle == 0 else "fall"
     # When idle==1 (active-low pulse), `out` drives 0 for bit 0 and 1 for bit 1, so we invert
     # the logical bit whenever (idle == 1) XOR plan.invert_bits.
@@ -1366,7 +1409,7 @@ def _synth_pulse_width(spec, plan):
         "",
         "        ; ---- Thread 0: 1-wire pulse-width transmitter",
         "        .thread 0",
-        f"        {idle_op} TX",
+        f"        {idle_drive}",
         f"        mov cfg, DPLL{' | TXMSB' if msb else ''}",
         "        sput pll_n, TX_N",
         "idle:   sput pll_d, 0",
@@ -1378,9 +1421,9 @@ def _synth_pulse_width(spec, plan):
 
     if plan.compact:
         # Ultra-compact 3-slot bit loop (k1 = k2 = k3 = 1, T_q >= 6 clocks)
-        lines.append(f"bit:    wait tick | {active_op} TX")
-        lines.append("        wait tick | out TX")
-        lines.append(f"        wait tick | {idle_op} TX | djnz bit")
+        lines.append(f"bit:    wait tick | {active_drive}")
+        lines.append(f"        wait tick | {out_op} TX")
+        lines.append(f"        wait tick | {idle_drive} | djnz bit")
         lines.append("        btxe reset" if plan.reset_ticks > 0 else "        btxe idle")
         _emit_pull_word(lines, bits, msb, invert=tx_inv)
         lines.append("        mov x, BITS")
@@ -1391,17 +1434,17 @@ def _synth_pulse_width(spec, plan):
         lines.append(f"p3:     mov y, {plan.k3 - 1}")
         lines.append("p3l:    wait tick")
         lines.append("        djnz y, p3l")
-        lines.append(f"bit:    wait tick | {active_op} TX")
+        lines.append(f"bit:    wait tick | {active_drive}")
         if plan.k1 > 1:
             lines.append(f"        mov y, {plan.k1 - 1}")
             lines.append("p1:     wait tick")
             lines.append("        djnz y, p1")
-        lines.append("        wait tick | out TX")
+        lines.append(f"        wait tick | {out_op} TX")
         if plan.k2 > 1:
             lines.append(f"        mov y, {plan.k2 - 1}")
             lines.append("p2:     wait tick")
             lines.append("        djnz y, p2")
-        lines.append(f"        wait tick | {idle_op} TX | djnz p3")
+        lines.append(f"        wait tick | {idle_drive} | djnz p3")
         lines.append("        btxe reset" if plan.reset_ticks > 0 else "        btxe idle")
         if bits <= 8 and not tx_inv and (not msb or bits == 8):
             # Single-instruction pull fits cleanly before tick 1 of p3 (even at T_q = 3 clocks)
@@ -1460,9 +1503,13 @@ def _synth_uart(spec, pll):
     start_lvl = 1 - idle
     stop_bits = f["stop_bits"]
     parity = f["parity"]
+    diff = f["differential"]
     inv = (idle == 0)
     tx_pin = spec.pins["tx"]
     rx_pin = spec.pins["rx"]
+    out_op = "outdiff" if diff else "out"
+    idle_drive = f"drive TX, IDLE | drive {spec.pins['tx_n']}, START" if diff else "drive TX, IDLE"
+    start_drive = f"drive TX, START | drive {spec.pins['tx_n']}, IDLE" if diff else "drive TX, START"
 
     tx_cfg_flags = ["DPLL"]
     rx_cfg_flags = ["inpin(RX)", "DPLL"]
@@ -1496,7 +1543,7 @@ def _synth_uart(spec, pll):
         "",
         "        ; ---- Thread 0: UART transmitter",
         "        .thread 0",
-        "        drive TX, IDLE",
+        f"        {idle_drive}",
         f"        mov cfg, {' | '.join(tx_cfg_flags)}",
     ]
     if parity != "none":
@@ -1504,7 +1551,7 @@ def _synth_uart(spec, pll):
     lines += [
         "        sput pll_n, PLLN",
         "        jmp idle",
-        "stop:   wait tick | drive TX, IDLE",
+        f"stop:   wait tick | {idle_drive}",
     ]
     if stop_bits == 2:
         lines.append("        wait tick")
@@ -1519,11 +1566,11 @@ def _synth_uart(spec, pll):
     lines.append("        mov x, BITS")
     lines.append("        sput pll_d, PLLD")
     lines.append(f"        tstart{' | ' + crc_init_ctl if parity != 'none' else ''}")
-    lines.append("startb: wait tick | drive TX, START")
-    lines.append("bit:    wait tick | out TX | djnz bit")
+    lines.append(f"startb: wait tick | {start_drive}")
+    lines.append(f"bit:    wait tick | {out_op} TX | djnz bit")
     if parity != "none":
         lines.append("        or cfg, cfg, TXCRC")
-        lines.append("        wait tick | out TX")
+        lines.append(f"        wait tick | {out_op} TX")
         lines.append("        and cfg, cfg, 0xFEFF")
     lines.append("        jmp stop")
 
@@ -2415,6 +2462,11 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
     rx_bytes = []
     tx_edges = []
     last_tx_lvl = None
+    last_tx_n_lvl = None
+    tx_n_edges = 0
+    diff_violations = 0
+    diff_active_seen = False
+    check_diff = bool(f["differential"] and "tx_n" in spec.pins)
     done_at = None
     saw_bad = False
     reset_wait_clks = 0
@@ -2451,6 +2503,16 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
         if tx_lvl != last_tx_lvl:
             tx_edges.append((cyc, tx_lvl))
             last_tx_lvl = tx_lvl
+
+        if check_diff and cyc >= 1:
+            tx_n_lvl = _read_out_pin(emu, spec.pins["tx_n"])
+            if last_tx_n_lvl is not None and tx_n_lvl != last_tx_n_lvl:
+                tx_n_edges += 1
+            last_tx_n_lvl = tx_n_lvl
+            if tx_n_lvl == (tx_lvl ^ 1):
+                diff_active_seen = True
+            elif not (spec.protocol == "manchester" and tx_lvl == f["idle_level"] and tx_n_lvl == f["idle_level"]):
+                diff_violations += 1
 
         emu.step(ui_in=ui_in, uio_in=uio_in)
         if has_frame_flags and (emu.flags & 2):
@@ -2535,6 +2597,17 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
 
     # Protocol-specific waveform measurements
     timing_measurements = {"tx_edge_count": len(tx_edges)}
+    if check_diff:
+        diff_ok = (diff_violations == 0) and (diff_active_seen or len(tx_edges) <= 2) and (tx_n_edges > 0 or len(tx_edges) <= 2)
+        timing_measurements["differential_verified"] = diff_ok
+        if diff_violations > 0:
+            errors.append(
+                f"differential partner pin {spec.pins['tx_n']} violated complementary polarity on {diff_violations} cycle(s)"
+            )
+        elif not diff_ok:
+            errors.append(
+                f"differential partner pin {spec.pins['tx_n']} did not toggle complementarily with {spec.pins['tx']}"
+            )
     if spec.protocol == "pulse_width":
         pw_meas, pw_errs = _analyze_pulse_width_waveform(tx_edges, total_cycles, spec, payload_words)
         timing_measurements.update(pw_meas)

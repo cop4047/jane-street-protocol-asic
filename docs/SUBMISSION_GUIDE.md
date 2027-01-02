@@ -136,7 +136,7 @@ Under Linux or WSL2. Tools: README.md, "Try it"; for the proofs the OSS CAD Suit
 
 | Question | Command | What a pass means |
 |---|---|---|
-| Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone, and `tests/test_e2e_pipeline.py` on the RTL: what it does on `uo6`, read by the parser, the demo and the visualizer |
+| Do assembler, model, programs and demo work? | `python3 -m pytest tests` | on the model alone, and `tests/test_e2e_pipeline.py` on the RTL: what it does on `uo6` and what it tells its host, read by the parser, the demo and the visualizer |
 | Is the RTL the model? | `cd tb && make -j8` | lint, and every RTL test: all registers, in every clock |
 | Does it survive what no limit promises? | `cd tb && make -j8 adversarial` | fifteen kinds of attack, among them a hostile race, a hostile bridge, a host that stops and starts at bad moments, slots for the sending side that make no sense, rules that are replaced while a program reads them or by both threads at once, a device that is too fast for a while, and a dictionary full of rules that nobody has checked |
 | Is it proven? | `python3 formal/run.py` | k-induction, any number of clocks, any program; under the assumptions listed in the paper, section 4 |

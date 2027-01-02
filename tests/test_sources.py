@@ -297,6 +297,35 @@ def test_every_fault_and_every_reason_is_listed_once():
         assert len(titles) > 10 and len(titles) == len(set(titles)), (path, name, [t for t in titles if titles.count(t) > 1])
 
 
+def test_no_proof_is_only_searched_up_to_a_depth(monkeypatch, tmp_path):
+    """Each proof of formal/run.py that has to pass is an induction, for any number of clocks, and then its covers; bounded model checking is for the controls.  Judged by the jobs that SymbiYosys gets, not by what the script calls them."""
+    spec = importlib.util.spec_from_file_location("formal_run", os.path.join(ROOT, "formal", "run.py"))
+    formal_run = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(formal_run)
+    jobs, answer = [], []
+
+    def sby(command, **kw):
+        with open(command[2], encoding="utf-8") as f:
+            jobs.append(f.read())
+        return type("Done", (), {"stdout": answer[0]})
+    monkeypatch.setattr(formal_run.subprocess, "run", sby)
+
+    def modes():
+        found = [re.findall(r"^mode (\w+)$", job, re.M) for job in jobs]
+        engines = [re.search(r"^\[engines\]\n(.*)\n\[script\]$", job, re.M)[1] for job in jobs]
+        assert all("\ncheck -assert\n" in job for job in jobs) and all(e.startswith("btor" if m == ["cover"] else "smtbmc") for m, e in zip(found, engines))
+        return found
+    for name, p in formal_run.PROOFS.items():
+        jobs.clear()
+        answer[:] = ["DONE (PASS, rc=0)"]
+        assert formal_run.prove(name, formal_run.SRC, str(tmp_path / name))[1] == (not p.fails), name      # a control that passes is a failure
+        assert modes() == ([["bmc"]] if p.fails else [["prove"], ["cover"]]), name
+        for said in ("DONE (UNKNOWN, rc=4)", "DONE (FAIL, rc=2)\nAssert failed in somewhere.else: x.sv:1", "no last line"):
+            answer[:] = [said]
+            assert not formal_run.prove(name, formal_run.SRC, str(tmp_path / name))[1], (name, said)
+    assert sum(not p.fails for p in formal_run.PROOFS.values()) > 40
+
+
 def test_the_programs_have_the_lengths_of_the_table():
     # docs/FIRMWARE.md: "11 + 12" for both threads, "25 (CPHA 0), 21 (CPHA 1)", "63, the same for both"
     rows = dict(re.findall(r"^\| `(\w+\.s)` \| [^|]+ \| ([^|]+) \|", read("docs", "FIRMWARE.md"), re.M))

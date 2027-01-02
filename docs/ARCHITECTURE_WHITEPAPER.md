@@ -550,6 +550,9 @@ The end-to-end test has a device with broken objects now, and works out from doc
 **A twenty-second round** asked for bounded proofs once more, and there are none: every proof of `formal/run.py` that has to pass is an induction. So it looked at what `twin`, `late` and `race` take for granted of a thread that is held, that it does not write to the race either. The contract of the units does not say that, but `joint` proves it (`t_one` and `t_held` in `race_props.sv`). Nothing was added to the proofs.
 What was missing was at the other end. No test had taken the RTL over the overflow of TS into the three programs: the end-to-end tests ended 2 ms behind a reset, or did not look. One does now, with a silence of 200 ms behind it, and a counter that stops at its end, which the short race passes, is noticed. The chip was right. The first version of the test was not: one of its pieces of the serial port went on over the silence, so its first bytes were 200 ms late, where the parser allows 30.
 
+**A twenty-third round** found no bounded proof either, and `tests/test_sources.py` keeps it so: a proof of `formal/run.py` that has to pass is asked for an induction and its covers, and only a control for a search up to a depth. Nothing was added to the proofs.
+Of the demo only `stream` had seen the RTL. `learn` and `rules` do now, and the visualizer reads the same pins and the same words, and both sides of a bridge (docs/VERIFICATION.md, "From the pins to the three programs"). The chip was right.
+
 **What went wrong on the way, and what noticed it**
 
 | Mistake | Noticed by |

@@ -1,7 +1,8 @@
 """From the pins of the RTL to the three programs that read its data objects: toolchain/do_parser.py, scripts/demo_cli.py and tools/protocol_visualizer.py.
 
 The other tests of these programs take their bytes from model/emu_model.py, and the tests of the RTL in tb/ have the parser only.  Here the files of src/ run in Icarus (tb/pipe.v), a host loads the programs and the rules over SPI, devices
-talk on ui0 to ui3, and what the three programs get is what uo6 has done.  The model takes no part: `Rtl` stands in for the chip of the demo, which then judges the RTL by its own rules, all of them.
+talk on ui0 to ui3, and what the three programs get is what uo6 has done.  The model never stands in for the chip: `Rtl` takes the place
+of the chip of the demo, which then judges the RTL by its own rules, all of them.  Two of these are about the words of a rule, and there the demo asks the model what they mean to a receiver: `ends` and `twins`.  The visualizer has the learner of the model.
 """
 import contextlib
 import io
@@ -24,6 +25,7 @@ import do_parser  # noqa: E402
 from board import Listener, Talk, bridge_rules, uart_decode, words_of  # noqa: E402
 from do_parser import Parser  # noqa: E402
 from rules import Rule  # noqa: E402
+from signals import Board  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not (shutil.which("iverilog") and shutil.which("vvp")), reason="needs Icarus Verilog")
 
@@ -264,6 +266,143 @@ def test_the_demo_judges_the_rtl(chip, tmp_path, monkeypatch, capsys):
         assert sent[-(len(sent) // 4):] in streams[slot], slot
 
 
+# ------------------------------------------------------------------ the other two parts of the demo: the learner and the dictionary
+class Turns(Rtl):
+    """These two parts count on a host that has a byte in one clock.  Behind SPI it takes 64, so 32 of their clocks are one turn here, however long that is: up to four bytes for each thread, and then everything that it has to say.
+    `stream` sends all at once, but a thread that waits for room meanwhile sees nothing of what the other one does."""
+
+    def step(self, n=1):
+        for _ in range(-(-n // 32)):
+            later = [[q.pop() for _ in range(len(q) - 4)][::-1] for q in self.to_chip]
+            super().step(16)
+            for q, more in zip(self.to_chip, later):
+                q.extend(more)
+
+    def until(self, what, limit):
+        return super().until(what, min(limit, 2_500))                           # a chip with a mistake may never answer.  The right one does so within 60,000 clocks
+
+
+def a_part_of_the_demo(name, program, work, monkeypatch, capsys):
+    """(the exit code, its lines without the last one, [(a chip that it has asked for, the recording of its pins)])"""
+    made, tapes = [], []
+
+    def one_more():
+        tapes.append(os.path.join(work, f"{name}{len(tapes)}.vcd"))
+        made.append(Turns(program, f"+vcd={tapes[-1]}"))
+        return made[-1]
+    monkeypatch.setattr(demo_cli, "Chip", one_more)
+    code = demo_cli.main([name, "--json"])
+    for rtl in made:
+        rtl.close()
+    *said, last = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert last == {"kind": "result", "ok": code == 0}
+    return code, said, list(zip(made, tapes))
+
+
+def verdict_of_the_visualizer(tape):
+    report = tape + ".json"
+    run("tools/protocol_visualizer.py", "learn", tape, "--signal", "ui_in[3:0]", "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def pairs_of(answer):
+    return answer[3] | answer[4] << 8
+
+
+def test_the_learner_of_the_rtl_and_the_visualizer_agree(chip, tmp_path, monkeypatch, capsys):
+    """Four signals that nobody has described.  The demo compares what the chip answers over SPI with the device; the visualizer gets the recording of ui0 to ui3 and has to find the same pins, pairs, mode and line code.  It looks at another piece
+    of the signal, because it begins with the recording and the chip with the order of the host, so the two rates are not the same number."""
+    code, said, chips = a_part_of_the_demo("learn", chip, str(tmp_path), monkeypatch, capsys)
+    assert code == 0 and [x["kind"] for x in said] == ["learn"] * 4 and all(x["ok"] for x in said), said
+    assert {(x["mode"], x["code"]) for x in said} == {("single", "levels"), ("clocked", "levels"), ("differential", "levels"), ("single", "manchester")}
+    for x, (rtl, tape) in zip(said, chips, strict=True):
+        seen = verdict_of_the_visualizer(tape)
+        roles = ["-" if seen["roles"][f"ui{i}"] == "quiet" else seen["roles"][f"ui{i}"] for i in range(4)]
+        assert seen["credible"] and (seen["mode"], seen["code"], roles) == (x["mode"], x["code"], x["pins"]), x["signal"]
+        assert seen["raw_registers"]["pairs"] == pairs_of(rtl.from_chip[0]) and bool(seen["diff_pairs"]) == (x["mode"] == "differential"), x["signal"]
+        assert abs(seen["symbol_clocks"] / x["true_clocks"] - 1) < .01 and abs(x["clocks"] / x["true_clocks"] - 1) < .01, x["signal"]
+
+
+class Wave:
+    """A signal of tb/signals.py as changes of the pins."""
+
+    def __init__(self, wave, start):
+        self.out = [(start + i, p, w >> p & 1) for i, (old, w) in enumerate(zip([None, *wave], wave)) for p in range(4) if old is None or (old ^ w) >> p & 1]
+
+
+def learned(program, kind, tape):
+    """(what is wrong with the answer of the chip, by tb/signals.py, which knows the protocol and no model; the answer)"""
+    board, rtl = Board(kind, {"usb": 16}.get(kind, 20), 1, .3), Turns(program, f"+vcd={tape}")
+    rtl.load("learn.s")
+    rtl.step()
+    rtl.attach([Wave(board.waveform(), rtl.c + 100)])
+    rtl.to_chip[0].append(demo_cli.LEARN_ARM)
+    assert rtl.until(lambda: len(rtl.from_chip[0]) == 8, 400_000), "no answer"
+    rtl.close()
+    answer = rtl.from_chip[0]
+    lo, hi, roles, p_lo, p_hi, n, d_lo, d_hi = answer
+    return board.problems(lo | hi << 8, roles, p_lo | p_hi << 8, n, d_lo | d_hi << 8), answer
+
+
+@pytest.mark.parametrize("kind", ("redundant", "usb"))
+def test_a_redundant_pair_and_usb_are_recognized(kind, chip, tmp_path):
+    """What the demo does not show: the other two verdicts."""
+    tape = str(tmp_path / "pins.vcd")
+    bad, answer = learned(chip, kind, tape)
+    assert not bad, bad
+    seen = verdict_of_the_visualizer(tape)
+    assert seen["credible"] and seen["raw_registers"]["pairs"] == pairs_of(answer) and seen["raw_registers"]["roles"] == answer[2]
+    assert (seen["mode"], seen["code"]) == {"redundant": ("redundant", "levels"), "usb": ("differential", "usb")}[kind]
+
+
+@pytest.mark.parametrize("kind, change", (("redundant", ("wire       is_same = alike && ", "wire       is_same = 1'b0 && ")), ("usb", ("wire       is_usb   = sync && !syncbad;", "wire       is_usb   = 1'b0;")),
+                                          ("redundant", ("assign pairs  = {2'd0, psame, 2'd0, pdiff};", "assign pairs  = 16'd0;"))))
+def test_a_wrong_verdict_is_noticed(kind, change, tmp_path):
+    """The controls, named by the second model for the first version, which had passed them."""
+    assert learned(build(str(tmp_path), "proto_learner.sv", *change), kind, str(tmp_path / "pins.vcd"))[0]
+
+
+def test_the_dictionary_of_the_rtl_is_read_back(chip, tmp_path, monkeypatch, capsys):
+    """Eight rules over SPI and back.  Then one is replaced while the other thread reads it again and again: the old rule, an empty slot, the new rule, and never half a rule (formal/whole_props.sv, here with the programs of a host
+    and a reader that waits for it).  The visualizer gets the words that the chip has given back and has to name what the demo had asked for."""
+    code, said, _ = a_part_of_the_demo("rules", chip, str(tmp_path), monkeypatch, capsys)
+    assert code == 0 and all(x["ok"] for x in said), said
+    words = {x["slot"]: x["words"] for x in said if x["kind"] == "rule"}
+    (replaced,) = (x for x in said if x["kind"] == "replaced")
+    assert set(words) == set(range(8)) and list(replaced["seen"]) == ["old", "empty", "new"]
+
+    report = str(tmp_path / "rules.json")
+    run("tools/protocol_visualizer.py", "rule-decode", "--bytes", *(bytes([slot, *(b for w in words[slot] for b in (w & 0xFF, w >> 8))]).hex() for slot in words), "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        seen = {x["slot"]: x for x in json.load(f)}
+    for slot, rule in demo_cli.dictionary(random.Random("stream-1")).items():   # seed 1 of the demo
+        x = seen[slot]
+        assert x["valid"] == (rule is not None) and x["do_id"] == (rule.do_id if rule else 0x77)
+        if rule:
+            assert (x["do_id"], x["mode"], x["code"], x["bits"], x["sync"], x["crc"], x["msb"]) == (rule.do_id, rule.mode, rule.code, rule.bits, rule.sync, rule.crc or None, rule.msb), slot
+            assert [x["roles"][f"ui{i}"].replace("quiet", "-") for i in range(4)] == list(rule.pins) and abs(x["symbol_clocks"] / float(rule.clocks) - 1) < .001, slot
+
+
+DEAF = {
+    "no pair is differential": ("learn", ("proto_learner.sv", "wire       is_diff = alike && ", "wire       is_diff = 1'b0 && "), ["RS-485 pair"]),
+    "no pin is a frame signal": ("learn", ("proto_learner.sv", "roles[{pj, 1'b0} +: 2] <= is_frame ? FRAME : DATA;", "roles[{pj, 1'b0} +: 2] <= DATA;"), ["SPI-like link"]),
+    "no line code is Manchester": ("learn", ("proto_learner.sv", "code <= is_manch ? LC_MANCH : is_usb", "code <= is_usb"), ["Manchester bursts"]),
+    "a slot cannot be emptied": ("rules", ("rule_dict.sv", "if (|we) mem", "if (|we && {w_at[1:0], w_d} != 18'd0) mem"), ["replaced"]),
+}
+
+
+@pytest.mark.parametrize("name", DEAF)
+def test_a_mistake_in_the_learner_or_the_dictionary_is_noticed(name, tmp_path, monkeypatch, capsys):
+    """The controls: each costs just the one answer that it has to, and all others stay right."""
+    part, change, what = DEAF[name]
+    code, said, _ = a_part_of_the_demo(part, build(str(tmp_path), *change), str(tmp_path), monkeypatch, capsys)
+    wrong = [x for x in said if not x["ok"]]
+    assert code == 1 and [x.get("signal", x["kind"]) for x in wrong] == what
+    if part == "rules":
+        assert list(wrong[0]["seen"]) == ["old", "half a rule", "new"]          # and not for want of a look at the slot in time
+
+
 # ------------------------------------------------------------------ a short race, recorded by the simulator
 RULES = {2: Rule(16.3, ("data",), 0x21), 5: Rule(8.1, ("clock", "data", "frame"), 0x35, "clocked", msb=True, clkinv=True)}
 
@@ -413,9 +552,9 @@ def test_a_disturbance_costs_one_frame_and_invents_none(recording, tmp_path):
 TO = 3                                                  # bridge.s sends by this rule: a UART on a differential pair
 
 
-def bridged_race(program, sends=True):
+def bridged_race(program, *plusargs, sends=True):
     """A UART and an SPI controller again, and thread 1 passes on what thread 0 receives, or does nothing at all.  ([what each has sent], uo6, uo3 to uo0)"""
-    rng, chip, rules = random.Random(3), Rtl(program), bridge_rules()
+    rng, chip, rules = random.Random(3), Rtl(program, *plusargs), bridge_rules()
     demo_cli.fill(chip, {slot: rules.get(slot) for slot in range(8)})
     sender = words_of("bridge.s", {"TO": TO})[1]
     for t in range(2):
@@ -456,8 +595,10 @@ def crossed(sent, out):
 
 
 def test_the_sender_of_a_bridge_does_not_disturb_the_receiver(chip, tmp_path):
-    """formal/twin_props.sv at the pins: what thread 0 receives leaves on uo6, for both programs, and on uo3 to uo0 by another rule.  If thread 1 hangs instead, uo6 is the same, clock by clock."""
-    sent, line, out = bridged_race(chip)
+    """formal/twin_props.sv at the pins: what thread 0 receives leaves on uo6, for both programs, and on uo3 to uo0 by another rule.  If thread 1 hangs instead, uo6 is the same, clock by clock.
+    The visualizer reads both sides from one recording, and nobody tells it the rule of the sender."""
+    tape, report = str(tmp_path / "pins.vcd"), str(tmp_path / "sides.json")
+    sent, line, out = bridged_race(chip, f"+vcd={tape}")
     assert crossed(sent, out) is None
     data = bytes(uart_decode(line[line.index(1):], BIT)[0])
     frames, damaged = both(data, tmp_path)
@@ -466,6 +607,13 @@ def test_the_sender_of_a_bridge_does_not_disturb_the_receiver(chip, tmp_path):
     for slot, device in zip((0, 2), sent):
         assert b"".join(device[-(len(device) // 4):]) in b"".join(f.payload for f in frames if f.slot == slot), slot
     assert {f.lane for f in frames} == {0} and {f.slot for f in frames} <= {0, 2, 4}
+    run("tools/protocol_visualizer.py", "analyze", tape, "--format", "vcd", "--signal", "uo_out", "--bit-clocks", str(BIT), "--bridge-signal", "uo_out[3:0]", "--json-out", report)
+    with open(report, encoding="utf-8") as f:
+        seen = json.load(f)
+    the_same_frames(frames, seen["frames"])
+    rule, other = bridge_rules()[TO], seen["bridge_verdict"]
+    assert other["credible"] and (other["mode"], other["code"], [other["roles"][f"ui{i}"].replace("quiet", "-") for i in range(4)]) == (rule.mode, rule.code, list(rule.pins))
+    assert abs(other["symbol_clocks"] / float(rule.clocks) - 1) < .01
     _, alone, _ = bridged_race(chip, sends=False)
     assert alone == line
 

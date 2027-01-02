@@ -741,6 +741,14 @@ def normalize_spec(raw):
         raise SpecError(f"validation payload values must be in 0..0x{word_max:x} for {framing['bits_per_word']}-bit words")
     if (
         protocol in ("clocked", "manchester", "nrzi", "usb")
+        and framing["words_per_frame"] is None
+        and len(payload) > 255
+    ):
+        raise SpecError(
+            f"dynamic-length {protocol} validation payload cannot exceed 255 words (got {len(payload)})"
+        )
+    if (
+        protocol in ("clocked", "manchester", "nrzi", "usb")
         and framing["words_per_frame"] is not None
         and len(payload) % framing["words_per_frame"] != 0
     ):
@@ -934,10 +942,12 @@ def solve_pulse_width_timing(spec):
 
     # Verify RX has enough clocks between midpoint sample and next word's rising edge
     c_sample = (c_p1 + (c_p1 + c_p2)) / 2
-    rx_push_insns = 4 if bits > 8 else 3
-    if c_bit - c_sample < rx_push_insns + 3:
+    rx_inv = (f["idle_level"] == 1) ^ invert_bits
+    rx_need = _push_word_insns(bits, msb, rx_inv) + 3
+    if c_bit - c_sample < rx_need:
         raise SpecError(
-            f"pulse_width RX inter-word gap ({float(c_bit - c_sample):.2f} clocks) is too short for {bits}-bit capture"
+            f"pulse_width RX inter-word gap ({float(c_bit - c_sample):.2f} clocks) is too short for {bits}-bit capture "
+            f"(needs >= {rx_need} clocks)"
         )
 
     # Maximum M such that each tick quantum T_q = c_bit / M meets the cycle budget
@@ -1030,6 +1040,12 @@ def solve_pulse_width_timing(spec):
 
     # RX midpoint sample delay: halfway between short and long pulse highs
     rx_pll = solve_bresenham(c_sample, max_n=0xFFFF, min_d=1, max_d=0xFFFF)
+    real_c_bit = m * tx_pll.actual_clocks
+    if math.floor(real_c_bit - rx_pll.actual_clocks) < rx_need:
+        raise SpecError(
+            f"pulse_width realized RX inter-word gap ({float(real_c_bit - rx_pll.actual_clocks):.2f} clocks) "
+            f"is too short for {bits}-bit capture (needs >= {rx_need} clocks)"
+        )
 
     # Reset hold ticks (strictly >= reset_ns)
     c_reset = reset_ns * clk / Fraction(1_000_000_000)
@@ -1175,7 +1191,7 @@ def _push_word_insns(bits, msb, invert=False):
         if bits == 8:
             return (1 if invert else 0) + 1
         return 1 + (1 if invert else 0) + 1
-    return (1 if (not msb and bits < 16) else 0) + (1 if invert else 0) + (1 if bits < 16 else 0) + 2
+    return (1 if (not msb and bits < 16) else 0) + (1 if invert else 0) + (1 if (msb and bits < 16) else 0) + 2
 
 
 def _emit_pull_word(lines, bits, msb, invert=False):
@@ -1225,7 +1241,7 @@ def _emit_push_word(lines, reg, bits, msb, invert=False, non_blocking=True):
             lines.append(f"        shr {reg}, {reg}, {16 - bits}")
         if invert:
             lines.append(f"        xor {reg}, {reg}, {mask}")
-        if bits < 16:
+        if msb and bits < 16:
             lines.append(f"        and {reg}, {reg}, {mask}")
         lines.append(f"        {op} {reg}.h")
         lines.append(f"        {op} {reg}")
@@ -1343,10 +1359,6 @@ def _synth_pulse_width(spec, plan):
         "        sput pll_n, RX_N",
         "        sput pll_d, RX_D",
         "rxword: mov x, BITS",
-    ]
-    if bits < 8 or (bits > 8 and bits < 16):
-        lines.append("        mov isr, 0")
-    lines += [
         f"rbit:   wait {start_edge} RX | tstart",
         "        wait tick | in | djnz rbit",
     ]
@@ -1464,8 +1476,6 @@ def _synth_uart(spec, pll):
         "        bpin RX, IDLE, start",
         "        mov x, BITS",
     ]
-    if bits < 8 or (bits > 8 and bits < 16):
-        lines.append("        mov isr, 0")
     lines.append("rbit:   wait tick | in | djnz rbit")
     if parity != "none":
         lines.append("        mov y, isr")
@@ -1606,8 +1616,6 @@ def _synth_clocked(spec, pll):
         lines.append("        wait level RX_CS, CS_IDLE")
         lines.append("rxfr:   wait level RX_CS, CS_ACT")
     lines.append("rxwd:   mov x, BITS")
-    if bits < 8 or (bits > 8 and bits < 16):
-        lines.append("        mov isr, 0")
     cs_done_lbl = "rxend" if crc else "rxfr"
     lines += [
         f"w_pre:  bpin RX_CS, CS_IDLE, {cs_done_lbl}",
@@ -1815,7 +1823,17 @@ def _synth_nrzi(spec, pll):
     start_edge = "fall" if idle == 1 else "rise"
     idle_drive = f"drive TX, IDLE | drive {spec.pins['tx_n']}, {idle_n}" if diff else "drive TX, IDLE"
 
-    tx_sync_val = (sync << 8) if msb else sync
+    lead_ones = 0
+    if msb:
+        while lead_ones < 8 and ((sync >> (7 - lead_ones)) & 1):
+            lead_ones += 1
+        tx_sync_bits = 8 - lead_ones
+        tx_sync_val = ((sync << lead_ones) & 0xFF) << 8
+    else:
+        while lead_ones < 8 and ((sync >> lead_ones) & 1):
+            lead_ones += 1
+        tx_sync_bits = 8 - lead_ones
+        tx_sync_val = sync >> lead_ones
     rx_sync_shift = 0 if msb else 8
     crc_words = (crc.width // bits) if (crc and crc.width % bits == 0) else 0
 
@@ -1858,7 +1876,7 @@ def _synth_nrzi(spec, pll):
         "        sput pll_d, PLLD",
         "        tstart",
         f"        mov osr, 0x{tx_sync_val:04x}",
-        "        mov x, 8",
+        f"        mov x, {tx_sync_bits}",
         f"shdr:   wait tick | {out_op} TX | djnz shdr",
     ]
     if crc:
@@ -1882,7 +1900,7 @@ def _synth_nrzi(spec, pll):
         lines.append(f"cbit:   wait tick | {out_op} TX | djnz cbit")
     lines += [
         f"        wait tick | {idle_drive}",
-        "        mov x, 4",
+        "        mov x, 5",
         "gap:    wait tick | djnz gap",
         "        jmp idle",
         "",
@@ -1896,11 +1914,33 @@ def _synth_nrzi(spec, pll):
         "        sput pll_n, PLLN",
         "        sput pll_d, PLLD",
         "        tstart",
-        "rxidle: wait level RX, IDLE | in",
-        "        mov isr, 0xFFFF",
-        f"        wait {start_edge} RX",
-        "hunt:   wait tick | in",
     ]
+    if spec.protocol == "usb":
+        # Clear USB bit-stuffing state cleanly between frames: wait past any trailing
+        # stuffed bit into the IDLE gap, capture rx_last in NRZI mode so IDLE never
+        # increments the 5-ones counter, then re-enable USB and clear th.phase via tstart.
+        rx_nrzi_flags = [fl if fl != "USB" else "NRZI" for fl in rx_flags]
+        lines += [
+            "        jmp rxidle",
+            "rxgap:  wait tick",
+            "        wait tick",
+            f"rxidle: mov cfg, {' | '.join(rx_nrzi_flags)}",
+            "        wait level RX, IDLE | in",
+            f"        mov cfg, {' | '.join(rx_flags)}",
+            "        tstart",
+            "        mov isr, 0xFFFF",
+            f"        wait {start_edge} RX",
+            "hunt:   wait tick | in",
+        ]
+        rx_restart_lbl = "rxgap"
+    else:
+        lines += [
+            "rxidle: wait level RX, IDLE | in",
+            "        mov isr, 0xFFFF",
+            f"        wait {start_edge} RX",
+            "hunt:   wait tick | in",
+        ]
+        rx_restart_lbl = "rxidle"
     if rx_sync_shift:
         lines.append(f"        shr y, isr, {rx_sync_shift}")
     else:
@@ -1941,19 +1981,19 @@ def _synth_nrzi(spec, pll):
             "        xor y, y, crcl",
             "        bne y, 0, rxbad",
             "        setf GOOD | clrf BAD",
-            "        jmp rxidle",
+            f"        jmp {rx_restart_lbl}",
             "rxbad:  setf BAD | clrf GOOD",
-            "        jmp rxidle",
+            f"        jmp {rx_restart_lbl}",
         ]
     else:
         lines += [
             "        setf GOOD",
-            "        jmp rxidle",
+            f"        jmp {rx_restart_lbl}",
         ]
         if spec.protocol == "usb":
             lines += [
                 "rxbad:  setf BAD | clrf GOOD",
-                "        jmp rxidle",
+                f"        jmp {rx_restart_lbl}",
             ]
     return "\n".join(lines) + "\n"
 
@@ -1995,6 +2035,16 @@ def synthesize_assembly(spec):
         if half_clks < 3:
             raise SpecError(f"clocked half-period ({float(half_clks):.2f} clocks) must be >= 3 clocks")
         tx_pll = solve_bresenham(half_clks)
+        pull_n = _pull_word_insns(bits, msb, False)
+        push_n = _push_word_insns(bits, msb, False)
+        act_half = tx_pll.actual_clocks
+        k_shift = math.floor((pull_n + 2) / act_half) + 1
+        min_inter_sample = math.floor((k_shift + 1) * act_half)
+        if math.floor(act_half) < 3 or min_inter_sample < push_n + 7:
+            raise SpecError(
+                f"clocked half-period ({float(act_half):.2f} clocks) violates "
+                f"RX inter-word cycle budget ({push_n + 7} clocks needed, {min_inter_sample} available)"
+            )
         rx_pll = tx_pll
         source = _synth_clocked(spec, tx_pll)
     elif spec.protocol == "manchester":
@@ -2265,6 +2315,7 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
     tx_edges = []
     last_tx_lvl = None
     done_at = None
+    saw_bad = False
     reset_wait_clks = 0
     if spec.protocol == "pulse_width" and spec.validation["check_reset"] and spec.timing["reset_ns"] > 0:
         reset_wait_clks = int(math.ceil(float(spec.timing["reset_ns"] * spec.clock_hz / Fraction(1_000_000_000)))) + 400
@@ -2301,6 +2352,8 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
             last_tx_lvl = tx_lvl
 
         emu.step(ui_in=ui_in, uio_in=uio_in)
+        if has_frame_flags and (emu.flags & 2):
+            saw_bad = True
 
         while True:
             b = emu.host_pop(1)
@@ -2374,8 +2427,10 @@ def validate_compiled(compiled, payload=None, depth=asm.DEFAULT_DEPTH, max_cycle
     if emu.th[0].overrun:
         errors.append("thread 0 timer overrun during transmission")
     if has_frame_flags and spec.validation["loopback"]:
-        if not (emu.flags & 1) or (emu.flags & 2):
-            errors.append(f"framed RX did not report GOOD flag (shared_flags=0x{emu.flags:x})")
+        if saw_bad or not (emu.flags & 1) or (emu.flags & 2):
+            errors.append(
+                f"framed RX did not report clean GOOD across all frames (shared_flags=0x{emu.flags:x}, saw_bad={saw_bad})"
+            )
 
     # Protocol-specific waveform measurements
     timing_measurements = {"tx_edge_count": len(tx_edges)}

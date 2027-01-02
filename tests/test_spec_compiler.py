@@ -609,13 +609,13 @@ def test_nrzi_non_8bit_crc_and_idle_low_wire_polarity():
 
 def test_uart_exact_framing_cycle_budgets_and_multi_frame_fixed_protocols():
     """Verify tight UART stop-bit/RX-push boundaries and multi-frame fixed-length CRC validation."""
-    # 9E1 at 14 clk/bit, 9E2 at 10 clk/bit, and 7E1 inverted at 12 clk/bit all meet their exact budgets
+    # 9E1 at 12 clk/bit, 9E2 at 10 clk/bit, and 7E1 inverted at 12 clk/bit all meet their exact budgets
     for name, spec in (
         (
-            "uart_9e1_14clk",
+            "uart_9e1_12clk",
             {
                 "protocol": "uart",
-                "timing": {"symbol_clocks": 14},
+                "timing": {"symbol_clocks": 12},
                 "framing": {"bits_per_word": 9, "parity": "even"},
                 "validation": {"payload": [0x155, 0x0AA, 0x1FF, 0x000]},
             },
@@ -660,6 +660,52 @@ def test_uart_exact_framing_cycle_budgets_and_multi_frame_fixed_protocols():
         assert c.validation.passed, (proto, c.validation.errors)
 
 
+def test_usb_multi_frame_bit_stuffing_reset_and_high_speed_spi_budgets():
+    """Verify USB resets 5/6-ones stuffing state cleanly between frames across sync headers,
+    bit orders, and polarities, and verify 10 MHz SPI RX inter-word cycle budgets."""
+    usb_cases = [
+        # Trailing 5 ones (0xF8 LSB, 0x1F MSB) and 6 ones (0xFC, 0xFF) across frames
+        {"bits_per_word": 8, "words_per_frame": 2, "crc": "", "payload_hex": "00f800f8"},
+        {"bits_per_word": 8, "words_per_frame": 2, "sync_header": 0x55, "crc": "", "payload_hex": "00f800f8"},
+        {"bits_per_word": 8, "words_per_frame": 2, "sync_header": 0x7E, "crc": "", "payload_hex": "00fc00fc"},
+        {"bits_per_word": 8, "bit_order": "msb", "words_per_frame": 2, "sync_header": 0xAA, "crc": "", "payload_hex": "001f001f"},
+        {"bits_per_word": 8, "idle_level": 0, "words_per_frame": 2, "crc": "", "payload_hex": "00f800f8"},
+        {"bits_per_word": 8, "words_per_frame": 2, "crc": "crc16+ones+inv", "payload_hex": "00f8ffff00f8"},
+    ]
+    for i, cfg in enumerate(usb_cases):
+        pay = cfg.pop("payload_hex")
+        spec = {
+            "name": f"usb_stuff_reset_{i}",
+            "protocol": "usb",
+            "timing": {"bit_rate_hz": 1_500_000},
+            "framing": cfg,
+            "validation": {"payload_hex": pay},
+        }
+        c = sc.compile_spec(spec, validate=True)
+        assert c.validation.passed, (i, c.validation.errors)
+        assert c.validation.flags["t1_stufferr"] is False
+
+    # 10 MHz SPI passes for 7b LSB, 8b, 12b MSB, and 16b; 7.5 MHz passes for 12b LSB
+    for name, rate, bits, order, payload in (
+        ("spi_10m_7b_lsb", 10_000_000, 7, "lsb", [0x55, 0x2A, 0x7F]),
+        ("spi_10m_8b_lsb", 10_000_000, 8, "lsb", [0xDE, 0xAD, 0xBE, 0xEF]),
+        ("spi_10m_12b_msb", 10_000_000, 12, "msb", [0xABC, 0x123, 0xFFF]),
+        ("spi_10m_16b_msb", 10_000_000, 16, "msb", [0x1234, 0xABCD, 0xFFFF]),
+        ("spi_7p5m_12b_lsb", 7_500_000, 12, "lsb", [0xABC, 0x123, 0xFFF]),
+    ):
+        c = sc.compile_spec(
+            {
+                "name": name,
+                "protocol": "spi",
+                "timing": {"bit_rate_hz": rate},
+                "framing": {"bits_per_word": bits, "bit_order": order},
+                "validation": {"payload": payload},
+            },
+            validate=True,
+        )
+        assert c.validation.passed, (name, c.validation.errors)
+
+
 # ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
 def test_simple_yaml_fallback_parser():
     yaml_text = """
@@ -700,7 +746,7 @@ dictionary:
         ({"protocol": "uart", "timing": {"bit_rate_hz": 15_000_000}}, "must be >= 8 clocks"),
         (
             {"protocol": "uart", "timing": {"bit_rate_hz": 6_000_000}, "framing": {"bits_per_word": 9, "parity": "even"}},
-            "must be >= 14 clocks",
+            "must be >= 12 clocks",
         ),
         (
             {"protocol": "uart", "timing": {"bit_rate_hz": 6_000_000}, "framing": {"bits_per_word": 7, "parity": "even", "idle_level": 0}},
@@ -731,6 +777,30 @@ dictionary:
         (
             {"protocol": "pulse_width", "timing": {"t0h_ns": 20, "t1h_ns": 40, "bit_period_ns": 100}},
             "too short",
+        ),
+        (
+            {
+                "protocol": "pulse_width",
+                "timing": {"t0h_ns": 200, "t0l_ns": 100, "t1h_ns": 250, "t1l_ns": 50, "tolerance_ns": 50},
+                "framing": {"bits_per_word": 12, "bit_order": "lsb", "idle_level": 1},
+            },
+            "RX inter-word gap",
+        ),
+        (
+            {
+                "protocol": "spi",
+                "timing": {"bit_rate_hz": 10_000_000},
+                "framing": {"bits_per_word": 12, "bit_order": "lsb"},
+            },
+            "RX inter-word cycle budget",
+        ),
+        (
+            {
+                "protocol": "spi",
+                "timing": {"bit_rate_hz": 2_000_000},
+                "validation": {"payload": [0x55] * 256},
+            },
+            "cannot exceed 255 words",
         ),
     ],
 )

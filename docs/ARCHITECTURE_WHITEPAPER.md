@@ -189,7 +189,7 @@ There is one precise limit. The instruction in the *last clock before a stop* st
 * Behind a word that is not the last one of its object the next one is there already. So an object crosses as a whole or not at all, which `bridge.s` takes for granted.
 * The next word that thread 1 gets from behind a hole has bit 14. Nothing is missing in silence.
 
-Bit 14 says a little more than docs/ISA.md, section 8: it is also set behind a bad report, a lost lead or the end of a race if no byte was waiting then. The proof fixes this as the RTL does it. For a program that is the safe side, a warning too many and none too few.
+Bit 14 says a little more than that, and docs/ISA.md, section 8, has it too: it is also set behind a bad report, a lost lead or the end of a race if no byte was waiting then. The proof fixes this as the RTL does it. For a program that is the safe side, a warning too many and none too few.
 
 Three things are assumed: a race ends with its last clock and only so, a thread does not write a byte and a report in the same clock, and a report is good or bad. `joint` has the same lines as assertions, with the real race and any program.
 
@@ -341,7 +341,7 @@ On the RTL every register of both threads, all pins and the state of the signal 
 | Run | Scenarios | Clocks | Failed |
 |---|---:|---:|---:|
 | RTL in lockstep with the model, `make adversarial` | 96 | 5,283,692 | 0 |
-| Model alone, `adversary.py 200 1000`, before `hostile_bridge`, `hostile_rules` and `hostile_target` were added | 1,600 | 164,171,651 | 0 |
+| Model alone, `adversary.py 200 1000`, before the six attacks from `hostile_bridge` to `hostile_burst` were added | 1,600 | 164,171,651 | 0 |
 | Model alone, `hostile_bridge`, wide, seeds 5000 to 5095 | 96 | 22,668,965 | 0 |
 | Model alone, `hostile_stop`, wide, seeds 0 to 15 | 16 | 2,664,942 | 0 |
 

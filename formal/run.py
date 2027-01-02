@@ -57,6 +57,7 @@ PROOFS = {
     "held": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "held_props.sv"], cover=122, define="STREAM_ALONE -D HELD_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # how long a lane that has lost waits
     "leads": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "leads_props.sv"], cover=150, define="STREAM_ALONE -D LEADS_ALONE", witness="WITNESS", search=False, engine="smtbmc bitwuzla"),      # the frames of two leads never mix
     "resync": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "resync_props.sv"], cover=60, define="STREAM_ALONE", search=False),      # a serial port that is not told when a race ends
+    "damage": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "damage_props.sv"], cover=122, define="STREAM_ALONE -D DAMAGE_ALONE", witness="WITNESS -D DAMAGE_SIGNAL", search=False, engine="smtbmc bitwuzla"),      # wrong bits on the way to the host
     # when nothing is lost: bytes so many bits of uo6 apart, in objects of up to so many bytes
     **{f"enough_{most}": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "enough_props.sv"], cover=60, define=f"STREAM_ALONE -D ENOUGH_MOST={most} -D ENOUGH_APART={apart}", witness="ENOUGH_SIGNAL", search=False, engine="smtbmc bitwuzla")
        for most, apart in ENOUGH.items()},
@@ -71,6 +72,7 @@ PROOFS = {
     "early": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "early_props.sv"], cover=44, define="BRIDGE_ALONE -D EARLY_ROOM=16", engine="smtbmc bitwuzla"),      # what waits for the win
     "again": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_props.sv", "again_props.sv"], cover=40, define="BRIDGE_ALONE -D AGAIN_MOST=15", engine="smtbmc bitwuzla"),      # thread 1 has been too slow, and is not any more
     "bridge_counts": Proof("thread_bridge", ["thread_bridge.sv"], ["thread_bridge_count_props.sv"], cover=30, define="BRIDGE_ALONE"),      # the same unit, from properties of another branch
+    "twin": Proof("twin_props", ["thread_bridge.sv", "proto_race.sv", "do_stream.sv"], ["twin_props.sv"], cover=30, engine="smtbmc bitwuzla"),      # two chips that differ only in what thread 1 does
     # all three units in proto_core, and what each of them takes for granted is an assertion: race_contract.sv
     "joint": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "race_contract.sv", "stream_props.sv", "race_props.sv", "thread_bridge_props.sv", "thread_bridge_count_props.sv", "agree_props.sv"], cover=24, define="IN_CORE -D IN_JOINT",
                    engine="smtbmc bitwuzla"),      # Yices proves it, too, and needs eight times as long
@@ -79,6 +81,7 @@ PROOFS = {
     "whole": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # nobody sees half a rule
     "reread": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # nor does a program that reads it word by word
     "apart": Proof("rule_dict", ["rule_dict.sv"], ["apart_props.sv"], cover=40, engine="smtbmc bitwuzla"),      # two rules and one frame
+    "checked": Proof("rule_dict", ["rule_dict.sv"], ["checked_props.sv"], cover=20, engine="smtbmc bitwuzla"),      # both threads write rules
     "imem": Proof("proto_imem", ["proto_imem.sv"], ["../tb/ihp/RM_IHPSG13_1P_core_behavioral.v", "../tb/ihp/RM_IHPSG13_1P_64x16_c2.v", "imem_props.sv"], cover=8, define="FUNCTIONAL -D SYNTHESIS"),
     "host": Proof("proto_host_spi", ["proto_host_spi.sv"], ["host_props.sv"], cover=60),
     "core": Proof("proto_core", CORE, ["any_program.sv", "core_env.sv", "fifo_props.sv", "handshake_props.sv", "timer_props.sv"], cover=24, define="IN_CORE", search=False),
@@ -95,6 +98,9 @@ PROOFS = {
     "apart_all": Proof("rule_dict", ["rule_dict.sv"], ["apart_props.sv"], cover=40, define="APART_ALL", fails="u_apart.a_apart", engine="smtbmc bitwuzla"),      # rules that differ in all three, and a frame of two bytes
     "whole_once": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_ONCE", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # the rule is written once, from word 0 on
     "whole_lost": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv"], cover=12, define="WHOLE_LOST", fails="u_whole.w_empty", engine="smtbmc bitwuzla"),      # thread 0 writes into another slot in the same clock
+    "checked_blind": Proof("rule_dict", ["rule_dict.sv"], ["checked_props.sv"], cover=12, define="CHECKED_BLIND", fails="u_checked.k_empty", engine="smtbmc bitwuzla"),      # it does not read its words back
+    "damage_10": Proof("do_stream", ["do_stream.sv"], ["race_contract.sv", "stream_props.sv", "damage_props.sv"], cover=70, define="STREAM_ALONE -D DAMAGE_ALONE -D WITNESS -D DAMAGE_SIGNAL -D DAMAGE_ONLY -D DAMAGE_BITS=10", fails="u_damage.i_burst", engine="smtbmc bitwuzla"),      # a disturbance of ten bit times
+    "twin_full": Proof("twin_props", ["thread_bridge.sv", "proto_race.sv", "do_stream.sv"], ["twin_props.sv"], cover=24, define="TWIN_FULL", fails="t_bridge", engine="smtbmc bitwuzla"),      # a word found no room in one of them
     "reread_four": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=14, define="REREAD_FOUR", fails="u_reread.r_four", engine="smtbmc bitwuzla"),      # four words, and a pause between two of them
     "reread_slow": Proof("rule_dict", ["rule_dict.sv"], ["whole_props.sv", "reread_props.sv"], cover=16, define="REREAD_SLOW", fails="u_reread.r_again", engine="smtbmc bitwuzla"),      # word 0 is the same in both rules
     **{f"bridge_bug{b}": Proof("bridge_reference", ["proto_fifo.sv"], BRIDGE, cover=24, params={"BUG": b, "REG": reg, "STALL": stall}, fails=f"u_contract.{a}")
@@ -507,6 +513,17 @@ FAULTS = {                                     # title: (proof, file, old, new, 
     "a CRC is worth three points": ("joint", "proto_race.sv", "score[l] + (sure ? 4'd4 : 4'd1);", "score[l] + (sure ? 4'd3 : 4'd1);"),
     "the sender has points, too": ("joint", "proto_race.sv", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2] && !sends;", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2];"),
     "a good word is no sign of life": ("joint", "proto_race.sv", "wire   alive    = works[l] || bad[l]", "wire   alive    = (works[l] && lead[l]) || bad[l]"),
+    # what thread 1 must not change, two writers, and wrong bits on the way to the host
+    "what the sender says counts in the race": ("twin", "proto_race.sv", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2] && !sends;", "assign good[l]  = we[l] && (|d[l][1:0]) && !d[l][2];"),
+    "a byte of the sender is a sign of life of the receiver": ("twin", "proto_race.sv", "|| (push[l] && !full); ", "|| ((|push) && !full); "),
+    "the sender gets the next slot, too": ("twin", "proto_race.sv", "assign out[l]    = on && !sends && ", "assign out[l]    = on && "),
+    "bytes of the sender go into the ring of the receiver": ("twin", "do_stream.sv", "wire        add  = push[l] && !trip[l];", "wire        add  = (push[l] || push[1]) && !trip[l];"),
+    "a bad report waits while thread 1 takes a word": ("twin", "thread_bridge.sv", "(bad && !lead);     // also", "(bad && !lead && !taken);     // also"),
+    "a word that is taken leaves its mark to the next one": ("twin", "thread_bridge.sv", "hole <= miss || only ||", "hole <= miss || only || (taken && mem[rp[3:0]][8]) ||"),
+    "thread 1 writes into the slot of thread 0": ("checked", "rule_dict.sv", ": {slot[1], a[1][1:0]};", ": {slot[0], a[1][1:0]};"),
+    "in a conflict the word of thread 0 goes to the place of thread 1": ("checked", "rule_dict.sv", "w_at = we[0] ? {slot[0], a[0][1:0]} : {slot[1], a[1][1:0]};", "w_at = we[1] ? {slot[1], a[1][1:0]} : {slot[0], a[0][1:0]};"),
+    "the CRC of a frame begins with SLOT": ("damage", "do_stream.sv", "if (idx >= 4'd2) crc", "if (idx >= 4'd3) crc"),
+    "the CRC of a frame has no term x": ("damage", "do_stream.sv", "(crc8[7] ? 8'h07 : 8'h00)", "(crc8[7] ? 8'h05 : 8'h00)"),
     "the reset ends a clock early": ("chip", "proto_rst_sync.sv", "{s1, 1'b1}", "{1'b1, 1'b1}"),
 }
 

@@ -32,6 +32,9 @@
 `ifdef TOLD_ALONE                           // and told_props.sv
 `define NO_REACH
 `endif
+`ifdef DAMAGE_ALONE                         // and damage_props.sv
+`define NO_REACH
+`endif
 `ifdef LEADS_ALONE                          // and leads_props.sv
 `define NO_REACH
 `endif

@@ -1576,6 +1576,77 @@ async def test_a_rule_that_is_read_while_it_is_replaced(dut):
     assert len(seen) == 6 and all(seen.values()), f"not exercised: {[k for k, v in seen.items() if not v]}"
 
 
+@cocotb.test()
+async def test_two_writers(dut):
+    """formal/checked_props.sv on the chip: thread 1 replaces a rule while thread 0 writes into other slots, as often as in every clock, and wins each conflict.  If thread 1 reads each word back and writes it again until it is there, its slot is
+    empty or has the whole new rule from then on; if it does not, a word is missing."""
+    rng, ls, seen = random.Random(f"writers-{SHARD}"), await begin(dut), Counter()
+    words, mine = ("rule_d", "rule_n", "rule_line", "rule_frame"), rng.randrange(8)
+    for n in range(40):
+        checked, old, new = n % 4 != 3, list(ls.emu.rules.slots[mine]), [rng.randrange(1, 1 << 16) for _ in range(4)]
+        other = f"sput race, RACE_SLOT | {(mine + rng.randrange(1, 8)) % 8} << 8\n" + "".join("nop\n" * rng.choice((0, 0, 1, 2, rng.randrange(6))) + f"sput {rng.choice(words)}, {rng.getrandbits(16)}\n" for _ in range(20))
+        source = f"sput race, RACE_SLOT | {mine} << 8\n" + "".join(
+            f"l{i}: sput {w}, {v}\n" + (f"sget x, {w}\nxor x, x, {v}\nbne x, 0, l{i}\n" if checked else "nop\n") for i, (w, v) in enumerate(zip((*words, "rule_d"), (0, *new[1:], new[0]))))
+        for t, src in enumerate((other, source)):
+            await ls.clock(run=0)
+            await ls.load(t, asm.assemble(src + "halt").words[0])
+        await ls.clock(run=3)
+        half = False
+        while not all(th.halted for th in ls.emu.th):
+            await ls.clock()
+            now = list(ls.emu.rules.slots[mine])
+            half |= bool(now[0]) and now not in (old, new)
+            assert ls.emu.cycle < 1_000_000
+        now = list(ls.emu.rules.slots[mine])
+        assert not checked or (not half and now == new), f"{now}, and the rule is {new}"
+        seen["checked" if checked else "half a rule" if half else "a word is missing" if now != new else "lucky"] += 1
+    dut._log.info(f"{ls.compared} clocks compared, {dict(seen)}")
+    assert seen["checked"] == 30 and seen["half a rule"] >= 2, f"a writer that does not look has to fail, or the other one proves nothing: {dict(seen)}"
+
+
+@cocotb.test()
+async def test_whatever_thread_1_does(dut):
+    """formal/twin_props.sv on the chip: the same race with a bridge again and again, each time out of a reset, and thread 1 does something else each time.  uo6 is the same in every clock.  So are the words that go into the bridge, unless it
+    was full.  Without a bridge thread 1 is a receiver itself, and then uo6 is another one."""
+    rng = random.Random(f"twin-{SHARD}")
+    noise = "".join(rng.choice(("sput do, 0x5A\n", "sput race, RACE_GOOD\n", "sput race, RACE_BAD\n", "sget y, bridge\n", f"sput race, RACE_SLOT | {rng.randrange(8)} << 8\n", "sput rule_d, 77\n", "sput baud, 3\n", "sput bridge, 1\n"))
+                    for _ in range(50))
+    others = {"takes all": "l: sget x, bridge\njmp l", "takes now and then": "mov per, 7\ntstart\nl: wait tick\nsget x, bridge\njmp l", "takes nothing": "l: jmp l", "says anything": f"l: {noise}jmp l", "says that all is good": "l: sput do, 0x77\nsput race, RACE_GOOD\njmp l"}
+    seen = Counter()
+    for n in range(2):
+        size, per = rng.randrange(1, 6), rng.randrange(8, 14)
+        order = "RACE_ON | RACE_BRIDGE"
+        receiver = (f"sput race, {{}}\nmov per, {per}\ntstart\nr: mov z, {rng.randrange(9, 20)}\no: mov x, {size}\nb: wait tick\nsput do, y\nadd y, y, 1\ndjnz x, b\nsput race, RACE_GOOD\ndjnz z, o\n"
+                    + "wait tick\nsput do, 0xEE\nsput race, RACE_BAD\n" * rng.randrange(1, 4) + "jmp r")
+        lines, stores = {}, {}
+        for name, source in (*others.items(), ("takes all, no bridge", others["takes all"]), ("another receiver, no bridge", others["says that all is good"])):
+            ls = await begin(dut, f"sput baud, 1\n{CLOCKED_RULES}\nhalt")
+            await ls.clock(run=1)
+            for _ in range(20):
+                await ls.clock()
+            await ls.clock(run=0)
+            for t, src in enumerate((receiver.format("RACE_ON" if "no bridge" in name else order), ("" if "no bridge" not in name else "sput race, RACE_ON\n") + source)):
+                await ls.load(t, asm.assemble(src).words[0])
+            await ls.clock(run=3)
+            line, store, full = [], [], False
+            for _ in range(2500):
+                await ls.clock()
+                b = ls.emu.race.bridge
+                line.append(int(dut.uo_out.value) >> 6 & 1)
+                full |= b.level == 16
+                store.append((b.wp, b.cp, b.vp, b.cut, b.hole))
+            lines[name], stores[name] = line, None if full else store
+            seen["full"] += full
+            seen["compared"] += ls.compared
+        first = lines["takes all"]
+        assert 0 in first[first.index(1):] and all(lines[name] == first for name in others), f"uo6 depends on thread 1: {[name for name in others if lines[name] != first]}"
+        calm = [stores[name] for name in others if stores[name]]
+        assert stores["takes all"] and len(calm) >= 2 and all(s == calm[0] for s in calm), "what goes into the bridge depends on when thread 1 takes it"
+        seen["another line without a bridge"] += lines["another receiver, no bridge"] != lines["takes all, no bridge"]
+    dut._log.info(f"{dict(seen)}")
+    assert seen["full"] >= 2 and seen["another line without a bridge"] == 2, f"not exercised: {dict(seen)}"
+
+
 def lost_twice(fill, late, bit):
     """Thread 0 leads with an object of `fill` bytes in the frame that is fixed just before it loses, and the rest of 16 bytes behind it.  Thread 1 has 14 good bytes, takes over `late` clocks after its start, and loses at once."""
     good = "sput race, RACE_GOOD\n"

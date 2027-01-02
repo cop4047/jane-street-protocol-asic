@@ -448,6 +448,7 @@ on `ui0` and `ui1`. A role that no pin has reads as 0 before the inversion. More
 * If the bytes of a lane come at least 26 bits of `uo6` apart, in objects of up to 8 bytes with their CRC, only the first frame of a lead can have bit 3. docs/FIRMWARE.md has the numbers for larger ones. If they come faster for a while, and then no faster than that, only the first three frames behind the burst can have it (proven: `settle`).
 * A frame has 9 bytes besides its payload. Its contents are fixed when SLOT begins; objects that arrive later go together into the next one.
 * A frame without a payload has bit 1 or bit 3, and one with bit 4 has at least two bytes or bit 3. Any other one was damaged on its way, also if its CRC fits.
+* The CRC notices every disturbance of `uo6` whose wrong data bits all lie within 9 bit times, and every odd number of wrong bits, but for those in LEN (proven: `damage`).
 * **The frames of two leads never mix.** A lead is a frame with bit 0, others of the same lane, SLOT, DO_ID and mode, and one with bit 1; only then comes the next one with bit 0. So a host can open something with bit 0 and close it with bit 1. A bit 0 while something is open means that the race has ended in between, or that a frame was damaged on its way.
 * If the race ends, a frame that is being sent breaks off. The parser finds the next one. A serial port is in step again after ten bits of rest behind the beginning of the next race, wherever it was; a first frame that comes earlier can be lost. Nothing in the chip sees to this rest.
 * Outside of a race `uo6` is an output of the programs: 0 after a reset, and `rules.s`, `race.s` and `bridge.s` do not set it. A serial port takes that for a break, or for bytes without a stop bit. A host ignores them, or a program says `hi uo6` before.
@@ -474,7 +475,7 @@ A FIFO of 16 words from thread 0 to thread 1. With it one thread receives a prot
 
 ### A race with a bridge
 
-`RACE_ON | RACE_BRIDGE` begins a race in which **only thread 0 receives**. It runs `race.s` as before, with all the even slots, the watchdog and the restarts, and its data objects leave on `uo6` as before. Thread 1 sends.
+`RACE_ON | RACE_BRIDGE` begins a race in which **only thread 0 receives**. It runs `race.s` as before, with all the even slots, the watchdog and the restarts, and its data objects leave on `uo6` as before. Thread 1 sends. However slow it is, and whatever it says about words of its own, `uo6` and what thread 0 reads in `race` stay the same in every clock (proven: `twin`).
 
 * What thread 0 receives (`do`) also goes into the bridge. **An object crosses as a whole or not at all**: a good report takes its CRC of 8 or 16 bits off and marks its last byte, a bad one takes the object back. What was found good waits until the slot leads. Until then a single bad report throws all of it away, and so does the end of the slot's try.
 * An object that has no room is lost as a whole, so it can have up to 16 bytes, with its CRC. The word behind anything that did not cross has bit 14. So has the first word behind a bad report, a lost lead, a change of the receiver's slot and the end of the race, also if no byte was waiting then: the signal may have had one that nobody could receive.

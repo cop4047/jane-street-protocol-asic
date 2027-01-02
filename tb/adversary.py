@@ -19,6 +19,7 @@ specification allows, and says what still has to be true.
                     both start again, without a reset.  Nothing of the life before may come out, neither on uo6 nor on the other side, and everything has to work as the first time
     hostile_load    the host replaces rules with examples/rules.s again and again, stops in the middle of a load and begins another one, while thread 1 reads the same slots word by word.  It must never get a rule
                     that the host has not sent, and never an older one behind a newer one
+    hostile_writers the host replaces rules through both threads at once, each in slots of its own.  Thread 0 wins every conflict and thread 1 is not told, so it reads each word back.  No slot may ever hold half a rule
     hostile_burst   examples/race.s and a device that sends much faster than uo6 can tell it, and then again slowly enough, by the table of docs/FIRMWARE.md.  Bytes are lost, but each hole is told, and from the fourth
                     frame behind a burst on nothing is missing
     stalled_host    good frames, but the host stops reading for a while.  What was damaged by that must not be called good, and then all is well again
@@ -1557,6 +1558,82 @@ class HostileLoad(Scenario):
             assert words is None or final[slot] == words, f"slot {slot}: {final[slot]} at the end, and the last load was {words}"
 
 
+# A writer for thread 1 beside rules.s in thread 0: docs/HOST.md, "Replace a rule".  Nine bytes from the host, as for rules.s.  A word that has lost against thread 0 is not there when it is read back, and is written again
+CHECKED = """
+        .thread 1
+slot:   pull x
+        shl x, x, 8
+        or x, x, RACE_SLOT
+        sput race, x
+""" + "".join(f"        pull {r}\n        pull x.h\n        or {r}, {r}, x\n" for r in ("y", "z", "isr", "osr")) + """
+empty:  sput rule_d, 0
+        sget x, rule_d
+        bne x, 0, empty
+""" + "".join(f"{w}_:   sput {w}, {r}\n        sget x, {w}\n        xor x, x, {r}\n        bne x, 0, {w}_\n" for w, r in (("rule_n", "z"), ("rule_line", "isr"), ("rule_frame", "osr"), ("rule_d", "y"))) + "        jmp slot\n"
+
+
+class HostileWriters(Scenario):
+    limit = 200_000
+    source = CHECKED
+
+    def __init__(self, loads, seed, push_rate=1.0):
+        """loads: for each thread [(slot, four words)], and no slot is in both lists."""
+        super().__init__([("rules.s", None)], seed, push_rate)
+        self.words[1] = asm.assemble(self.source).words[1]
+        self.ends = [deque(), deque()]                     # [(bytes that are still to be sent when the rule can be seen, slot, words)]
+        self.final, self.settle, self.seen = {}, 400, Counter()
+        self.history, self.at = {s: [] for some in loads for s, _ in some}, Counter()
+        for t, some in enumerate(loads):
+            for slot, words in some:
+                data = HostileLoad.bytes_of(slot, words)
+                self.to_chip[t].extend(data[9:] if t else data)
+                self.final[slot] = words
+            left = len(self.to_chip[t])
+            for slot, words in some:
+                left -= 9 if t else 18
+                self.ends[t].append((left if t else left + 6, slot, words))          # rules.s has written words 1 to 3 already when rule_d comes for the second time
+
+    def wires(self, uo, uio, oe):
+        return 0xFF, 0xFF
+
+    def writes(self, e, t):
+        w = self.words[t][e.th[t].pc] if e.run[t] and e.th[t].pc < len(self.words[t]) else 0
+        return w >> 27 == 0b11001 and (w >> 25 & 1) << 4 | w >> 16 & 15 in range(16, 20)      # sput rule_d to rule_frame
+
+    def host(self, e):
+        for slot, known in self.history.items():           # in every clock, so wherever the writing could stop
+            now = e.rules.slots[slot]
+            if now[0]:
+                assert list(now) in known[max(self.at[slot] - 1, 0):], f"slot {slot} has half a rule, or an old one again: {now}"
+                self.at[slot] = known.index(list(now)) + 1
+        self.seen["both write"] += self.writes(e, 0) and self.writes(e, 1)
+        h = super().host(e)
+        for t in range(2):
+            while self.ends[t] and len(self.to_chip[t]) <= self.ends[t][0][0]:
+                _, slot, words = self.ends[t].popleft()
+                self.history[slot].append(words)
+                self.seen["rules"] += 1
+        return h
+
+    def done(self):
+        if any(self.to_chip):
+            return False
+        self.settle -= 1
+        return self.settle <= 0
+
+    def check(self, e):
+        for slot, words in self.final.items():
+            assert list(e.rules.slots[slot]) == words, f"slot {slot}: {e.rules.slots[slot]}, and the last load was {words}"
+
+
+def hostile_writers(rng, seed, wide):
+    slots = rng.sample(range(8), 8)
+    split, rates = rng.randrange(1, 8), rng.sample(range(1, 1 << 16), 600)
+    loads = [[(rng.choice(some), [rates.pop()] + [rng.choice((0, 0xFFFF, rng.getrandbits(16), rng.getrandbits(16))) for _ in range(3)]) for _ in range(n)]
+             for some, n in ((slots[:split], rng.randrange(60, 200 if wide else 90)), (slots[split:], rng.randrange(120, 300 if wide else 180)))]
+    return HostileWriters(loads, seed, rng.choice((1.0, 1.0, .6)))
+
+
 # docs/FIRMWARE.md, "How fast uo6 has to be".  Bytes of an object: bits of uo6 from one byte to the next
 ENOUGH = {8: 26, 9: 29, 10: 34, 11: 41, 12: 57, 13: 103}
 
@@ -1689,7 +1766,7 @@ def hot_shift(rng, seed, wide):
     return HotShift(round(log_uniform(rng, 200_000, 2_000_000)), plan, seed)
 
 
-KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target, hostile_stop, hostile_load, hostile_burst)}
+KINDS = {f.__name__: f for f in (unknown_baud, noisy_edges, line_storm, hostile_learner, hot_shift, malformed_do, hostile_race, stalled_host, hostile_bridge, hostile_rules, hostile_target, hostile_stop, hostile_load, hostile_writers, hostile_burst)}
 
 
 def draw(kind, seed, wide=False):

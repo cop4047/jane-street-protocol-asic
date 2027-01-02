@@ -749,6 +749,31 @@ def test_nobody_reads_half_a_rule():
     assert not missed, "not noticed"
 
 
+BROKEN_WRITERS = {
+    "thread 1 reads nothing back": lambda m: m.setattr(adv.HostileWriters, "source", "\n".join(line for line in adv.CHECKED.split("\n") if "bne" not in line)),
+    "it does not make the slot empty first": lambda m: m.setattr(adv.HostileWriters, "source", adv.CHECKED.replace("sput rule_d, 0", "nop").replace("bne x, 0, empty", "nop")),
+}
+
+
+def writers_fail(job):
+    name, seed = job
+    with pytest.MonkeyPatch.context() as m:
+        if name:
+            BROKEN_WRITERS[name](m)
+        s = adv.draw("hostile_writers", seed)
+        return why(s), s.seen
+
+
+def test_two_writers_do_not_harm_each_other():
+    """The controls of `hostile_writers`.  The two have to meet in one clock, often, or there is nothing to lose."""
+    jobs = [(name, seed) for name in ("", *BROKEN_WRITERS) for seed in range(8)]
+    results = dict(zip(jobs, parallel(writers_fail, jobs)))
+    assert not [reason for (name, _), (reason, _) in results.items() if not name and reason], "it has to pass as it is, or a failure means nothing"
+    assert all(seen["both write"] >= 5 for (name, _), (_, seen) in results.items() if not name), [dict(s) for _, s in results.values()]
+    missed = [(name, s) for name in BROKEN_WRITERS for s in range(8) if "half a rule" not in results[name, s][0]]
+    assert not missed, "not noticed"
+
+
 def test_what_the_learner_makes_of_a_known_link():
     """It cannot see the order of the bits.  So a link whose lowest bit comes first, which a rule in the dictionary describes, can come out with its bits reversed behind a storm, from slot 7."""
     rule = Rule(20, ("clock", "data", "frame"), 4, "clocked")
@@ -830,6 +855,46 @@ def test_an_odd_number_of_wrong_bits_and_a_short_burst():
     for bits in bursts + odd:
         if not set(bits) & set(LEN_BITS):
             assert not do_parser.Parser().feed(flipped(raw, bits)), bits
+
+
+def within(bits, after):
+    """Every pattern of wrong data bits in a byte and the next one whose first and last one are within `bits` bit times of uo6.  The line sends the lowest bit first, and between the two bytes are a stop bit and a start bit, which are right.
+    after: whether there is a next one that may be wrong."""
+    for low in range(8):
+        for rest in range(1 << 7 - low):
+            one = (rest << 1 | 1) << low
+            yield one, 0
+            room = bits - (10 - low)                         # bits of the next byte
+            if after and room > 0:
+                for two in range(1, 1 << room):
+                    yield one, two
+
+
+def test_a_disturbance_of_the_wire():
+    """formal/damage_props.sv: wrong bits that lie within 9 bit times of uo6 are always noticed, for a frame of any length and with a byte boundary anywhere, and of those within 10 two kinds are not.  These are neighbours on the wire.
+    The CRC takes the bits of a byte the other way round, so this is not what test_an_odd_number_of_wrong_bits_and_a_short_burst says."""
+    rng = random.Random(5)
+    for size in (0, 1, 16):
+        raw = do_parser.DataObject(0x21, 2, 1, 0x4321, bytes(rng.getrandbits(8) for _ in range(size))).to_bytes()
+        for at in range(2, len(raw)):
+            if at == 7:                                    # LEN
+                continue
+            after = at + 1 < len(raw) and at + 1 != 7
+            for bits, known in ((9, set()), (10, {(0x6C, 0x03), (0xD8, 0x06)} if after else set())):
+                through = set()
+                for one, two in within(bits, after):
+                    wrong = bytearray(raw)
+                    wrong[at] ^= one
+                    if two:
+                        wrong[at + 1] ^= two
+                    if not do_parser.crc8(wrong[2:]):       # the whole parser is slower, and has its say below
+                        through.add((one, two))
+                assert through == known, (size, at, bits)
+                for one, two in known:
+                    wrong = bytearray(raw)
+                    wrong[at] ^= one
+                    wrong[at + 1] ^= two
+                    assert bool(do_parser.Parser().feed(bytes(wrong))) == (wrong[3] <= 7), "a slot above 7 is refused all the same"
 
 
 def test_damage_is_what_it_says():

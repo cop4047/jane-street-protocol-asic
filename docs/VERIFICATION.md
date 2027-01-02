@@ -17,13 +17,13 @@ and the RTL on purpose.
 | `make record LAYOUT=dir` | the same netlist while the programs of `examples/` run, typical corner | the same checks; it counts the edges of every net, from which `scripts/power.tcl` gets the power and `scripts/ir_drop.tcl` the voltage drop. With `KEEP=1` the edges themselves stay, for `scripts/peak_drop.py`, and `RECORD_CORNER=fast` takes that corner |
 | `make lint` | the RTL | Verilator `-Wall`, no warning |
 | `make area` | the netlist | area, cells, latches, longest path, and the exact number of flip-flops |
-| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, also for the side that sends, a host that stops and starts again at bad moments, rules that are replaced while a program reads them, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
+| `make adversarial` | what no limit promises: unknown rates, the learner behind a hostile line, bouncing edges, noise, a protocol change in the middle of a bit, a race behind noise and devices that are cut off, the same with the bridge while the other side changes its protocol, a dictionary of wrong rules, also for the side that sends, a host that stops and starts again at bad moments, rules that are replaced while a program reads them, two threads that both replace rules, damaged binary frames | the model in every clock, and what is still owed then; `tb/adversary.py` |
 | `make formal` | FIFO, timer, rational time base, waits, handshakes, ALU, branches, and what an event does to pins, shift registers, line codes and CRC, for any program; host link and top level; CRC hunter, dictionary, the rules of the race, the data objects, the bridge; that the numbers of the learner are always usable | properties written from docs/ISA.md, by induction; `formal/run.py` |
 | `make fuzz` | thousands of random boards on the model alone | the devices of `board.py` |
 | `make mutate` | every instruction of `examples/`, changed | the scenarios have to notice |
 | `make mutate-rtl` | every operator of `src/`, changed; signals of the other thread or lane; wires that are a clock late; every wire between two modules, tied to 0 and to 1 | the RTL tests have to notice |
 
-`python3 -m pytest tests` covers the assembler, the model and the programs on the model, and that Tiny Tapeout, LibreLane, the simulator and the synthesis scripts are given the same source files.
+`python3 -m pytest tests` covers the assembler, the model and the programs on the model, the way from the pins of the RTL to the parser, the demo and the visualizer (`test_e2e_pipeline.py`, with Icarus Verilog), and that Tiny Tapeout, LibreLane, the simulator and the synthesis scripts are given the same source files.
 
 The proofs, the hostile stimuli and what they have shown: [ARCHITECTURE_WHITEPAPER.md](ARCHITECTURE_WHITEPAPER.md).
 
@@ -428,12 +428,27 @@ model and goes there on the RTL. `test_words_of_a_program_in_front_of_a_race` ha
 the learner fills it. `test_words_of_a_program_in_front_of_a_race` goes on behind a mark that is missing, also if the first object of the race is bad. The proofs are `told`, `agree` and `taker`.
 
 **The beginning and the end of things.** `test_what_waits_for_the_win` begins a race with a bridge and sends at once: what fits before the rules lead arrives whole, and one byte more per object costs at least one of them, which is told. Then the same without a pause, in eight phases between the two threads; this test corrected a limit that had been written down too small.
-`test_bits_too_many_at_the_ends_of_a_frame` lets a program check frames by each of the 16 CRCs, with equal bits too many or too few in front and behind, and goes to 31, 127 and 254 of them and one less; the periods of the CRC-16 are counted in `tests/test_race.py`. And each race of `tb/board.py` looks at the order of its frames now (`out_of_turn`), on the RTL as well:
+`test_bits_too_many_at_the_ends_of_a_frame` lets a program check frames by each CRC that a rule can have, four polynomials with and without `+ones` and `+inv`, with equal bits too many or too few in front and behind, and goes to 31, 127 and 254 of them and one less; the periods of the CRC-16 are counted in `tests/test_race.py`. And each race of `tb/board.py` looks at the order of its frames now (`out_of_turn`), on the RTL as well:
 no frame stands in the middle of another lead. Six broken models are its controls, two of them behind a hostile line. One of these had to be replaced, because it stopped the lane, so that the attack failed for another reason than the one it was there for. The proofs are `early`, `dict` and `leads`.
 
 **Behind a limit that was broken.** `test_three_frames_behind_a_burst` lets a signal be too fast for a while, and then just slow enough: the last frame that tells of a loss is the third one at most, and there are bursts that need all three. `test_thread_1_stands_still_for_once` does the same with the bridge: thread 1 takes nothing until bytes are lost, and then one word between any two bytes.
 With objects of 1, 8 and 15 bytes nothing is lost any more, with 16 it is. `test_two_rules_and_one_frame` lets two rules race that differ only in the inversion of the data, the first value of the CRC or its inversion: the right one wins, in lane 1, but for the one length where nobody can tell, and then lane 0 wins with the wrong one. The proofs are `settle`, `again` and `apart`, and the demo compares such rules, too.
 The attack `hostile_burst` goes all the way, with `race.s` and the parser behind `uo6`. Its controls are a byte that finds no room and is not told, one that is pushed out and not told, a ring that refuses the next object as well, and a signal twice as fast as the table allows.
+
+**Two writers, a sender that misbehaves, and the wire.** `test_two_writers` lets thread 0 write words as often as in every clock while thread 1 replaces a rule in another slot and reads each word back: 30 times of 30 in each run the slot is empty or whole. Without reading back a rule is left half in some of the ten others, or the test fails. `test_whatever_thread_1_does` runs one race with a bridge five times out of a reset, with five programs in thread 1, and compares `uo6` clock by clock.
+`test_a_disturbance_of_the_wire` tries all wrong data bits within 9 and within 10 bit times, at every place of frames of three lengths. The proofs are `checked`, `twin` and `damage`.
+
+## From the pins to the three programs
+
+`tests/test_e2e_pipeline.py` has no model and no cocotb in it. `tb/pipe.v` runs the files of `src/` in Icarus; a host loads the programs and the rules over SPI, devices talk on `ui0` to `ui3`, and the bytes come from `uo6`.
+
+* **The demo judges the RTL.** The chip of `scripts/demo_cli.py` is replaced by one with the RTL behind it, and its `stream` runs as it is: eight rules, four devices, the last one by a rule that is in no slot. Every check of the demo has to pass. Its capture then goes through the command lines of `toolchain/do_parser.py` and `tools/protocol_visualizer.py`, which have to find the same frames, field by field, and in them the last quarter of what each device has said. This takes a little over a minute.
+* **The visualizer reads the recording of the simulator**, a VCD of the pins. It has to find the same frames as the parser, and one framing error, which is right: `uo6` is 0 until the race begins, and a serial port takes that for a break.
+* Each time in a short race has to lie, to the microsecond, in the time in which its device was talking.
+* Four mistakes in the RTL have to arrive at the other end, each as what it is: a CRC without one term, a wrong bit in the ring, a clock that stands still, and frames that never say that they have more than one object.
+* **It is narrow.** No bridge, no CRC but two, no word of 16 bits. The second model named 14 mistakes in the three units and the dictionary that this test would pass, and was asked for just that. One of them, the flag for more than one object, is the fourth control now. The others are for the proofs of the units: each of the 14 breaks one.
+
+`drain`, which tells how long a lane that has lost is held, is the one net that is not a pin; the demo measures it.
 
 ## AI-assisted verification, and what is new in the architecture
 

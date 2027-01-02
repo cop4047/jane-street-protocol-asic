@@ -1110,6 +1110,120 @@ def test_pulse_width_joint_tx_rx_threshold_guard_and_non_ui03_race_compat():
         assert c.validation.passed, c.validation.errors
 
 
+def test_race_compatibility_pin_role_mismatch_and_speed_limits_plus_manchester_race():
+    """Verify race_compatible enforces exact pin_roles alignment with spec.pins and race.s
+    speed budgets (>=5 clks/half-bit SPI, >=4 clks/half-bit Manchester), and verify compiled
+    Manchester+CRC dictionary rules win examples/race.s end-to-end."""
+    import do_parser
+
+    # Mismatched explicit pin_roles or speeds beyond race.s budget must report race_compatible = False
+    for spec in (
+        {
+            "protocol": "uart",
+            "timing": {"bit_rate_hz": 1_000_000},
+            "pins": {"tx": "uo0", "rx": "ui0"},
+            "dictionary": {"pin_roles": ["-", "data"]},
+        },
+        {
+            "protocol": "spi",
+            "timing": {"bit_rate_hz": 2_000_000},
+            "pins": {"rx": "ui0", "rx_sck": "ui1", "rx_cs": "ui2"},
+            "dictionary": {"mode": "clocked", "pin_roles": ["clock", "data", "frame"]},
+        },
+        {"protocol": "spi", "timing": {"symbol_clocks": 4}},  # 7.5 MHz SPI exceeds race.s 5-clk half-bit budget
+        {"protocol": "manchester", "timing": {"symbol_clocks": 3}},  # 10 MHz Manchester exceeds race.s 4-clk half-bit budget
+    ):
+        c = sc.compile_spec(spec, validate=False)
+        assert c.dictionary.race_compatible is False, spec
+
+    # Boundary speeds that DO fit race.s (6 MHz SPI = 5 clks/half-bit, 7.5 MHz Manchester = 4 clks/half-bit)
+    assert sc.compile_spec({"protocol": "spi", "timing": {"symbol_clocks": 5}}, validate=False).dictionary.race_compatible is True
+    assert sc.compile_spec({"protocol": "manchester", "timing": {"symbol_clocks": 4}}, validate=False).dictionary.race_compatible is True
+
+    # End-to-end Manchester + CRC-8 dictionary integration with examples/race.s
+    pay = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+    c_m = sc.compile_spec(
+        {
+            "name": "race_manch_crc8",
+            "protocol": "manchester",
+            "timing": {"symbol_clocks": 4},
+            "framing": {"bits_per_word": 8, "bit_order": "lsb", "words_per_frame": 2, "crc": "crc8"},
+            "dictionary": {"slot": 0, "do_id": 0x55, "pin_roles": ["DATA"]},
+            "validation": {"payload": pay},
+        },
+        validate=True,
+    )
+    assert c_m.dictionary.race_compatible is True
+    assert c_m.dictionary.rules_map["2_pin_role_map"] == ["data", "-", "-", "-"]
+    assert c_m.validation.passed, c_m.validation.errors
+
+    emu_tx = emu_model.Emu()
+    emu_tx.load(0, c_m.program.words[0])
+    emu_tx.start(0)
+    idx, wire = 0, []
+    for _ in range(4000):
+        while idx < len(pay) and not emu_tx.tx[0].full:
+            emu_tx.host_push(0, pay[idx])
+            idx += 1
+        wire.append(emu_tx.uo_out & 1)
+        emu_tx.step()
+    wire += [0] * 600
+
+    race_src = open(os.path.join(ROOT, "examples", "race.s"), encoding="utf-8").read()
+    race_prog = asm.assemble(race_src, defines={"AUTO": 0})
+    emu_rx = emu_model.Emu()
+    emu_rx.rules.slots[0] = list(c_m.dictionary.words)
+    emu_rx.load(0, race_prog.words[0])
+    emu_rx.load(1, race_prog.words[1])
+    emu_rx.start(0)
+    emu_rx.start(1)
+    uo6 = []
+    for b in wire:
+        emu_rx.step(ui_in=b)
+        uo6.append((emu_rx.uo_out >> 6) & 1)
+    for _ in range(3000):
+        emu_rx.step(ui_in=0)
+        uo6.append((emu_rx.uo_out >> 6) & 1)
+
+    line = uo6[uo6.index(1) :]
+    decoded, t = [], 1
+    while (t := next((i for i in range(t, len(line)) if line[i - 1] and not line[i]), len(line))) + 200 <= len(line):
+        bits = [line[t + i * 20 + 10] for i in range(10)]
+        if not bits[0] and bits[9]:
+            decoded.append(sum(b << i for i, b in enumerate(bits[1:9])))
+        t += 191
+    frames = do_parser.Parser().feed(bytes(decoded))
+    assert frames and any(f.won for f in frames)
+    assert all(f.slot == 0 and f.do_id == 0x55 for f in frames)
+    assert bytes(pay) in b"".join(f.payload for f in frames)
+
+
+def test_pulse_width_reset_and_consistent_timing_normalization():
+    """Verify pulse_width reset_ns/reset_us edge values (None, 0, '0', consistent pair)
+    and consistent multi-field timing specs for non-pulse-width protocols."""
+    for extra in (
+        {"reset_us": None},
+        {"reset_ns": None, "reset_us": None},
+        {"reset_us": "0"},
+        {"reset_ns": 50_000, "reset_us": 50},
+    ):
+        spec = {
+            "protocol": "pulse_width",
+            "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, **extra},
+            "validation": {"payload_hex": "a5"},
+        }
+        c = sc.compile_spec(spec, validate=False)
+        want_rst = 50_000 if extra.get("reset_us") == 50 else 0
+        assert c.spec.timing["reset_ns"] == want_rst
+
+    # Consistent multi-field UART timing passes
+    c_u = sc.compile_spec(
+        {"protocol": "uart", "timing": {"bit_rate_hz": 1_000_000, "bit_period_ns": 1000, "symbol_clocks": 60}},
+        validate=False,
+    )
+    assert (c_u.tx_pll.n, c_u.tx_pll.d) == (1, 60)
+
+
 # ------------------------------------------------------------------ Pure-Python YAML fallback & error handling
 def test_simple_yaml_fallback_parser():
     yaml_text = """
@@ -1262,6 +1376,41 @@ validation: {}
                 "validation": {"payload": [0x55] * 256},
             },
             "cannot exceed 255 words",
+        ),
+        (
+            {
+                "protocol": "pulse_width",
+                "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "reset_us": False},
+            },
+            "reset_us must be numeric",
+        ),
+        (
+            {
+                "protocol": "pulse_width",
+                "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "reset_us": -5},
+            },
+            "reset_us cannot be negative",
+        ),
+        (
+            {
+                "protocol": "pulse_width",
+                "timing": {"t0h_ns": 400, "t0l_ns": 850, "t1h_ns": 800, "t1l_ns": 450, "reset_ns": 50000, "reset_us": 100},
+            },
+            "reset_ns .* conflicts with reset_us",
+        ),
+        (
+            {
+                "protocol": "uart",
+                "timing": {"bit_rate_hz": 1_000_000, "bit_period_ns": 500},
+            },
+            "conflicts with",
+        ),
+        (
+            {
+                "protocol": "spi",
+                "timing": {"symbol_clocks": 10, "bit_rate_hz": 2_000_000},
+            },
+            "conflicts with",
         ),
     ],
 )

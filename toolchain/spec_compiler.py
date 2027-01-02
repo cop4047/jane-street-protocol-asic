@@ -460,6 +460,18 @@ def _to_fraction(val, what):
     return frac
 
 
+def _to_nonneg_fraction(val, what):
+    if isinstance(val, bool) or not isinstance(val, (int, float, str, Fraction)):
+        raise SpecError(f"{what} must be numeric, got {val!r}")
+    try:
+        frac = Fraction(str(val)) if isinstance(val, float) else Fraction(val)
+    except (ValueError, ZeroDivisionError) as e:
+        raise SpecError(f"invalid {what} '{val}': {e}") from None
+    if frac < 0:
+        raise SpecError(f"{what} cannot be negative, got {val}")
+    return frac
+
+
 def normalize_spec(raw):
     """Validate and normalize a raw dict into a ProtocolSpec."""
     if not isinstance(raw, dict):
@@ -618,15 +630,15 @@ def normalize_spec(raw):
                 raise SpecError("bit_rate_hz conflicts with bit_period_ns / t0h+t0l")
         min_gap = min(t0h_ns, t1h_ns, abs(t1h_ns - t0h_ns), t0l_ns, t1l_ns)
         tol_ns = _to_fraction(timing["tolerance_ns"], "tolerance_ns") if "tolerance_ns" in timing else min_gap / 2
-        reset_ns = Fraction(0)
-        if "reset_ns" in timing and timing["reset_ns"] not in (None, 0):
-            reset_ns = _to_fraction(timing["reset_ns"], "reset_ns")
-        elif "reset_us" in timing and timing["reset_us"] not in (None, 0):
-            reset_ns = _to_fraction(timing["reset_us"], "reset_us") * 1000
-        elif timing.get("reset_ns", 0) == 0 and timing.get("reset_us", 0) == 0:
-            reset_ns = Fraction(0)
-        else:
-            raise SpecError("reset_us/reset_ns cannot be negative")
+        has_rns = "reset_ns" in timing and timing["reset_ns"] is not None
+        has_rus = "reset_us" in timing and timing["reset_us"] is not None
+        rns = _to_nonneg_fraction(timing["reset_ns"], "reset_ns") if has_rns else None
+        rus_ns = _to_nonneg_fraction(timing["reset_us"], "reset_us") * 1000 if has_rus else None
+        if rns is not None and rus_ns is not None and rns != rus_ns:
+            raise SpecError(
+                f"reset_ns ({float(rns)} ns) conflicts with reset_us ({float(rus_ns)} ns)"
+            )
+        reset_ns = rns if rns is not None else (rus_ns if rus_ns is not None else Fraction(0))
         timing = {
             "t0h_ns": t0h_ns,
             "t0l_ns": t0l_ns,
@@ -639,19 +651,30 @@ def normalize_spec(raw):
             "prefer_compact": bool(timing.get("prefer_compact", False)),
         }
     else:
-        if "symbol_clocks" in timing:
+        derived = []
+        if timing.get("symbol_clocks") is not None:
             sym_clks = _to_fraction(timing["symbol_clocks"], "symbol_clocks")
-            bit_clks = sym_clks * 2 if protocol in ("clocked", "manchester") else sym_clks
-            bit_rate_hz = Fraction(clock_hz) / bit_clks
-        elif "bit_rate_hz" in timing:
-            bit_rate_hz = _to_fraction(timing["bit_rate_hz"], "bit_rate_hz")
-            bit_clks = Fraction(clock_hz) / bit_rate_hz
-        elif "bit_period_ns" in timing:
+            b_clks = sym_clks * 2 if protocol in ("clocked", "manchester") else sym_clks
+            derived.append(("symbol_clocks", b_clks, Fraction(clock_hz) / b_clks))
+        if timing.get("bit_rate_hz") is not None:
+            b_rate = _to_fraction(timing["bit_rate_hz"], "bit_rate_hz")
+            derived.append(("bit_rate_hz", Fraction(clock_hz) / b_rate, b_rate))
+        if timing.get("bit_period_ns") is not None:
             bp = _to_fraction(timing["bit_period_ns"], "bit_period_ns")
-            bit_rate_hz = Fraction(1_000_000_000) / bp
-            bit_clks = Fraction(clock_hz) * bp / Fraction(1_000_000_000)
-        else:
+            derived.append((
+                "bit_period_ns",
+                Fraction(clock_hz) * bp / Fraction(1_000_000_000),
+                Fraction(1_000_000_000) / bp,
+            ))
+        if not derived:
             raise SpecError(f"{protocol} timing requires 'bit_rate_hz', 'bit_period_ns', or 'symbol_clocks'")
+        ref_name, bit_clks, bit_rate_hz = derived[0]
+        for other_name, other_clks, _ in derived[1:]:
+            if abs(other_clks - bit_clks) > bit_clks * Fraction(1, 1_000_000):
+                raise SpecError(
+                    f"{other_name} ({float(other_clks):.6f} clks/bit) conflicts with "
+                    f"{ref_name} ({float(bit_clks):.6f} clks/bit)"
+                )
         tol_ppm = _to_float(timing.get("tolerance_ppm", 5000.0), "timing.tolerance_ppm")
         if tol_ppm < 0:
             raise SpecError(f"tolerance_ppm cannot be negative, got {tol_ppm}")
@@ -748,9 +771,9 @@ def normalize_spec(raw):
     default_roles = _derive_default_roles()
     raw_roles = dict_in.get("pin_roles", default_roles)
     if isinstance(raw_roles, str):
-        pin_roles = tuple(r.strip() for r in raw_roles.split(",") if r.strip())
+        pin_roles = tuple(r.strip().lower() for r in raw_roles.split(",") if r.strip())
     elif isinstance(raw_roles, (list, tuple)):
-        pin_roles = tuple(str(r).strip() for r in raw_roles)
+        pin_roles = tuple(str(r).strip().lower() for r in raw_roles)
     else:
         raise SpecError("dictionary pin_roles must be a list or comma-separated string")
 
@@ -1251,17 +1274,34 @@ def encode_dictionary(spec):
             "datainv": datainv,
         },
     }
-    # race.s natively decodes ui0..ui3 for UART (5..8b, no parity), clocked (1..8b, active-low CS, no CRC), Manchester (8b, idle-low)
-    def _is_ui03(pin_str):
+    # race.s natively decodes ui0..ui3 for UART (5..8b, no parity, >=8 clks/bit),
+    # clocked (1..8b, active-low CS, no CRC, >=5 clks/half-bit), and Manchester (8b, idle-low, >=4 clks/half-bit)
+    def _ui03_index(pin_str):
         m = PIN_RE.fullmatch(pin_str)
-        return bool(m and m[1] == "ui" and int(m[2]) <= 3)
+        return int(m[2]) if (m and m[1] == "ui" and int(m[2]) <= 3) else None
 
     if spec.protocol == "clocked":
-        rx_on_ui03 = all(_is_ui03(spec.pins[k]) for k in ("rx", "rx_sck", "rx_cs"))
+        rx_i = _ui03_index(spec.pins["rx"])
+        sck_i = _ui03_index(spec.pins["rx_sck"])
+        cs_i = _ui03_index(spec.pins["rx_cs"])
+        rx_roles_match = (
+            rx_i is not None
+            and sck_i is not None
+            and cs_i is not None
+            and "data" in padded_roles
+            and padded_roles.index("data") == rx_i
+            and padded_roles[sck_i] == "clock"
+            and padded_roles[cs_i] == "frame"
+        )
     else:
-        rx_on_ui03 = _is_ui03(spec.pins["rx"])
+        rx_i = _ui03_index(spec.pins["rx"])
+        rx_roles_match = (
+            rx_i is not None
+            and "data" in padded_roles
+            and padded_roles.index("data") == rx_i
+        )
 
-    race_compatible = rx_on_ui03 and (
+    race_compatible = rx_roles_match and (
         (
             spec.protocol == "uart"
             and mode != "clocked"
@@ -1269,6 +1309,7 @@ def encode_dictionary(spec):
             and (not msb or bits == 8)
             and f_cfg["parity"] == "none"
             and d_cfg["datainv"] == (f_cfg["idle_level"] == 0)
+            and pll.actual_clocks >= 8
         )
         or (
             spec.protocol == "clocked"
@@ -1278,6 +1319,7 @@ def encode_dictionary(spec):
             and spec.crc is None
             and d_cfg["clkinv"] == bool(spec.timing["cpol"] ^ spec.timing["cpha"])
             and not d_cfg["datainv"]
+            and pll.actual_clocks >= 5
         )
         or (
             spec.protocol == "manchester"
@@ -1285,6 +1327,7 @@ def encode_dictionary(spec):
             and bits == 8
             and f_cfg["idle_level"] == 0
             and not d_cfg["datainv"]
+            and pll.actual_clocks >= 4
         )
     )
     return DictionaryEncoding(

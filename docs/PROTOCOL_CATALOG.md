@@ -107,7 +107,7 @@ All 16 programs in `examples/` assemble with `python3 toolchain/asm.py examples/
 * **`examples/rules.s`** — Loads the 8-slot rule dictionary (persists across thread stops, cleared on `rst_n`) and sets the `uo[6]` DO UART divider (`BIT - 1`, default `BIT = 20` → 3 Mbaud). Expects 9 bytes per slot matching `toolchain/rules.py` output: `[slot, rule_d_lo, rule_d_hi, rule_n_lo, rule_n_hi, rule_line_lo, rule_line_hi, rule_frame_lo, rule_frame_hi]`.
 * **`examples/race.s`** — Universal 63-instruction receiver running in both threads (even slots on lane 0 / thread 0, odd slots on lane 1 / thread 1). Supports UART (5–8b LSB or 8b MSB), clocked links (1–8b with active-low frame pin), and Manchester bursts (8b + sync header + optional CRC). During a race, pins are remapped by role (`ui0` = data, `ui1` = clock, `ui2` = frame, `ui3` = partner data). Winning lane's confirmed bytes stream out autonomously on `uo[6]` as binary DO frames.
   * **Recommended slot allocation:** Place UART rules in one lane (and specifically in **odd** slots when `RACE_AUTO` is enabled, since slot 7 belongs to the learner) and clocked/CRC rules in the other lane. Note that behind noise, slot 7 can take the lead even when a dictionary rule also matches, and for an unknown clocked link the learner cannot infer bit order (so an LSB-first clocked link arrives bit-reversed unless specified in a dictionary rule).
-* **`examples/bridge.s`** — Autonomous protocol translator running on thread 1 alongside `race.s -D BRIDGE=1` on thread 0. Confirmed objects cross the 16-word `thread_bridge` atomically (CRC stripped by hardware) and are retransmitted on `uo[3:0]` (role-mapped) using any target rule slot (changeable dynamically by pushing a slot number from the host).
+* **`examples/bridge.s`** — Autonomous protocol translator running on thread 1 alongside `race.s -D BRIDGE=1` on thread 0. Confirmed objects cross the 16-word `thread_bridge` atomically (an 8- or 16-bit CRC that `race.s` has checked, which it does for Manchester, is stripped by hardware) and are retransmitted on `uo[3:0]` (role-mapped) using any target rule slot (changeable dynamically by pushing a slot number from the host).
 * **`examples/inline_stamp_relay.s`** — Cut-through clocked-link relay (`ui0`–`ui2` → `uo0`–`uo2`). Thread 0 receives MSB-first bytes with X.25 CRC-16 (`0x8408`, init ones, inverted, residue `0xF0B8`), buffers 2 trailing bytes so the incoming CRC is never forwarded, timestamps frame arrival using `sget z, now`, and forwards payload + 16-bit big-endian timestamp + fresh CRC-16 via thread 1. Damaged or truncated frames emit a non-inverted (guaranteed-invalid) CRC so downstream receivers discard them.
 
 ---
@@ -227,7 +227,7 @@ Evaluates 16 hypotheses simultaneously (`index = 4*p + 2*ones + inverted`) on th
 | `t_shift` | `28` | read | Left-shift amount in `osr` (`16 - bits` if MSB-first, else `0`) |
 | `t_crc` | `29` | read | CRC bit width for the same slot (`0` if none) |
 
-During `RACE_ON | RACE_BRIDGE`, only thread 0 receives (even slots) while thread 1 transmits on role-mapped `uo[3:0]`; confirmed objects cross atomically with 8- or 16-bit CRCs stripped by hardware, and objects that fail or overflow are discarded whole without partial leakage.
+During `RACE_ON | RACE_BRIDGE`, only thread 0 receives (even slots) while thread 1 transmits on role-mapped `uo[3:0]`; confirmed objects cross atomically, an 8- or 16-bit CRC is stripped by hardware if the report has `RACE_PROOF`, and objects that fail or overflow are discarded whole without partial leakage.
 
 ---
 
